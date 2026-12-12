@@ -103,12 +103,12 @@ remains a separate explicit operation.
 ## Open, read, edit, and save a copy
 
 From the repository root, generate a project-owned XLSX in a fresh temporary
-directory and build the server. The core example uses Rust 1.85; the MCP
-adapter requires Rust 1.88.
+directory and build the server. Both the core example and MCP adapter
+require Rust 1.88 or newer.
 
 ```sh
 walkthrough_root=$(mktemp -d)
-cargo +1.85.0 run --locked --example api_journeys -- "$walkthrough_root/source.xlsx"
+cargo +1.88.0 run --locked --example api_journeys -- "$walkthrough_root/source.xlsx"
 cargo +1.88.0 build --manifest-path bindings/mcp/Cargo.toml --locked
 printf 'Allowed root: %s\n' "$walkthrough_root"
 bindings/mcp/target/debug/rxls-mcp --root "$walkthrough_root"

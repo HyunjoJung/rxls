@@ -2,20 +2,20 @@
 
 [Back to README](../README.md)
 
-This document distinguishes the published `rxls` core **0.1.4**, source
-checkouts, and separately versioned adapters. Reading,
-authoring, and preservation editing are separate capabilities; support for one
-does not imply support for the others.
+This guide covers the `rxls` **0.2.0** core and CLI, source checkouts and
+separately versioned adapters. Reading, authoring and preservation editing
+have different format requirements.
 
 ## Release and source boundaries
 
-The registry snapshot below was checked on 2026-10-13. Source changes after a
-release require their own revision-specific verification; installing a released
-package does not select later source changes.
+Core 0.2.0 requires Rust 1.88. For a Rust 1.85 project, pin
+[`rxls = "=0.1.4"`](https://crates.io/crates/rxls/0.1.4). Use
+`cargo install rxls --version =0.1.4 --locked` for that CLI.
+Adapter versions below refer to the 2026-10-13 registry snapshot.
 
-| Surface | Published version | Installation boundary |
+| Surface | Version | Installation boundary |
 |---|---|---|
-| Native core and CLI | [0.1.4](https://crates.io/crates/rxls/0.1.4) | `cargo install rxls --version =0.1.4 --locked`; released MSRV 1.85 |
+| Native core and CLI | [0.2.0](https://crates.io/crates/rxls/0.2.0) | `cargo install rxls --version =0.2.0 --locked` with Rust 1.88+ |
 | General WASM adapter | [0.1.4](https://www.npmjs.com/package/rxls-wasm/v/0.1.4) | `npm install rxls-wasm@0.1.4`; read-only synchronous Node/browser API |
 | Render worker | [0.3.0](https://www.npmjs.com/package/@rxls/render-worker/v/0.3.0) | `npm install @rxls/render-worker@0.3.0`; protocol `rxls.render-worker.v2` |
 | Local MCP server | Unpublished | Build `bindings/mcp` from a reviewed source revision; see the [walkthrough](../bindings/mcp/README.md#open-read-edit-and-save-a-copy) |
@@ -30,8 +30,8 @@ original version and Rust 1.85 baseline.
 
 Installing registry `rxls = "=0.1.3"` does not select the APIs added in 0.1.4.
 The batch examples in [Formula support](formulas.md) and
-[Preservation and editing](preservation.md) work with `rxls = "=0.1.4"` or an
-appropriate source checkout. Their evaluator budgets and edit limits
+[Preservation and editing](preservation.md) work with 0.1.4 and 0.2.0.
+Their evaluator budgets and edit limits
 are separate contracts; successful evaluation is not proof that a cache value
 can be written to XLSX.
 
@@ -107,7 +107,7 @@ Run the self-contained [typed-row example](../examples/typed_rows.rs) from a
 source checkout:
 
 ```sh
-cargo +1.85.0 run --locked --features serde --example typed_rows
+cargo +1.88.0 run --locked --features serde --example typed_rows
 ```
 
 It writes and reopens an XLSX in memory, maps the header to a named Serde
@@ -142,7 +142,7 @@ Styles are interned into deduplicated OOXML resource tables. Writer features
 are checked by in-tree `openpyxl` gates. Pivot tables, threaded comments, macro
 creation, and authoring formats other than XLSX are outside the current scope.
 
-In the source checkout, equal adjacent column layouts are written as compact
+Core 0.2.0 writes equal adjacent column layouts as compact
 ranges, including imported full-width formats. Unspecified gaps remain
 distinct. This authoring optimization does not rewrite the retained column
 intervals of package-preserving `Spreadsheet` edits.
@@ -161,12 +161,12 @@ newline, and the literal text `=1+1`. Run these commands from the checkout root
 with the default `xlsx,cli` features:
 
 ```sh
-cargo +1.85.0 run --locked --example csv_export
-cargo +1.85.0 run --locked --bin rxls -- csv target/csv-recipe/source.xlsx \
+cargo +1.88.0 run --locked --example csv_export
+cargo +1.88.0 run --locked --bin rxls -- csv target/csv-recipe/source.xlsx \
   --sheet 0 --formula-injection preserve --max-output-bytes 1024 > target/csv-recipe/preserve.cli.csv
-cargo +1.85.0 run --locked --bin rxls -- csv target/csv-recipe/source.xlsx \
+cargo +1.88.0 run --locked --bin rxls -- csv target/csv-recipe/source.xlsx \
   --sheet 0 --formula-injection escape --max-output-bytes 1024 > target/csv-recipe/escape.cli.csv
-cargo +1.85.0 run --locked --bin rxls -- csv target/csv-recipe/source.xlsx \
+cargo +1.88.0 run --locked --bin rxls -- csv target/csv-recipe/source.xlsx \
   --sheet 0 --delimiter ';' --newline crlf --bom --formula-injection escape \
   --max-output-bytes 1024 > target/csv-recipe/excel.cli.csv
 cmp target/csv-recipe/preserve.rust.csv target/csv-recipe/preserve.cli.csv
@@ -210,7 +210,7 @@ the limit before writing, so the files above match exactly.
 To reproduce a byte-limit error:
 
 ```sh
-if cargo +1.85.0 run --locked --bin rxls -- csv target/csv-recipe/source.xlsx \
+if cargo +1.88.0 run --locked --bin rxls -- csv target/csv-recipe/source.xlsx \
   --max-output-bytes 8 > target/csv-recipe/limited.csv; then
   echo 'unexpected export success' >&2
   exit 1
@@ -295,9 +295,9 @@ build or `features = ["full"]` for every reader and typed-data helper. The
 minimum supported Rust version for this checkout is 1.88. The previously
 published Rust 1.85 artifacts retain their original compiler requirement.
 
-Version 0.1.4 defines the current published API and semantics. CI and release
-verification compare all,
-default, and no-default feature APIs against the published 0.1.3 baseline.
+For the API and semantics in this guide, select core 0.2.0. CI and release
+verification compare all, default, and no-default feature APIs against
+the published 0.1.3 baseline.
 Compatible updates may add APIs and `#[non_exhaustive]` variants under the
 crate's SemVer policy. Pin an exact version when the dependency graph or
 documented behavior must remain exact.

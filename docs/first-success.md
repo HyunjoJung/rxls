@@ -2,10 +2,10 @@
 
 [Back to README](../README.md) · [Contributor checks](../CONTRIBUTING.md#choose-a-focused-check)
 
-Choose one path. Repository commands run from its root; Rust examples create synthetic data or
-use existing project-owned samples. Core 0.1.4 is published; a source checkout includes later work.
-Pin that checkout when reporting results. The worker, VS Code extension and MCP adapter have
-their own versions; see [release/source boundaries](compatibility.md#release-and-source-boundaries).
+Choose one path. Run repository commands from the project root. The examples
+use synthetic data or project samples. The core and CLI instructions target
+0.2.0 on Rust 1.88+. The worker, VS Code extension and MCP adapter have
+[separate versions](compatibility.md#release-and-source-boundaries).
 
 ## Rust: typed records without an input file
 
@@ -30,9 +30,9 @@ cargo +1.88.0 run --locked --example api_journeys -- target/first-success.xlsx
 ```
 
 That example checks the operations and writes a workbook with worksheet `Data` and value `84`
-in A2. To use typed rows in a separate application, select `rxls = { version = "=0.1.4",
-features = ["xlsx", "serde"] }` and `serde` with its `derive` feature; the new example command
-belongs to this checkout, while its public API works with the released crate.
+in A2. To use typed rows in a separate application, select
+`rxls = { version = "=0.2.0", features = ["xlsx", "serde"] }`
+and `serde` with its `derive` feature.
 
 ## CLI: inspect the generated file
 
@@ -45,7 +45,7 @@ cargo +1.88.0 run --locked --bin rxls -- info target/first-success.xlsx
 The output identifies worksheet `Data`. For a registry installation instead:
 
 ```sh
-cargo install rxls --version =0.1.4 --locked
+cargo install rxls --version =0.2.0 --locked
 rxls info target/first-success.xlsx
 ```
 
