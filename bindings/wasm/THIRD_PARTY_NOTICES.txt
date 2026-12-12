@@ -5,7 +5,7 @@ Scope:
 - Manifest: bindings/wasm/Cargo.toml
 - Target: wasm32-unknown-unknown
 - Dependency edges: Cargo normal edges for the production target
-- Cargo lock SHA-256: d604c8bbd068245106743bf644a8069197d5145a60033bfb915a135cb1f752f2
+- Cargo lock SHA-256: f6c9c28222a2a5fe8c36a08f6ffb50769e5a788c71384b135f9647a03fba073e
 - Third-party packages: 50
 - Unique legal texts: 44
 
@@ -218,10 +218,10 @@ Legal files:
 - LICENSE-MIT: 23f18e03dc49df91622fe2a76176497404e46ced8a715d9d2b67a7446571cca3
 
 ===============================================================================
-PACKAGE: pin-project-lite 0.2.17
+PACKAGE: pin-project-lite 0.2.19
 Cargo source: registry+https://github.com/rust-lang/crates.io-index
 Declared license expression: Apache-2.0 OR MIT
-Registry archive SHA-256: a89322df9ebe1c1578d689c92318e070967d1042b512afbe49518723f4e6d5cd
+Registry archive SHA-256: f120c8d5021b34abd2f2ffd7ee96687cbcd6c54a3e68d86b6169f4a5cd480ffe
 Legal files:
 - LICENSE-APACHE: 0d542e0c8804e39aa7f37eb00da5a762149dc682d7829451287e11b938e94594
 - LICENSE-MIT: 23f18e03dc49df91622fe2a76176497404e46ced8a715d9d2b67a7446571cca3
@@ -270,28 +270,28 @@ Legal files:
 - LICENSE-MIT: fb77f0a9c53e473abe5103c8632ef9f0f2874d4fb3f17cb2d8c661aab9cee9d7
 
 ===============================================================================
-PACKAGE: serde 1.0.229
+PACKAGE: serde 1.0.230
 Cargo source: registry+https://github.com/rust-lang/crates.io-index
 Declared license expression: MIT OR Apache-2.0
-Registry archive SHA-256: 4148590afebada386688f18773da617792bf2ef03ffc1e4cbd2b1d45b023e0ba
+Registry archive SHA-256: 8437a8b4601ee770ce0c773480d21c760ee62f8fd64acfa662c4ab70a984f7a9
 Legal files:
 - LICENSE-APACHE: 62c7a1e35f56406896d7aa7ca52d0cc0d272ac022b5d2796e7d6905db8a3636a
 - LICENSE-MIT: 23f18e03dc49df91622fe2a76176497404e46ced8a715d9d2b67a7446571cca3
 
 ===============================================================================
-PACKAGE: serde_core 1.0.229
+PACKAGE: serde_core 1.0.230
 Cargo source: registry+https://github.com/rust-lang/crates.io-index
 Declared license expression: MIT OR Apache-2.0
-Registry archive SHA-256: 67dca2c9c51e58a4791a4b1ed58308b39c64224d349a935ab5039aa360942a48
+Registry archive SHA-256: 10d1b8f4d9b0d838d1d99669695e4f1624eee663c864b8082bf19e9ee97d9d28
 Legal files:
 - LICENSE-APACHE: 62c7a1e35f56406896d7aa7ca52d0cc0d272ac022b5d2796e7d6905db8a3636a
 - LICENSE-MIT: 23f18e03dc49df91622fe2a76176497404e46ced8a715d9d2b67a7446571cca3
 
 ===============================================================================
-PACKAGE: serde_derive 1.0.229
+PACKAGE: serde_derive 1.0.230
 Cargo source: registry+https://github.com/rust-lang/crates.io-index
 Declared license expression: MIT OR Apache-2.0
-Registry archive SHA-256: e7a5d71263a5a7d47b41f6b3f06ba276f10cc18b0931f1799f710578e2309348
+Registry archive SHA-256: b0ae7ca74a3d1f19b1f0505dd53c9be96d8f4b54175516764124da7422cfb85e
 Legal files:
 - LICENSE-APACHE: 62c7a1e35f56406896d7aa7ca52d0cc0d272ac022b5d2796e7d6905db8a3636a
 - LICENSE-MIT: 23f18e03dc49df91622fe2a76176497404e46ced8a715d9d2b67a7446571cca3
@@ -719,7 +719,7 @@ DEALINGS IN THE SOFTWARE.
 ===============================================================================
 LEGAL TEXT SHA-256: 0d542e0c8804e39aa7f37eb00da5a762149dc682d7829451287e11b938e94594
 Referenced by:
-- pin-project-lite 0.2.17/LICENSE-APACHE
+- pin-project-lite 0.2.19/LICENSE-APACHE
 ----- BEGIN LEGAL TEXT -----
 
                                  Apache License
@@ -956,12 +956,12 @@ designated (see the individual files for PD/CC0-dedicated sections).
 LEGAL TEXT SHA-256: 23f18e03dc49df91622fe2a76176497404e46ced8a715d9d2b67a7446571cca3
 Referenced by:
 - once_cell 1.21.4/LICENSE-MIT
-- pin-project-lite 0.2.17/LICENSE-MIT
+- pin-project-lite 0.2.19/LICENSE-MIT
 - proc-macro2 1.0.106/LICENSE-MIT
 - quote 1.0.46/LICENSE-MIT
-- serde 1.0.229/LICENSE-MIT
-- serde_core 1.0.229/LICENSE-MIT
-- serde_derive 1.0.229/LICENSE-MIT
+- serde 1.0.230/LICENSE-MIT
+- serde_core 1.0.230/LICENSE-MIT
+- serde_derive 1.0.230/LICENSE-MIT
 - syn 2.0.119/LICENSE-MIT
 - syn 3.0.3/LICENSE-MIT
 - thiserror 2.0.21/LICENSE-MIT
@@ -1669,9 +1669,9 @@ Referenced by:
 - constant_time_eq 0.6.2/LICENSE-APACHE
 - proc-macro2 1.0.106/LICENSE-APACHE
 - quote 1.0.46/LICENSE-APACHE
-- serde 1.0.229/LICENSE-APACHE
-- serde_core 1.0.229/LICENSE-APACHE
-- serde_derive 1.0.229/LICENSE-APACHE
+- serde 1.0.230/LICENSE-APACHE
+- serde_core 1.0.230/LICENSE-APACHE
+- serde_derive 1.0.230/LICENSE-APACHE
 - syn 2.0.119/LICENSE-APACHE
 - syn 3.0.3/LICENSE-APACHE
 - thiserror 2.0.21/LICENSE-APACHE

@@ -2247,6 +2247,10 @@ def audit_core_release_evidence(path: Path, text: str) -> list[str]:
     verify_job = _single_yaml_block(path, jobs, "verify:", 2, "read-only verification job", errors)
     publish_job = _single_yaml_block(path, jobs, "publish:", 2, "privileged publication job", errors)
     rehearse_job = _single_yaml_block(path, jobs, "rehearse:", 2, "read-only rehearsal job", errors)
+    for name, job in (("verify", verify_job), ("rehearse", rehearse_job), ("publish", publish_job)):
+        runners = [value for key, value in _yaml_mapping_entries_at_indent(job, 4) if key == "runs-on"]
+        if runners != ["ubuntu-24.04"]:
+            errors.append(f"{path}: core release {name} must pin ubuntu-24.04")
     for block, indent, expected, label in (
         (active, 0, [("actions", "read"), ("contents", "read")], "workflow"),
         (verify_job, 4, [("actions", "read"), ("contents", "read")], "verification"),
