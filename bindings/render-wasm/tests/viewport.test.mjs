@@ -58,7 +58,8 @@ function workbook() {
       lastModifiedBy: null, company: null, created: null } };
 }
 function editState(writable = false) {
-  return { schemaVersion: 1, capability: writable ? "read-write" : "read-only",
+  return { schemaVersion: 2, calculation: { status: "unknown", summary: null },
+    capability: writable ? "read-write" : "read-only",
     reason: writable ? null : "legacy-biff", dirty: false, canUndo: false, canRedo: false,
     undoDepth: 0, redoDepth: 0, historyBytes: 0, editedParts: [] };
 }
@@ -132,7 +133,12 @@ function fixture({ writable = false, sendHook = null, viewportSupported = true }
       return JSON.stringify({ workbook: workbook(), editState: editState(writable) });
     }
     setCellJson() { return this.mutate(); }
-    setCellRecalculateJson() { const value = JSON.parse(this.mutate()); value.recalculation = { computedCells: 0, unchangedCells: 0, unsupportedCells: 0, reasons: [] }; return JSON.stringify(value); }
+    setCellRecalculateJson() {
+      const value = JSON.parse(this.mutate());
+      value.recalculation = { computedCells: 0, unchangedCells: 0, unsupportedCells: 0, reasons: [] };
+      value.editState.calculation = { status: "observed", summary: value.recalculation };
+      return JSON.stringify(value);
+    }
     setRangeRecalculateJson() { return this.setCellRecalculateJson(); }
     setDocumentPropertiesJson() { return this.mutate(); }
     undoEditJson() { return this.mutate(); }

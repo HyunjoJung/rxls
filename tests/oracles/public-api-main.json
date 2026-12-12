@@ -1,7 +1,7 @@
 {
   "crate": "rxls",
   "generator": {
-    "rust_toolchain": "1.85.0",
+    "rust_toolchain": "1.88.0",
     "script": "scripts/check_public_api.py",
     "surface": "all-features rustdoc public module indexes"
   },
@@ -1264,17 +1264,22 @@
     },
     {
       "declaration": "pub enum HAlign { Left, Center, Right, }",
-      "inherent_items": [],
+      "inherent_items": [
+        "pub const fn as_str(&self) -> &'static str"
+      ],
       "kind": "enum",
       "path": "rxls::HAlign",
       "trait_implementations": [
         "impl Clone for HAlign",
         "impl Copy for HAlign",
         "impl Debug for HAlign",
+        "impl Display for HAlign",
         "impl Eq for HAlign",
         "impl Hash for HAlign",
         "impl PartialEq for HAlign",
-        "impl StructuralPartialEq for HAlign"
+        "impl StructuralPartialEq for HAlign",
+        "impl TryFrom<&str> for HAlign",
+        "impl TryFrom<String> for HAlign"
       ]
     },
     {
@@ -2197,17 +2202,23 @@
     },
     {
       "declaration": "pub enum VAlign { Top, Middle, Bottom, }",
-      "inherent_items": [],
+      "inherent_items": [
+        "pub const Center: Self = Self::Middle",
+        "pub const fn as_str(&self) -> &'static str"
+      ],
       "kind": "enum",
       "path": "rxls::VAlign",
       "trait_implementations": [
         "impl Clone for VAlign",
         "impl Copy for VAlign",
         "impl Debug for VAlign",
+        "impl Display for VAlign",
         "impl Eq for VAlign",
         "impl Hash for VAlign",
         "impl PartialEq for VAlign",
-        "impl StructuralPartialEq for VAlign"
+        "impl StructuralPartialEq for VAlign",
+        "impl TryFrom<&str> for VAlign",
+        "impl TryFrom<String> for VAlign"
       ]
     },
     {

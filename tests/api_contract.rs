@@ -56,6 +56,29 @@ fn public_return_types_are_nameable_from_the_crate_root() {
 }
 
 #[test]
+fn alignment_preserves_middle_variant_and_exhaustive_matches() {
+    use rxls::VAlign::{Bottom, Middle, Top};
+    use rxls::{HAlign, VAlign};
+
+    let label = |alignment: VAlign| match alignment {
+        Top => "top",
+        Middle => "center",
+        Bottom => "bottom",
+    };
+    assert_eq!(VAlign::Center, Middle);
+    for alignment in [Top, Middle, Bottom] {
+        assert_eq!(alignment.as_str(), label(alignment));
+        assert_eq!(VAlign::try_from(alignment.to_string()), Ok(alignment));
+    }
+    for alignment in [HAlign::Left, HAlign::Center, HAlign::Right] {
+        assert_eq!(HAlign::try_from(alignment.as_str()), Ok(alignment));
+        assert_eq!(HAlign::try_from(alignment.to_string()), Ok(alignment));
+    }
+    assert_eq!(HAlign::try_from("justify"), Ok(HAlign::Left));
+    assert_eq!(VAlign::try_from("distributed"), Ok(Middle));
+}
+
+#[test]
 fn authored_workbook_provenance_is_not_parsed_and_maps_partial_state() {
     let mut workbook = Workbook::new();
     let provenance = workbook.parse_provenance();

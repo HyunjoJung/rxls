@@ -57,7 +57,7 @@ function setup({ delayBoot = false } = {}) {
     records.push(record);
     frame.emit("load", {});
     record.host = createEmbedHost({ window: childWindow,
-      runtime: { bundleId: "a".repeat(64), packageVersion: "0.0.0-dev", workerProtocol: "rxls.render-worker.v2" },
+      runtime: { bundleId: "a".repeat(64), packageVersion: "0.0.0-dev", workerProtocol: "rxls.render-worker.v3" },
       getState: () => record.state,
       async load(bytes, { fileName }) {
         record.loads.push({ bytes: [...bytes], fileName });

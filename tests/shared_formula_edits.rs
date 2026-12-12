@@ -9,18 +9,19 @@ use zip::{write::SimpleFileOptions, ZipArchive, ZipWriter};
 const SHARED: &str = r#"<row r="1"><c r="A1"><v>10</v></c><c r="B1"><f t="shared" ref="B1:B2" si="0">A1*2</f><v>20</v></c></row><row r="2"><c r="A2"><v>30</v></c><c r="B2"><f t="shared" si="0"/><v>60</v></c></row>"#;
 const ARRAY: &str = r#"<row r="1"><c r="A1"><v>10</v></c><c r="B1"><f t="array" ref="B1:B2">A1:A2*2</f><v>20</v></c></row><row r="2"><c r="A2"><v>30</v></c><c r="B2"><v>60</v></c></row>"#;
 
-fn replace_part(bytes: &[u8], name: &str, xml: &str) -> Vec<u8> {
+fn replace_part(bytes: &[u8], name: &str, xml: &str, system: zip::System) -> Vec<u8> {
     let mut source = ZipArchive::new(Cursor::new(bytes)).unwrap();
     let mut output = ZipWriter::new(Cursor::new(Vec::new()));
+    let options = SimpleFileOptions::default().system(system);
     for index in 0..source.len() {
         let mut part = source.by_index(index).unwrap();
         let mut contents = Vec::new();
         part.read_to_end(&mut contents).unwrap();
         output
-            .start_file(part.name(), SimpleFileOptions::default())
+            .start_file(part.name().unwrap().as_ref(), options)
             .unwrap();
         output
-            .write_all(if part.name() == name {
+            .write_all(if part.name().unwrap().as_ref() == name {
                 xml.as_bytes()
             } else {
                 &contents
@@ -31,10 +32,10 @@ fn replace_part(bytes: &[u8], name: &str, xml: &str) -> Vec<u8> {
 }
 
 fn fixture(rows: &str) -> Vec<u8> {
-    fixture_sheet_data(&format!("<sheetData>{rows}</sheetData>"))
+    fixture_sheet_data(&format!("<sheetData>{rows}</sheetData>"), zip::System::Unix)
 }
 
-fn fixture_sheet_data(data: &str) -> Vec<u8> {
+fn fixture_sheet_data(data: &str, system: zip::System) -> Vec<u8> {
     let mut source = Workbook::new();
     source.add_sheet("Data").write(0, 0, 10.0);
     source.add_sheet("Keep").write(0, 0, "untouched");
@@ -44,6 +45,7 @@ fn fixture_sheet_data(data: &str) -> Vec<u8> {
         &format!(
             r#"<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:s="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><dimension ref="A1:B2"/>{data}</worksheet>"#
         ),
+        system,
     )
 }
 
@@ -60,7 +62,11 @@ fn edit(spreadsheet: &mut Spreadsheet, row: u32, col: u16, operation: u8) -> rxl
 
 #[test]
 fn shared_formula_partial_replacements_and_clears_are_atomic() {
-    let bytes = fixture(SHARED);
+    // Exercise a DOS-created archive before saving and comparing the rejected edit.
+    let bytes = fixture_sheet_data(
+        &format!("<sheetData>{SHARED}</sheetData>"),
+        zip::System::Dos,
+    );
     let original = Workbook::open(&bytes).unwrap();
     assert_eq!(
         original.sheets[0].cell(1, 1),
@@ -146,18 +152,18 @@ fn complete_formula_groups_can_be_replaced_and_cleared() {
             let mut result = ZipArchive::new(Cursor::new(&saved)).unwrap();
             for index in 0..source.len() {
                 let mut part = source.by_index(index).unwrap();
-                if part.name() == "xl/worksheets/sheet1.xml" {
+                if part.name().unwrap().as_ref() == "xl/worksheets/sheet1.xml" {
                     continue;
                 }
                 let mut expected = Vec::new();
                 part.read_to_end(&mut expected).unwrap();
                 let mut actual = Vec::new();
                 result
-                    .by_name(part.name())
+                    .by_name(part.name().unwrap().as_ref())
                     .unwrap()
                     .read_to_end(&mut actual)
                     .unwrap();
-                assert_eq!(actual, expected, "{}", part.name());
+                assert_eq!(actual, expected, "{}", part.name().unwrap().as_ref());
             }
         }
     }
@@ -270,7 +276,7 @@ fn ambiguous_sheet_data_and_source_rows_cannot_orphan_formula_groups() {
         format!("<sheetData>{SHARED}</sheetData><s:sheetData/>"),
         format!("<s:sheetData>{SHARED}</s:sheetData>"),
     ] {
-        let bytes = fixture_sheet_data(&data);
+        let bytes = fixture_sheet_data(&data, zip::System::Unix);
         let mut spreadsheet = Spreadsheet::open(&bytes).unwrap();
         assert!(spreadsheet.clear_range("Data", 0, 1, 1, 1).is_err());
         assert_eq!(spreadsheet.save().unwrap(), bytes);
@@ -476,11 +482,12 @@ fn rejected_shared_anchor_edit_keeps_calculation_chain_wiring() {
     let bytes = fixture(SHARED);
     let mut source = ZipArchive::new(Cursor::new(&bytes)).unwrap();
     let mut output = ZipWriter::new(Cursor::new(Vec::new()));
+    let options = SimpleFileOptions::default().system(zip::System::Unix);
     for index in 0..source.len() {
         let mut part = source.by_index(index).unwrap();
         let mut contents = Vec::new();
         part.read_to_end(&mut contents).unwrap();
-        let contents = match part.name() {
+        let contents = match part.name().unwrap().as_ref() {
             "[Content_Types].xml" => String::from_utf8(contents).unwrap().replace(
                 "</Types>",
                 r#"<Override PartName="/xl/calcChain.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.calcChain+xml"/></Types>"#,
@@ -492,13 +499,11 @@ fn rejected_shared_anchor_edit_keeps_calculation_chain_wiring() {
             _ => contents,
         };
         output
-            .start_file(part.name(), SimpleFileOptions::default())
+            .start_file(part.name().unwrap().as_ref(), options)
             .unwrap();
         output.write_all(&contents).unwrap();
     }
-    output
-        .start_file("xl/calcChain.xml", SimpleFileOptions::default())
-        .unwrap();
+    output.start_file("xl/calcChain.xml", options).unwrap();
     output.write_all(br#"<calcChain xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><c r="B1" i="1"/><c r="B2" i="1"/></calcChain>"#).unwrap();
     let bytes = output.finish().unwrap().into_inner();
     let mut spreadsheet = Spreadsheet::open(&bytes).unwrap();

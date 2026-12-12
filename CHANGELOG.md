@@ -6,6 +6,8 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.2.0] - Unreleased
+
 ### Added
 
 - Added a private editor-embed development package with independent iframe
@@ -26,25 +28,26 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   bounded tile rendering and release, with strict identity/revision validation
   and staged replacement. WASM sessions retain immutable prepared geometry
   and invalidate it atomically after accepted edits or history changes. Existing
-  v2 response shapes remain unchanged; matching WASM artifacts are required.
+  v3 response shapes remain unchanged; matching WASM artifacts are required.
 - Added opt-in `workbook_set_cells` MCP recalculation. Supported formula caches
   refresh in one bounded evaluation batch with computed/unchanged/unsupported
   counts and stable reasons; source edits and cache updates commit atomically.
 
 ### Changed
 
-- Documented core 0.1.4 formula/cache APIs, shared evaluation budgets, and
-  the independently versioned npm packages in the formula, preservation,
-  compatibility, and worker guides.
+- Raised the source checkout's minimum Rust version to 1.88. Published 0.1.3
+  and 0.1.4 artifacts retain their historical Rust 1.85 requirement.
+- Updated the core and general WASM development versions to 0.2.0 and the
+  render worker to 0.4.0 for its breaking response contract. These versions
+  are reserved for the next releases; this entry does not record publication.
+- Updated the XML reader while retaining the pinned raw-XML parser used by
+  package-preserving XLSX edits.
+- Moved calculation observations into Rust session snapshots. Undo and redo
+  restore unknown, observed or stale observations with the workbook. The viewer
+  displays the returned state, and the protocol rejects mixed v2/v3 components.
 
 ### Fixed
 
-- Preserved `.svg` and `.png` suffixes when VS Code export filenames exceed
-  120 characters (#136). Export status now reflects accepted bytes, completed
-  saves, cancellation and failures; invalid matching API responses reject promptly.
-- Restored Ctrl/Meta+Shift+Z after the sole edit is undone in the viewer (#137).
-  The shortcut checks redo availability while preserving draft/input guards,
-  Ctrl/Meta+Y and toolbar history behavior.
 - Corrected scalar type checks: `ISNUMBER` no longer converts numeric text,
   and `ISBLANK` distinguishes absent cells from present empty text or formula
   results. Five IS predicates inspect actual one-cell ranges without coercion;
@@ -56,10 +59,6 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - Recognized the exact case-insensitive `_xlfn.IFNA` function-call spelling
   stored by Excel, using existing IFNA semantics without changing formula source,
   literals, defined names or other future-function support.
-- Coalesced adjacent columns with identical resolved layout into compact XLSX
-  intervals (#127), avoiding expansion of a full-width format into 16,384
-  singleton records. Width flags, styles, visibility, outline boundaries and
-  output budgets retain their existing semantics.
 - Kept extended worksheet-title properties coherent across package-preserving
   sheet addition, renaming and deletion (#130). Worksheet counts and title
   groups update together, unrelated properties and scalar comments are retained,
@@ -84,6 +83,16 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   strings, carriage returns, encodable controls and cache whitespace retain
   their exact values;
   string length limits and XML output budgets still apply.
+- Restored Ctrl/Meta+Shift+Z after the sole edit is undone in the viewer (#137).
+  The shortcut checks redo availability while preserving draft/input guards,
+  Ctrl/Meta+Y and toolbar history behavior.
+- Preserved `.svg` and `.png` suffixes when VS Code export filenames exceed
+  120 characters (#136). Export status now reflects accepted bytes, completed
+  saves, cancellation and failures; invalid matching API responses reject promptly.
+- Coalesced adjacent columns with identical resolved layout into compact XLSX
+  intervals (#127), avoiding expansion of a full-width format into 16,384
+  singleton records. Width flags, styles, visibility, outline boundaries and
+  output budgets retain their existing semantics.
 - Kept shared and array formulas intact when replacing or clearing cells (#129).
   Single-cell and range edits now share the whole-group replacement rule;
   incomplete group metadata rejects the edit without changing package bytes.
@@ -528,6 +537,7 @@ Apache POI, or runtime subprocess dependency.
   `quick-xml` migration.
 
 [Unreleased]: https://github.com/HyunjoJung/rxls/compare/v0.1.4...HEAD
+[0.2.0]: https://github.com/HyunjoJung/rxls/compare/v0.1.4...HEAD
 [0.1.4]: https://github.com/HyunjoJung/rxls/releases/tag/v0.1.4
 [0.1.3]: https://github.com/HyunjoJung/rxls/releases/tag/v0.1.3
 [0.1.2]: https://github.com/HyunjoJung/rxls/releases/tag/v0.1.2

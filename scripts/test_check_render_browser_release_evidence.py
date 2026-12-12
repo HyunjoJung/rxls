@@ -96,7 +96,7 @@ class BrowserEvidenceTests(unittest.TestCase):
         rss_peak: int = 500_000_000,
         rss_retained: int = 200_000_000,
         elapsed: int = 550,
-        deadline: int = MODULE.NATIVE_HARD_STOP_DEADLINE_MS,
+        deadline: int = MODULE.HARD_STOP_DEADLINE_MS,
         client_elapsed: int = 1,
         client_deadline: int = MODULE.HARD_STOP_DEADLINE_MS,
         absence_elapsed: int | None = None,
@@ -319,7 +319,7 @@ class BrowserEvidenceTests(unittest.TestCase):
         )
         self.assertEqual(
             summary["modes"]["source"]["hard_stop"]["deadline_ms"],
-            MODULE.NATIVE_HARD_STOP_DEADLINE_MS,
+            MODULE.HARD_STOP_DEADLINE_MS,
         )
         self.assertTrue(
             summary["modes"]["source"]["hard_stop"]["wasm_frame_confirmed"]
@@ -386,6 +386,45 @@ class BrowserEvidenceTests(unittest.TestCase):
         )
         with self.assertRaisesRegex(MODULE.BrowserEvidenceError, "source_log_failure"):
             self._summary()
+
+    def test_network_counts_include_shared_contracts_in_all_three_contexts(self) -> None:
+        for mode, log in (("source", self.source), ("installed", self.installed)):
+            log.write_text(
+                self._pass_line(
+                    mode,
+                    baseline=2_000_000,
+                    peak=62_000_000,
+                    retained=8_000_000,
+                    network_requests=22,
+                ) + "\n",
+                encoding="utf-8",
+            )
+        summary = self._summary()
+        for mode in ("source", "installed"):
+            self.assertEqual(
+                summary["modes"][mode]["network_proof"]["request_count"], 22
+            )
+
+    def test_stale_or_incomplete_contract_route_counts_are_rejected(self) -> None:
+        for mode, log in (("source", self.source), ("installed", self.installed)):
+            original = log.read_text(encoding="utf-8")
+            for count in (19, 20, 21, 23):
+                with self.subTest(mode=mode, count=count):
+                    log.write_text(
+                        self._pass_line(
+                            mode,
+                            baseline=2_000_000,
+                            peak=62_000_000,
+                            retained=8_000_000,
+                            network_requests=count,
+                        ) + "\n",
+                        encoding="utf-8",
+                    )
+                    with self.assertRaisesRegex(
+                        MODULE.BrowserEvidenceError, f"{mode}_network_proof"
+                    ):
+                        self._summary()
+            log.write_text(original, encoding="utf-8")
 
     def test_source_and_installed_behavior_must_match_exactly(self) -> None:
         behavior = self._behavior_proof()
@@ -763,19 +802,19 @@ class BrowserEvidenceTests(unittest.TestCase):
         for client_elapsed in (0, 2000):
             self.source.write_text(self._pass_line(
                 "source", baseline=2_000_000, peak=3_000_000, retained=2_100_000,
-                client_elapsed=client_elapsed, elapsed=2500, absence_elapsed=2500,
+                client_elapsed=client_elapsed, elapsed=2000, absence_elapsed=2500,
             ) + "\n", encoding="utf-8")
             summary = self._summary()
             proof = summary["modes"]["source"]["hard_stop"]
             self.assertEqual(proof["client_elapsed_ms"], client_elapsed)
             self.assertEqual(proof["client_deadline_ms"], 2000)
-            self.assertEqual(proof["elapsed_ms"], 2500)
+            self.assertEqual(proof["elapsed_ms"], 2000)
             self.assertEqual(proof["absence_elapsed_ms"], 2500)
             MODULE.validate_summary(summary, head_sha=HEAD_SHA, platform="linux",
                 repository=MODULE.EXPECTED_REPOSITORY, workflow_run_id=RUN_ID,
                 workflow_run_attempt=RUN_ATTEMPT)
         for changes in ({"client_elapsed": 2001}, {"client_deadline": 2500},
-                        {"elapsed": 2501}, {"deadline": 2000},
+                        {"elapsed": 2001}, {"deadline": 2500},
                         {"absence_elapsed": 2501}, {"absence_deadline": 3000},
                         {"elapsed": 600, "absence_elapsed": 599}):
             with self.subTest(changes=changes):
@@ -815,7 +854,7 @@ class BrowserEvidenceTests(unittest.TestCase):
                 repository=MODULE.EXPECTED_REPOSITORY, workflow_run_id=RUN_ID,
                 workflow_run_attempt=RUN_ATTEMPT)
         line = self._pass_line("source", baseline=2_000_000, peak=3_000_000, retained=2_100_000)
-        line = line.replace("hard-stop pending-rejection=1/2000ms target=550/2500ms absence=550/2500ms", "hard-stop target=550/2000ms")
+        line = line.replace("hard-stop pending-rejection=1/2000ms target=550/2000ms absence=550/2500ms", "hard-stop target=550/2000ms")
         self.source.write_text(line + "\n", encoding="utf-8")
         with self.assertRaisesRegex(MODULE.BrowserEvidenceError, "source_pass_line"):
             self._summary()

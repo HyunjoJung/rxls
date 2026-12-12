@@ -53,7 +53,7 @@ def data_set(selected="windows-x64"):
         "platform": selected, "target": target,
         "planned_runner": candidate.PLATFORMS[selected]["runner"],
         "notice_cli_generated": True, "host": {"system": candidate.PLATFORMS[selected]["system"]},
-        "compilers": {name: {"toolchain": version, "rustc_verbose": f"rustc {version} (test)\nhost: {target}\n", "cargo_version": f"cargo {version} (test)"} for name, version in (("cli", "1.85.0"), ("mcp", "1.88.0"))},
+        "compilers": {name: {"toolchain": version, "rustc_verbose": f"rustc {version} (test)\nhost: {target}\n", "cargo_version": f"cargo {version} (test)"} for name, version in (("cli", "1.88.0"), ("mcp", "1.88.0"))},
         "files": {name: {"bytes": len(data), "sha256": candidate.digest(data), "mode": 0o755 if name in candidate.binary_paths(selected) else 0o644} for name, data in payloads.items()},
     }
     manifest["candidate"] = candidate.candidate_name("0.1.4", "0.1.0", REVISION, selected)
@@ -131,7 +131,7 @@ class ArchiveTests(unittest.TestCase):
             with self.subTest(change=changes.index(change)), self.assertRaises(ValueError):
                 self.verify(write_archive(self.directory, change(copy.deepcopy(original)), payloads))
         manifest = copy.deepcopy(original)
-        manifest["compilers"]["cli"]["rustc_verbose"] = "rustc 1.85.0 (test)\nhost: aarch64-apple-darwin\n"
+        manifest["compilers"]["cli"]["rustc_verbose"] = "rustc 1.88.0 (test)\nhost: aarch64-apple-darwin\n"
         with self.assertRaises(ValueError):
             self.verify(write_archive(self.directory, manifest, payloads))
 
@@ -272,8 +272,8 @@ class OwnershipTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "gate"):
                 processes.worker([json.dumps(["inert-cargo"])], io.BytesIO(b"wrong\n"))
             launch.assert_not_called()
-            self.assertEqual(processes.worker([json.dumps(["inert-cargo", "+1.85.0"])], io.BytesIO(processes.GATE)), 7)
-            launch.assert_called_once_with(["inert-cargo", "+1.85.0"], stdin=subprocess.DEVNULL, creationflags=0x08000000 if processes.os.name == "nt" else 0)
+            self.assertEqual(processes.worker([json.dumps(["inert-cargo", "+1.88.0"])], io.BytesIO(processes.GATE)), 7)
+            launch.assert_called_once_with(["inert-cargo", "+1.88.0"], stdin=subprocess.DEVNULL, creationflags=0x08000000 if processes.os.name == "nt" else 0)
 
     def test_worker_hides_windows_command_and_keeps_posix_flags_zero(self):
         for platform, flags in (("nt", 0x08000000), ("posix", 0)):

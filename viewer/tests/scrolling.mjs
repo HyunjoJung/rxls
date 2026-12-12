@@ -53,7 +53,7 @@ export async function installScrollingProbe(page) {
         workers.set(id, { id, terminated: false, terminal: null, error: null });
         this.addEventListener("message", (event) => {
           const data = event.data;
-          if (data?.protocol !== "rxls.render-worker.v2" || data.type !== "result") return;
+          if (data?.protocol !== "rxls.render-worker.v3" || data.type !== "result") return;
           const record = records.get(`${id}:${data.requestId}`);
           if (!record || !pending(record)) return;
           if (!replays.has(event)) {
@@ -119,7 +119,7 @@ export async function installScrollingProbe(page) {
         };
         const originalPost = this.postMessage.bind(this);
         this.postMessage = (data, ...rest) => {
-          if (data?.protocol === "rxls.render-worker.v2" && data.type === "request") {
+          if (data?.protocol === "rxls.render-worker.v3" && data.type === "request") {
             const key = `${id}:${data.requestId}`;
             if (records.size >= 512 || records.has(key)) {
               overflow = true;

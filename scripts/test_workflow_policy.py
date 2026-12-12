@@ -108,6 +108,7 @@ class WorkflowPolicyTests(unittest.TestCase):
 
     def test_mcp_packaging_rejects_unbound_source_and_mutable_cargo(self) -> None:
         original = CI_WORKFLOW.read_text(encoding="utf-8")
+        mcp_job = self.policy._yaml_blocks(original, "mcp:", 2)[0]
         mutations = {
             "mutable cargo": original.replace(
                 "rustup toolchain install 1.96.1 --profile minimal --no-self-update",
@@ -118,7 +119,8 @@ class WorkflowPolicyTests(unittest.TestCase):
             "bare package": original + "\n      - run: cargo package --manifest-path bindings/mcp/Cargo.toml --locked\n",
             "missing receipt": original.replace(
                 "path: bindings/mcp/target/package-candidate/*", "path: bindings/mcp/target/release/*", 1),
-            "wrong MCP compiler": original.replace("toolchain: 1.88.0", "toolchain: stable", 1),
+            "wrong MCP compiler": original.replace(
+                mcp_job, mcp_job.replace("toolchain: 1.88.0", "toolchain: stable", 1), 1),
             "unbounded MCP job": original.replace("    timeout-minutes: 45\n", "", 1),
         }
         for name, text in mutations.items():
@@ -146,23 +148,25 @@ class WorkflowPolicyTests(unittest.TestCase):
         valid = (
             "steps:\n"
             "  - uses: actions/setup-node@"
-            "820762786026740c76f36085b0efc47a31fe5020 # v7.0.0\n"
+            "8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0\n"
         )
         self.assertEqual(self.policy.audit_action_pins(path, valid), [])
 
         mutations = {
             "commit": valid.replace(
-                "820762786026740c76f36085b0efc47a31fe5020", "a" * 40
+                "8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce", "a" * 40
             ),
-            "comment": valid.replace("# v7.0.0", "# v6.5.0"),
+            "comment": valid.replace("# v7.2.0", "# v7.1.0"),
         }
         for name, workflow in mutations.items():
             with self.subTest(name=name):
                 self.assertTrue(self.policy.audit_action_pins(path, workflow))
 
-    def test_codeql_and_pages_require_reviewed_identity_and_comment(self) -> None:
+    def test_reviewed_actions_require_matching_identity_and_comment(self) -> None:
         path = Path(".github/workflows/example.yml")
         for action in (
+            "actions/setup-python",
+            "Swatinem/rust-cache",
             "github/codeql-action/init",
             "github/codeql-action/analyze",
             "actions/deploy-pages",
@@ -180,8 +184,8 @@ class WorkflowPolicyTests(unittest.TestCase):
 
     def test_codeql_rejects_updating_only_one_action(self) -> None:
         original = CODEQL_WORKFLOW.read_text(encoding="utf-8")
-        updated = "1c5b675653bb5c22dbe9b12b556ec555138e09fd # v4.38.1"
-        previous = "db488ddef3bf6cb639b32c2e9a7c0a7ea8271d28 # v4.37.8"
+        updated = "33d7b85da1a04171e211befe2c739303b9a4c066 # v4.39.3"
+        previous = "24c54180a607b1449ed407dd24f251e4e9147c8d # v4.38.3"
         for action in ("init", "analyze"):
             modified = original.replace(
                 f"github/codeql-action/{action}@{updated}",
@@ -4921,6 +4925,32 @@ steps:
             workflow,
         )
         self.assertIn('installed="target/installed-product/bin/', workflow)
+
+    def test_publication_rejects_development_identity_bypass(self) -> None:
+        workflow = RELEASE_WORKFLOW.read_text(encoding="utf-8")
+        changed = workflow.replace(
+            "run: python3 scripts/check_release_identity.py\n",
+            "run: python3 scripts/check_release_identity.py --allow-unreleased\n", 1,
+        )
+        self.assertNotEqual(changed, workflow)
+        self.assertTrue(self.policy.audit_core_release_evidence(Path("release.yml"), changed))
+
+    def test_ci_requires_unconditional_fresh_consumers_after_locked_builds(self) -> None:
+        workflow = CI_WORKFLOW.read_text(encoding="utf-8")
+        step = (
+            "      - name: Verify fresh MSRV consumers\n"
+            "        run: python3 scripts/check_fresh_consumers.py --output target/fresh-consumers/report.json\n"
+        )
+        self.assertEqual(workflow.count(step), 1)
+        for changed in (
+            workflow.replace(step, ""),
+            workflow.replace(step, step.replace("        run:", "        if: false\n        run:")),
+            workflow.replace(step, step.replace("        run:", "        continue-on-error: true\n        run:")),
+            workflow.replace(step, "").replace("      - name: Build (.xls-only)\n", step + "      - name: Build (.xls-only)\n"),
+        ):
+            with self.subTest(change=changed):
+                self.assertNotEqual(changed, workflow)
+                self.assertTrue(self.policy.audit_ci_package_versions(Path("ci.yml"), changed))
 
     def test_ci_package_lanes_use_the_source_release_identity(self) -> None:
         workflow = CI_WORKFLOW.read_text(encoding="utf-8")

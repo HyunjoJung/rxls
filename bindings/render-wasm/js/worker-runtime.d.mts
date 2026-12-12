@@ -12,6 +12,7 @@ export interface RenderWasmSession {
   renderViewportTileJson?(sheetIndex: number, geometryId: string, revision: string, rectJson: string, namespace: string): RenderMaybePromise<string>;
   releaseViewport?(sheetIndex: number, geometryId: string, revision: string): boolean;
   inspectionJson(): RenderMaybePromise<string>;
+  /** Protocol v3 requires EditState schema 2, including the session observation. */
   editStateJson(): RenderMaybePromise<string>;
   readCellJson(
     sheetIndex: number,

@@ -54,7 +54,7 @@ RSS_BOUNDARY_MAX_DURATION_MS = 2000
 RSS_BOUNDARY_MAX_GAP_MS = 100
 RSS_BOUNDARY_MINIMUM_GROWTH_BYTES = 96 * 1024 * 1024
 NETWORK_PROOF_WORKERS = 2
-NETWORK_PROOF_REQUESTS = 19
+NETWORK_PROOF_REQUESTS = 22
 SUPPORTED_PLATFORMS = {"darwin", "linux"}
 HEAD_SHA_RE = re.compile(r"[0-9a-f]{40}\Z")
 SHA256_RE = re.compile(r"[0-9a-f]{64}\Z")
@@ -812,8 +812,10 @@ def _parse_mode_log(
     _require(
         client_deadline == HARD_STOP_DEADLINE_MS
         and 0 <= client_elapsed <= client_deadline
-        and deadline == absence_deadline == NATIVE_HARD_STOP_DEADLINE_MS
-        and 0 < elapsed <= absence_elapsed <= deadline,
+        and deadline == HARD_STOP_DEADLINE_MS
+        and absence_deadline == NATIVE_HARD_STOP_DEADLINE_MS
+        and 0 < elapsed <= deadline
+        and elapsed <= absence_elapsed <= absence_deadline,
         f"{mode}_hard_stop",
     )
     return {
@@ -1179,7 +1181,7 @@ def validate_summary(
             isinstance(hard_stop, dict)
             and hard_stop
             == {
-                "deadline_ms": NATIVE_HARD_STOP_DEADLINE_MS,
+                "deadline_ms": HARD_STOP_DEADLINE_MS,
                 "elapsed_ms": hard_stop.get("elapsed_ms"),
                 "client_deadline_ms": HARD_STOP_DEADLINE_MS,
                 "client_elapsed_ms": hard_stop.get("client_elapsed_ms"),
@@ -1191,7 +1193,7 @@ def validate_summary(
                 "wasm_frame_confirmed": True,
             }
             and _positive_int(
-                hard_stop.get("elapsed_ms"), maximum=NATIVE_HARD_STOP_DEADLINE_MS
+                hard_stop.get("elapsed_ms"), maximum=HARD_STOP_DEADLINE_MS
             )
             and _nonnegative_int(
                 hard_stop.get("client_elapsed_ms"), maximum=HARD_STOP_DEADLINE_MS
@@ -1200,7 +1202,7 @@ def validate_summary(
                 hard_stop.get("absence_elapsed_ms"), maximum=NATIVE_HARD_STOP_DEADLINE_MS
             )
             and _positive_int(
-                hard_stop.get("deadline_ms"), maximum=NATIVE_HARD_STOP_DEADLINE_MS
+                hard_stop.get("deadline_ms"), maximum=HARD_STOP_DEADLINE_MS
             )
             and _positive_int(
                 hard_stop.get("client_deadline_ms"), maximum=HARD_STOP_DEADLINE_MS
