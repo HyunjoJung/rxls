@@ -2141,7 +2141,7 @@ mod tests {
             .color([0x11, 0x22, 0x33])
             .fill([0xDD, 0xEE, 0xFF])
             .align(HAlign::Center)
-            .valign(VAlign::Center)
+            .valign(VAlign::Middle)
             .wrap()
             .border(Border {
                 left: BorderStyle::Thin,

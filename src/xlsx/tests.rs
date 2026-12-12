@@ -3214,6 +3214,39 @@ fn direct_xf_masks_retain_explicit_resets_and_complete_builtin_formats() {
 }
 
 #[test]
+fn xlsx_alignment_uses_spreadsheetml_values() {
+    use crate::{HAlign, VAlign};
+
+    for (horizontal, vertical, expected_h, expected_v) in [
+        ("justify", "justify", None, Some(VAlign::Center)),
+        ("start", "middle", None, None),
+        ("end", "distributed", None, Some(VAlign::Center)),
+        (
+            "centerContinuous",
+            "top",
+            Some(HAlign::Center),
+            Some(VAlign::Top),
+        ),
+        (
+            "distributed",
+            "center",
+            Some(HAlign::Center),
+            Some(VAlign::Center),
+        ),
+        ("left", "bottom", Some(HAlign::Left), Some(VAlign::Bottom)),
+        ("right", "unknown", Some(HAlign::Right), None),
+    ] {
+        let xml = format!(
+            r#"<styleSheet><cellXfs><xf><alignment horizontal="{horizontal}" vertical="{vertical}"/></xf></cellXfs></styleSheet>"#
+        );
+        let styles = parse_styles(&xml, &ThemeColors::default());
+        let alignment = styles.cell_styles[0].align.as_ref().unwrap();
+        assert_eq!(alignment.horizontal, expected_h, "{horizontal}");
+        assert_eq!(alignment.vertical, expected_v, "{vertical}");
+    }
+}
+
+#[test]
 fn xlsx_normal_font_provenance_requires_exact_integral_source_agreement() {
     let styles = |first_size: &str,
                   normal_size: &str,

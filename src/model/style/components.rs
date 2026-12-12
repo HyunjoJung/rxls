@@ -138,7 +138,7 @@ pub enum HAlign {
 }
 
 impl HAlign {
-    /// Return the string representation of horizontal alignment enum member
+    /// Return the canonical spelling used when writing XLSX.
     pub const fn as_str(&self) -> &'static str {
         match self {
             Self::Center => "center",
@@ -180,17 +180,21 @@ impl TryFrom<String> for HAlign {
 pub enum VAlign {
     /// Top.
     Top,
-    /// Center.
-    Center,
+    /// Middle.
+    Middle,
     /// Bottom.
     Bottom,
 }
 
 impl VAlign {
-    /// Return the string representation of vertical alignment enum member
+    /// Alias for [`VAlign::Middle`], matching the XLSX spelling.
+    #[allow(non_upper_case_globals)]
+    pub const Center: Self = Self::Middle;
+
+    /// Return the canonical spelling used when writing XLSX.
     pub const fn as_str(&self) -> &'static str {
         match self {
-            Self::Center => "center",
+            Self::Middle => "center",
             Self::Top => "top",
             Self::Bottom => "bottom",
         }
