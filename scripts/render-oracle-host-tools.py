@@ -8,6 +8,7 @@ from contextlib import contextmanager
 import ctypes
 from datetime import datetime
 import hashlib
+import http.client
 import importlib.metadata
 import json
 import os
@@ -16,6 +17,7 @@ import platform
 import re
 import shutil
 import signal
+import socket
 import stat
 import subprocess
 import sys
@@ -57,6 +59,7 @@ APT_COMPANION_SOURCES = {
     "p11-kit-modules": "libp11-kit0",
     "zlib1g-dev": "zlib1g",
 }
+APT_RESTORATION_ATTEMPTS = 3
 APT_RESTORATION_TIMEOUT_SECONDS = 30
 APT_RESTORATION_DEADLINE_SECONDS = 60
 MAX_APT_RESTORATION_BYTES = 4 * 1024 * 1024
@@ -1302,10 +1305,34 @@ def restoration_download_deadline():
         signal.signal(signal.SIGALRM, previous)
 
 
+def restoration_download_failure(error: OSError | http.client.IncompleteRead) -> tuple[str, bool]:
+    """Report only a status or exception type, never remote text or URLs."""
+    if isinstance(error, urllib.error.HTTPError):
+        status = error.code
+        error.close()
+        if status in (404, 410):
+            return f"apt_restoration_unavailable HTTP {status}", False
+        return f"apt_restoration_download HTTP {status}", status in (408, 429, 500, 502, 503, 504)
+    reason = error.reason if isinstance(error, urllib.error.URLError) else error
+    transient = isinstance(reason, (TimeoutError, ConnectionError, http.client.IncompleteRead)) or (
+        isinstance(reason, socket.gaierror) and reason.errno == socket.EAI_AGAIN
+    )
+    return f"apt_restoration_download {type(reason).__name__}", transient
+
+
 def download_apt_restoration(record: dict[str, Any]) -> bytes:
-    """Read at most the pinned size plus one with a total wall-clock limit."""
+    """Retry transient transport failures within one wall-clock budget per archive."""
     with restoration_download_deadline():
-        return read_apt_restoration_response(record)
+        for attempt in range(1, APT_RESTORATION_ATTEMPTS + 1):
+            try:
+                return read_apt_restoration_response(record)
+            except (OSError, http.client.IncompleteRead) as error:
+                detail, transient = restoration_download_failure(error)
+                message = f"{detail} {record['name']}={record['version']} (attempt {attempt})"
+                if not transient or attempt == APT_RESTORATION_ATTEMPTS:
+                    raise HostToolError(message) from error
+                print(message, file=sys.stderr)
+            time.sleep(attempt)
 
 
 def read_apt_restoration_response(record: dict[str, Any]) -> bytes:
@@ -1313,29 +1340,26 @@ def read_apt_restoration_response(record: dict[str, Any]) -> bytes:
     deadline = time.monotonic() + APT_RESTORATION_DEADLINE_SECONDS
     request = urllib.request.Request(record["url"], headers={"Accept-Encoding": "identity"})
     opener = urllib.request.build_opener(NoRestorationRedirect())
-    try:
-        with opener.open(request, timeout=APT_RESTORATION_TIMEOUT_SECONDS) as response:
-            if response.status != 200 or response.geturl() != record["url"]:
-                raise HostToolError("apt_restoration_response")
-            length = response.headers.get("Content-Length")
-            if length is not None and length != str(size):
+    with opener.open(request, timeout=APT_RESTORATION_TIMEOUT_SECONDS) as response:
+        if response.status != 200 or response.geturl() != record["url"]:
+            raise HostToolError("apt_restoration_response")
+        length = response.headers.get("Content-Length")
+        if length is not None and length != str(size):
+            raise HostToolError("apt_restoration_size")
+        if response.headers.get("Content-Encoding", "identity") != "identity":
+            raise HostToolError("apt_restoration_response")
+        payload = bytearray()
+        while len(payload) <= size:
+            if time.monotonic() >= deadline:
+                raise HostToolError("apt_restoration_timeout")
+            chunk = response.read1(min(64 * 1024, size + 1 - len(payload)))
+            if time.monotonic() >= deadline:
+                raise HostToolError("apt_restoration_timeout")
+            if not chunk:
+                break
+            payload.extend(chunk)
+            if len(payload) > size:
                 raise HostToolError("apt_restoration_size")
-            if response.headers.get("Content-Encoding", "identity") != "identity":
-                raise HostToolError("apt_restoration_response")
-            payload = bytearray()
-            while len(payload) <= size:
-                if time.monotonic() >= deadline:
-                    raise HostToolError("apt_restoration_timeout")
-                chunk = response.read1(min(64 * 1024, size + 1 - len(payload)))
-                if time.monotonic() >= deadline:
-                    raise HostToolError("apt_restoration_timeout")
-                if not chunk:
-                    break
-                payload.extend(chunk)
-                if len(payload) > size:
-                    raise HostToolError("apt_restoration_size")
-    except (OSError, urllib.error.URLError) as error:
-        raise HostToolError("apt_restoration_download") from error
     result = bytes(payload)
     verify_restoration_payload(result, record)
     return result

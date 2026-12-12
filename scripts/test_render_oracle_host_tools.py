@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+from contextlib import nullcontext
 import hashlib
 import importlib.util
 import io
@@ -479,6 +480,48 @@ class RenderOracleHostToolsTests(unittest.TestCase):
             self.assertEqual(output.getvalue(), "/safe/pkg.deb\n")
             self.assertEqual(fetch.call_args.args[1], Path("/safe"))
 
+    def test_restoration_retries_transient_errors_on_the_same_pinned_url(self) -> None:
+        record, payload = restoration_fixture()
+        opener = mock.Mock()
+        opener.open.side_effect = [
+            MODULE.urllib.error.HTTPError(record["url"], 503, "unavailable", {}, None),
+            MODULE.urllib.error.URLError(ConnectionResetError()),
+            RestorationResponse(payload, record),
+        ]
+        with (
+            mock.patch.object(MODULE, "restoration_download_deadline", return_value=nullcontext()) as deadline,
+            mock.patch.object(MODULE.urllib.request, "build_opener", return_value=opener),
+            mock.patch.object(MODULE.time, "sleep") as sleep,
+        ):
+            self.assertEqual(MODULE.download_apt_restoration(record), payload)
+        deadline.assert_called_once()
+        self.assertEqual([call.args[0].full_url for call in opener.open.call_args_list],
+                         [record["url"]] * 3)
+        self.assertEqual(sleep.call_count, 2)
+
+    def test_restoration_http_failures_report_package_status_and_bound_attempts(self) -> None:
+        record, _ = restoration_fixture()
+        for status, attempts in ((404, 1), (410, 1), (403, 1), (429, 3), (502, 3)):
+            with self.subTest(status=status):
+                opener = mock.Mock()
+                opener.open.side_effect = MODULE.urllib.error.HTTPError(
+                    record["url"], status, "private response detail", {}, None
+                )
+                with (
+                    mock.patch.object(MODULE, "restoration_download_deadline", return_value=nullcontext()),
+                    mock.patch.object(MODULE.urllib.request, "build_opener", return_value=opener),
+                    mock.patch.object(MODULE.time, "sleep") as sleep,
+                    self.assertRaises(MODULE.HostToolError) as failure,
+                ):
+                    MODULE.download_apt_restoration(record)
+                self.assertIn(record["name"], str(failure.exception))
+                self.assertIn(f"HTTP {status}", str(failure.exception))
+                if status in (404, 410):
+                    self.assertIn("apt_restoration_unavailable", str(failure.exception))
+                self.assertNotIn("private", str(failure.exception))
+                self.assertEqual(opener.open.call_count, attempts)
+                self.assertEqual(sleep.call_count, attempts - 1)
+
     def test_restoration_download_bounds_and_authenticates_before_inspection(self) -> None:
         record, payload = restoration_fixture()
         for content, code in (
@@ -499,6 +542,7 @@ class RenderOracleHostToolsTests(unittest.TestCase):
                             with self.assertRaisesRegex(MODULE.HostToolError, code):
                                 MODULE.download_apt_restoration(record)
                         inspect.assert_not_called()
+                opener.open.assert_called_once()
                 self.assertLessEqual(response.bytes_read, len(payload) + 1)
                 self.assertTrue(all(0 < size <= len(payload) + 1 for size in response.read_sizes))
                 self.assertEqual(opener.open.call_args.kwargs["timeout"], 30)
@@ -526,8 +570,11 @@ class RenderOracleHostToolsTests(unittest.TestCase):
             MODULE.NoRestorationRedirect().redirect_request(None, None, 302, "", {}, record["url"])
         opener = mock.Mock()
         opener.open.side_effect = TimeoutError("bounded timeout")
-        with mock.patch.object(MODULE.urllib.request, "build_opener", return_value=opener):
-            with self.assertRaisesRegex(MODULE.HostToolError, "apt_restoration_download"):
+        with (
+            mock.patch.object(MODULE.urllib.request, "build_opener", return_value=opener),
+            mock.patch.object(MODULE.time, "sleep"),
+        ):
+            with self.assertRaisesRegex(MODULE.HostToolError, "apt_restoration_download TimeoutError"):
                 MODULE.download_apt_restoration(record)
         opener.open.side_effect = None
         opener.open.return_value = RestorationResponse(payload, record)
