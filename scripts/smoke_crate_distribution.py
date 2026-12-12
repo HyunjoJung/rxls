@@ -4,8 +4,10 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -120,7 +122,7 @@ def _safe_extract_crate(crate: Path, destination: Path) -> Path:
     return package_root
 
 
-def _package_version(package_root: Path) -> str:
+def _package_versions(package_root: Path) -> tuple[str, str]:
     manifest = tomllib.loads((package_root / "Cargo.toml").read_text(encoding="utf-8"))
     package = manifest.get("package", {})
     if package.get("name") != "rxls":
@@ -128,25 +130,30 @@ def _package_version(package_root: Path) -> str:
     version = package.get("version")
     if not isinstance(version, str) or not version:
         raise SmokeError("crate archive has no package version")
-    return version
+    rust_version = package.get("rust-version", "1.85")
+    if not isinstance(rust_version, str) or not re.fullmatch(r"[0-9]+(?:\.[0-9]+){1,2}", rust_version):
+        raise SmokeError("crate archive has an invalid package rust-version")
+    return version, rust_version
 
 
 def _toml_path(path: Path) -> str:
     return path.as_posix().replace('"', '\\"')
 
 
-def _write_consumer(consumer: Path, dependency: str) -> None:
+def _write_consumer(consumer: Path, dependency: str, rust_version: str) -> None:
     (consumer / "src").mkdir(parents=True)
     (consumer / "Cargo.toml").write_text(
         """[package]
 name = "rxls-distribution-smoke"
 version = "0.0.0"
 edition = "2021"
+rust-version = "RUST_FLOOR"
+resolver = "3"
 publish = false
 
 [dependencies]
 rxls = { DEPENDENCY, default-features = false, features = ["xlsx"] }
-""".replace("DEPENDENCY", dependency),
+""".replace("RUST_FLOOR", rust_version).replace("DEPENDENCY", dependency),
         encoding="utf-8",
     )
     (consumer / "src" / "main.rs").write_text(
@@ -206,6 +213,32 @@ def _installed_binary(install_root: Path) -> Path:
     raise SmokeError("cargo install did not produce an rxls executable")
 
 
+def _consumer_resolution(consumer: Path) -> dict[str, object]:
+    identities: dict[str, object] = {}
+    parsed = {}
+    for name in ("Cargo.toml", "Cargo.lock"):
+        path = consumer / name
+        if not path.is_file() or path.stat().st_size > 1024 * 1024:
+            raise SmokeError(f"consumer resolution file is absent or exceeds 1 MiB: {name}")
+        with path.open("rb") as stream:
+            data = stream.read(1024 * 1024 + 1)
+        if len(data) > 1024 * 1024:
+            raise SmokeError(f"consumer resolution file exceeds 1 MiB: {name}")
+        text = data.decode("utf-8")
+        parsed[name] = tomllib.loads(text)
+        identities[name] = {"bytes": len(data), "sha256": hashlib.sha256(data).hexdigest()}
+    package = parsed["Cargo.toml"]["package"]
+    packages = parsed["Cargo.lock"].get("package", [])
+    if not packages or len(packages) > 4096:
+        raise SmokeError("consumer resolution must contain bounded nonempty packages")
+    return {
+        "rust_version": package["rust-version"],
+        "resolver": package["resolver"],
+        "files": identities,
+        "packages": [{"name": item["name"], "version": item["version"], "source": item.get("source"), "checksum": item.get("checksum")} for item in packages],
+    }
+
+
 def smoke(args: argparse.Namespace) -> dict[str, object]:
     fixture = args.fixture.resolve()
     if not fixture.is_file():
@@ -218,7 +251,7 @@ def smoke(args: argparse.Namespace) -> dict[str, object]:
 
         if args.crate is not None:
             package_root = _safe_extract_crate(args.crate.resolve(), source_root)
-            version = _package_version(package_root)
+            version, rust_version = _package_versions(package_root)
             dependency = f'path = "{_toml_path(package_root)}"'
             install_command = [
                 args.cargo,
@@ -233,6 +266,7 @@ def smoke(args: argparse.Namespace) -> dict[str, object]:
             mode = "local-crate"
             source_name = args.crate.name
         else:
+            rust_version = "1.85"  # Published core through 0.1.4.
             version = args.registry_version
             if not version or version.startswith(("<", ">", "=", "~", "^")):
                 raise SmokeError("--registry-version must be a plain exact version")
@@ -254,7 +288,7 @@ def smoke(args: argparse.Namespace) -> dict[str, object]:
         isolated_fixture = work / f"fixture{fixture.suffix}"
         shutil.copyfile(fixture, isolated_fixture)
         consumer = work / "consumer"
-        _write_consumer(consumer, dependency)
+        _write_consumer(consumer, dependency, rust_version)
 
         env = os.environ.copy()
         env["CARGO_TARGET_DIR"] = str(work / "cargo-target")
@@ -265,6 +299,12 @@ def smoke(args: argparse.Namespace) -> dict[str, object]:
             cwd=work,
             env=env,
         )
+        resolution = _consumer_resolution(consumer)
+        if args.write_report is not None:
+            args.write_report.parent.mkdir(parents=True, exist_ok=True)
+            args.write_report.with_suffix(".consumer-resolution.json").write_text(
+                json.dumps(resolution, indent=2, sort_keys=True) + "\n", encoding="utf-8"
+            )
         consumer_result = _run(
             [
                 args.cargo,
@@ -320,6 +360,7 @@ def smoke(args: argparse.Namespace) -> dict[str, object]:
         "version": version,
         "external_consumer": "passed",
         "cargo_install": "passed",
+        "consumer_resolution": resolution,
         "cli": {
             "version": "passed",
             "help_stdout": "passed",

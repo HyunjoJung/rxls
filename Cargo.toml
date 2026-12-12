@@ -21,9 +21,13 @@ exclude = [
     "extensions/",
     "fuzz/",
     "oss-fuzz/",
+    "packages/",
     "render/",
     # Repository-only adapter and release orchestration requires excluded
     # bindings/workflow inputs. Keep core consumer smoke, fixtures and examples.
+    "scripts/binary_candidate.py",
+    "scripts/binary_process.py",
+    "scripts/binary_smoke.py",
     "scripts/build-wasm-package.sh",
     "scripts/check_wasm_package.py",
     "scripts/test_npm_dry_run.py",
@@ -78,6 +82,7 @@ exclude = [
     "scripts/run-render-oracle-container.py",
     "scripts/smoke-render-oracle-runtime.py",
     "scripts/summarize-render-oracle-failure.py",
+    "scripts/test_*.py",
     "scripts/test_check_render_parity_baseline.py",
     "scripts/test_check_authored_print_parity.py",
     "scripts/test_check_ooxml_row_oracle.py",

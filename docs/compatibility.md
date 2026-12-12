@@ -28,6 +28,13 @@ package version. See the [installed-consumer checks](validation.md#installed-dis
 for the scope of the registry audit. Historical `0.1.3` evidence retains its
 original version and Rust 1.85 baseline.
 
+Installing registry `rxls = "=0.1.3"` does not select the APIs added in 0.1.4.
+The batch examples in [Formula support](formulas.md) and
+[Preservation and editing](preservation.md) work with `rxls = "=0.1.4"` or an
+appropriate source checkout. Their evaluator budgets and edit limits
+are separate contracts; successful evaluation is not proof that a cache value
+can be written to XLSX.
+
 ## Format matrix
 
 | Format | Read | Create | Preserve and edit | Cargo requirement |

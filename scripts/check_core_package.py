@@ -47,6 +47,7 @@ FORBIDDEN_TOP_LEVEL = {
     "fuzz",
     "local",
     "oss-fuzz",
+    "packages",
     "render",
     "target",
 }
@@ -109,6 +110,9 @@ FORBIDDEN_RENDER_SCRIPTS = {
     "test_summarize_render_oracle_failure.py",
 }
 FORBIDDEN_RELEASE_SCRIPTS = {
+    "binary_candidate.py",
+    "binary_process.py",
+    "binary_smoke.py",
     "build-wasm-package.sh",
     "check_fresh_consumers.py",
     "check_wasm_package.py",
@@ -233,6 +237,16 @@ def validate(
                             continue
                         if relative[0] in FORBIDDEN_TOP_LEVEL:
                             errors.append(f"forbidden package subtree: {relative[0]}")
+                        if (
+                            len(relative) == 2
+                            and relative[0] == "scripts"
+                            and relative[1].startswith("test_")
+                            and relative[1].endswith(".py")
+                        ):
+                            errors.append(
+                                "Python tooling-test/support script entered the core package: "
+                                f"{relative[1]}"
+                            )
                         if (
                             len(relative) == 2
                             and relative[0] == "scripts"

@@ -25,7 +25,8 @@ cargo add rxls@0.1.4 --features full
 
 Want to help? Start with a [good first issue](https://github.com/HyunjoJung/rxls/issues?q=is%3Aissue%20is%3Aopen%20label%3A%22good%20first%20issue%22)
 and the [first-contribution guide](CONTRIBUTING.md#your-first-contribution).
-See the [roadmap](ROADMAP.md) for project direction and focused contribution priorities.
+See [First successful file operation](docs/first-success.md) for Rust, CLI, browser and MCP entry points,
+and the [roadmap](ROADMAP.md) for project direction and focused contribution priorities.
 
 ## Why rxls
 
@@ -97,7 +98,19 @@ for sheet in &workbook.sheets {
 `Workbook::open` detects the container from its bytes. The same call works for
 every enabled read format.
 
+From a source checkout, run the self-contained [typed-row example](examples/typed_rows.rs)
+with `serde` enabled (`xlsx` is enabled by default):
+
+```sh
+cargo +1.88.0 run --locked --features serde --example typed_rows
+```
+
 ### Create a styled XLSX
+
+`Workbook::to_xlsx_checked` creates a new XLSX package from the common model,
+including models read with `Workbook::open`. For supported edits to an existing
+XLSX/XLSM template, use `Spreadsheet` to retain its existing styles, theme, and
+column records.
 
 ```rust
 use rxls::{CellStyle, HAlign, Workbook};
@@ -203,6 +216,13 @@ for compatible clients such as VSCodium. The
 [GitHub release](https://github.com/HyunjoJung/rxls/releases/tag/vscode-v0.1.0)
 remains the canonical byte-level artifact: it includes the verified VSIX,
 matching SHA-256 file, exact source commit, and cross-platform CI evidence.
+
+### Editor embedding (development)
+
+Build the private [editor embed package](packages/editor-embed/README.md) from
+current source to place the spreadsheet editor in an application. Each iframe
+owns its workbook, drafts, history and worker. The parent API returns XLSX/XLSM
+copies for the host application to save.
 
 ### Video demos
 

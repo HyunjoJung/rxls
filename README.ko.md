@@ -71,6 +71,8 @@ Cargo 기능, CLI, 내보내기, WASM, 로컬 MCP의 정확한 범위는
 
 ## 빠른 시작
 
+[첫 파일 작업 안내(English)](docs/first-success.md)에서 Rust, CLI, 브라우저, MCP별 시작 경로를 확인할 수 있습니다.
+
 ### XLS, XLSX, XLSB, ODS 읽기
 
 ```rust
@@ -96,7 +98,18 @@ for sheet in &workbook.sheets {
 `Workbook::open`은 확장자가 아니라 파일 바이트의 컨테이너를 판별합니다. 해당
 Cargo 기능이 켜져 있으면 네 가지 읽기 형식에 같은 호출을 사용합니다.
 
+소스 체크아웃에서는 입력 파일 없이 [타입 행 예제](examples/typed_rows.rs)를 실행할 수 있습니다.
+`serde` 기능이 필요하며 `xlsx`는 기본으로 켜져 있습니다.
+
+```sh
+cargo +1.88.0 run --locked --features serde --example typed_rows
+```
+
 ### 서식이 있는 XLSX 만들기
+
+`Workbook::to_xlsx_checked`는 `Workbook::open`으로 읽은 모델을 포함해 공통
+모델로 새 XLSX 패키지를 생성합니다. 기존 XLSX/XLSM 템플릿의 스타일, 테마,
+열 레코드를 유지하며 지원 범위 안에서 편집할 때는 `Spreadsheet`를 사용합니다.
 
 ```rust
 use rxls::{CellStyle, HAlign, Workbook};
@@ -202,6 +215,13 @@ rxls Spreadsheet Preview 0.1.0을 설치할 수 있습니다.
 [GitHub 릴리스](https://github.com/HyunjoJung/rxls/releases/tag/vscode-v0.1.0)는
 바이트 단위 검증을 위한 기준 배포본입니다. 검증된 VSIX와 대응하는 SHA-256 파일,
 정확한 소스 커밋, 크로스 플랫폼 CI 근거를 함께 제공합니다.
+
+### 편집기 임베드 (개발용)
+
+현재 소스에서 비공개 [편집기 임베드 패키지(English)](packages/editor-embed/README.md)를
+빌드해 애플리케이션에 스프레드시트 편집기를 넣을 수 있습니다. 각 iframe은
+통합문서·입력 초안·변경 기록·worker를 독립적으로 관리합니다. 부모 API가 반환한
+XLSX/XLSM 복사본은 호스트 애플리케이션에서 저장합니다.
 
 ### 시연 영상
 
