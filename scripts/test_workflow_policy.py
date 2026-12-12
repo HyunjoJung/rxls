@@ -441,6 +441,19 @@ steps:
             self.policy.audit_release_versions(Path("release.yml"), text), []
         )
 
+    def test_core_release_pins_the_same_supported_browser_host(self) -> None:
+        original = RELEASE_WORKFLOW.read_text(encoding="utf-8")
+        for job in ("verify", "rehearse", "publish"):
+            with self.subTest(job=job):
+                prefix, header, body = original.partition(f"\n  {job}:\n")
+                self.assertTrue(header)
+                changed = prefix + header + body.replace(
+                    "    runs-on: ubuntu-24.04", "    runs-on: ubuntu-latest", 1
+                )
+                self.assertNotEqual(changed, original)
+                errors = self.policy.audit_core_release_evidence(Path("release.yml"), changed)
+                self.assertIn(f"release.yml: core release {job} must pin ubuntu-24.04", errors)
+
     def test_core_release_binds_dry_run_and_public_provenance(self) -> None:
         original = RELEASE_WORKFLOW.read_text(encoding="utf-8")
         self.assertEqual(
