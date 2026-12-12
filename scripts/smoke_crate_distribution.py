@@ -248,11 +248,15 @@ def smoke(args: argparse.Namespace) -> dict[str, object]:
         work = Path(temporary).resolve()
         source_root = work / "source"
         source_root.mkdir()
+        consumer = work / "consumer"
 
         if args.crate is not None:
             package_root = _safe_extract_crate(args.crate.resolve(), source_root)
             version, rust_version = _package_versions(package_root)
-            dependency = f'path = "{_toml_path(package_root)}"'
+            # The receipt hashes Cargo.toml verbatim. Keep the random temporary
+            # directory out of the manifest while testing the extracted crate.
+            relative_root = Path(os.path.relpath(package_root, consumer))
+            dependency = f'path = "{_toml_path(relative_root)}"'
             install_command = [
                 args.cargo,
                 "install",
@@ -266,10 +270,14 @@ def smoke(args: argparse.Namespace) -> dict[str, object]:
             mode = "local-crate"
             source_name = args.crate.name
         else:
-            rust_version = "1.85"  # Published core through 0.1.4.
             version = args.registry_version
             if not version or version.startswith(("<", ">", "=", "~", "^")):
                 raise SmokeError("--registry-version must be a plain exact version")
+            # The registry check follows publication from this exact checkout.
+            # Preserve the original floor for the five historical 0.1 releases.
+            rust_version = (
+                "1.85" if re.fullmatch(r"0\.1\.[0-4]", version) else _package_versions(ROOT)[1]
+            )
             dependency = f'version = "={version}"'
             install_command = [
                 args.cargo,
@@ -287,7 +295,6 @@ def smoke(args: argparse.Namespace) -> dict[str, object]:
 
         isolated_fixture = work / f"fixture{fixture.suffix}"
         shutil.copyfile(fixture, isolated_fixture)
-        consumer = work / "consumer"
         _write_consumer(consumer, dependency, rust_version)
 
         env = os.environ.copy()
