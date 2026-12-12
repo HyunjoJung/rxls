@@ -5,9 +5,9 @@ Scope:
 - Manifest: bindings/mcp/Cargo.toml
 - Target: Linux, macOS, and Windows (x86_64/aarch64)
 - Dependency edges: Cargo normal edges for the production target
-- Cargo lock SHA-256: 0600aba8235b20cf2b6d91b588ca76e0dc2c9f7a52e8e58c2ebb2a5328bf5888
-- Third-party packages: 94
-- Unique legal texts: 73
+- Cargo lock SHA-256: d39637f70aaaefc7d2ff56e4cc2ecc3d2d45640bae18ec391af4a5ba18536843
+- Third-party packages: 97
+- Unique legal texts: 77
 
 This notice conservatively covers every third-party crate reachable through
 normal Cargo edges for supported native targets, including proc-macro support.
@@ -83,6 +83,16 @@ Registry archive SHA-256: a6ef517f0926dd24a1582492c791b6a4818a4d94e789a334894aa1
 Legal files:
 - LICENSE-APACHE: a9040321c3712d8fd0b09cf52b17445de04a23a10165049ae187cd39e5c86be5
 - LICENSE-MIT: 73b9dc2e79c7308998dd30296e073aefaefb944a68fb89aa412c23c0edcabcaa
+
+===============================================================================
+PACKAGE: constant_time_eq 0.6.2
+Cargo source: registry+https://github.com/rust-lang/crates.io-index
+Declared license expression: CC0-1.0 OR MIT-0 OR Apache-2.0
+Registry archive SHA-256: 144e7f1de087984240b7816d47f698b414979faa6f40839c5b86d6bd47db57b7
+Legal files:
+- LICENSE-APACHE: 62c7a1e35f56406896d7aa7ca52d0cc0d272ac022b5d2796e7d6905db8a3636a
+- LICENSE-CC0: a2010f343487d3f7618affe54f789f5487602331c0a8d03f49e9a7c547cf0499
+- LICENSE-MIT0: 9a3aeb3f63659c4c6302d315e1d98784d1e8559858a47ff9562e091bb922d28d
 
 ===============================================================================
 PACKAGE: core-foundation-sys 0.8.7
@@ -742,10 +752,10 @@ Legal files:
 - LICENSE: 898b1ae9821e98daf8964c8d6c7f61641f5f5aa78ad500020771c0939ee0dea1
 
 ===============================================================================
-PACKAGE: typed-path 0.12.3
+PACKAGE: typed-path 0.13.0
 Cargo source: registry+https://github.com/rust-lang/crates.io-index
 Declared license expression: MIT OR Apache-2.0
-Registry archive SHA-256: 8e28f89b80c87b8fb0cf04ab448d5dd0dd0ade2f8891bae878de66a75a28600e
+Registry archive SHA-256: 9ce898823d8cd0f028662d2f349694b1af0a5cc9be83f1d213a00d3147445e1e
 Legal files:
 - LICENSE-APACHE: 62c7a1e35f56406896d7aa7ca52d0cc0d272ac022b5d2796e7d6905db8a3636a
 - LICENSE-MIT: 23f18e03dc49df91622fe2a76176497404e46ced8a715d9d2b67a7446571cca3
@@ -807,10 +817,28 @@ Legal files:
 - license-mit: c2cfccb812fe482101a8f04597dfc5a9991a6b2748266c47ac91b6a5aae15383
 
 ===============================================================================
-PACKAGE: zip 9.0.5
+PACKAGE: zeroize 1.9.2
+Cargo source: registry+https://github.com/rust-lang/crates.io-index
+Declared license expression: Apache-2.0 OR MIT
+Registry archive SHA-256: 85ccff8a4805aba1eaa4cd4afcd49f7557dd2cf5fd79ffc37f8959466effc5aa
+Legal files:
+- LICENSE-APACHE: cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30
+- LICENSE-MIT: 8c7516d4b27b1e495be5e38b612298b63de48d05f49cdac94f70f3cd70f8864b
+
+===============================================================================
+PACKAGE: zeroize_derive 1.5.0
+Cargo source: registry+https://github.com/rust-lang/crates.io-index
+Declared license expression: Apache-2.0 OR MIT
+Registry archive SHA-256: 3c50655cbb0fe3fc43170059e702f1ce5e19b84cec58dc87b037a09935c2f328
+Legal files:
+- LICENSE-APACHE: cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30
+- LICENSE-MIT: b8c6939380a400f53e11923d50fcc4dd2fa1ba8339fd9d04cda38a0251b6c9b0
+
+===============================================================================
+PACKAGE: zip 9.7.3
 Cargo source: registry+https://github.com/rust-lang/crates.io-index
 Declared license expression: MIT
-Registry archive SHA-256: 6e04976da629d3b04204ba8105b396a193af8ad2583b2c79bfb3ab8af580a11e
+Registry archive SHA-256: 63e50f7b2212e4635244be3c363b53273d159f2523eb7db3096c1d2861c1b603
 Legal files:
 - LICENSE: 58545fed1565e42d687aecec6897d35c6d37ccb71479a137c0deb2203e125c79
 
@@ -1928,7 +1956,7 @@ Referenced by:
 - syn 3.0.4/LICENSE-MIT
 - thiserror 2.0.21/LICENSE-MIT
 - thiserror-impl 2.0.21/LICENSE-MIT
-- typed-path 0.12.3/LICENSE-MIT
+- typed-path 0.13.0/LICENSE-MIT
 - unicode-ident 1.0.24/LICENSE-MIT
 - zmij 1.0.23/LICENSE-MIT
 ----- BEGIN LEGAL TEXT -----
@@ -2873,7 +2901,7 @@ Referenced by:
 ===============================================================================
 LEGAL TEXT SHA-256: 58545fed1565e42d687aecec6897d35c6d37ccb71479a137c0deb2203e125c79
 Referenced by:
-- zip 9.0.5/LICENSE
+- zip 9.7.3/LICENSE
 ----- BEGIN LEGAL TEXT -----
 The MIT License (MIT)
 
@@ -2991,6 +3019,7 @@ DEALINGS IN THE SOFTWARE.
 ===============================================================================
 LEGAL TEXT SHA-256: 62c7a1e35f56406896d7aa7ca52d0cc0d272ac022b5d2796e7d6905db8a3636a
 Referenced by:
+- constant_time_eq 0.6.2/LICENSE-APACHE
 - dyn-clone 1.0.20/LICENSE-APACHE
 - itoa 1.0.18/LICENSE-APACHE
 - libc 0.2.189/LICENSE-APACHE
@@ -3008,7 +3037,7 @@ Referenced by:
 - syn 3.0.4/LICENSE-APACHE
 - thiserror 2.0.21/LICENSE-APACHE
 - thiserror-impl 2.0.21/LICENSE-APACHE
-- typed-path 0.12.3/LICENSE-APACHE
+- typed-path 0.13.0/LICENSE-APACHE
 - unicode-ident 1.0.24/LICENSE-APACHE
 ----- BEGIN LEGAL TEXT -----
                               Apache License
@@ -4067,6 +4096,38 @@ DEALINGS IN THE SOFTWARE.
 ----- END LEGAL TEXT -----
 
 ===============================================================================
+LEGAL TEXT SHA-256: 8c7516d4b27b1e495be5e38b612298b63de48d05f49cdac94f70f3cd70f8864b
+Referenced by:
+- zeroize 1.9.2/LICENSE-MIT
+----- BEGIN LEGAL TEXT -----
+Copyright (c) 2018-2026 The RustCrypto Project Developers
+
+Permission is hereby granted, free of charge, to any
+person obtaining a copy of this software and associated
+documentation files (the "Software"), to deal in the
+Software without restriction, including without
+limitation the rights to use, copy, modify, merge,
+publish, distribute, sublicense, and/or sell copies of
+the Software, and to permit persons to whom the Software
+is furnished to do so, subject to the following
+conditions:
+
+The above copyright notice and this permission notice
+shall be included in all copies or substantial portions
+of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF
+ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED
+TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A
+PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT
+SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY
+CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION
+OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
+IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
+DEALINGS IN THE SOFTWARE.
+----- END LEGAL TEXT -----
+
+===============================================================================
 LEGAL TEXT SHA-256: 8ce0830173fdac609dfb4ea603fdc002c2f4af0dc9b1a005653f5da9cf534b18
 Referenced by:
 - slab 0.4.12/LICENSE
@@ -4404,6 +4465,155 @@ CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION
 OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
 IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
+----- END LEGAL TEXT -----
+
+===============================================================================
+LEGAL TEXT SHA-256: 9a3aeb3f63659c4c6302d315e1d98784d1e8559858a47ff9562e091bb922d28d
+Referenced by:
+- constant_time_eq 0.6.2/LICENSE-MIT0
+----- BEGIN LEGAL TEXT -----
+Permission is hereby granted, free of charge, to any person obtaining a
+copy of this software and associated documentation files (the
+"Software"), to deal in the Software without restriction, including
+without limitation the rights to use, copy, modify, merge, publish,
+distribute, sublicense, and/or sell copies of the Software, and to
+permit persons to whom the Software is furnished to do so.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS
+OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF
+MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT.
+IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY
+CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT,
+TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE
+SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
+----- END LEGAL TEXT -----
+
+===============================================================================
+LEGAL TEXT SHA-256: a2010f343487d3f7618affe54f789f5487602331c0a8d03f49e9a7c547cf0499
+Referenced by:
+- constant_time_eq 0.6.2/LICENSE-CC0
+----- BEGIN LEGAL TEXT -----
+Creative Commons Legal Code
+
+CC0 1.0 Universal
+
+    CREATIVE COMMONS CORPORATION IS NOT A LAW FIRM AND DOES NOT PROVIDE
+    LEGAL SERVICES. DISTRIBUTION OF THIS DOCUMENT DOES NOT CREATE AN
+    ATTORNEY-CLIENT RELATIONSHIP. CREATIVE COMMONS PROVIDES THIS
+    INFORMATION ON AN "AS-IS" BASIS. CREATIVE COMMONS MAKES NO WARRANTIES
+    REGARDING THE USE OF THIS DOCUMENT OR THE INFORMATION OR WORKS
+    PROVIDED HEREUNDER, AND DISCLAIMS LIABILITY FOR DAMAGES RESULTING FROM
+    THE USE OF THIS DOCUMENT OR THE INFORMATION OR WORKS PROVIDED
+    HEREUNDER.
+
+Statement of Purpose
+
+The laws of most jurisdictions throughout the world automatically confer
+exclusive Copyright and Related Rights (defined below) upon the creator
+and subsequent owner(s) (each and all, an "owner") of an original work of
+authorship and/or a database (each, a "Work").
+
+Certain owners wish to permanently relinquish those rights to a Work for
+the purpose of contributing to a commons of creative, cultural and
+scientific works ("Commons") that the public can reliably and without fear
+of later claims of infringement build upon, modify, incorporate in other
+works, reuse and redistribute as freely as possible in any form whatsoever
+and for any purposes, including without limitation commercial purposes.
+These owners may contribute to the Commons to promote the ideal of a free
+culture and the further production of creative, cultural and scientific
+works, or to gain reputation or greater distribution for their Work in
+part through the use and efforts of others.
+
+For these and/or other purposes and motivations, and without any
+expectation of additional consideration or compensation, the person
+associating CC0 with a Work (the "Affirmer"), to the extent that he or she
+is an owner of Copyright and Related Rights in the Work, voluntarily
+elects to apply CC0 to the Work and publicly distribute the Work under its
+terms, with knowledge of his or her Copyright and Related Rights in the
+Work and the meaning and intended legal effect of CC0 on those rights.
+
+1. Copyright and Related Rights. A Work made available under CC0 may be
+protected by copyright and related or neighboring rights ("Copyright and
+Related Rights"). Copyright and Related Rights include, but are not
+limited to, the following:
+
+  i. the right to reproduce, adapt, distribute, perform, display,
+     communicate, and translate a Work;
+ ii. moral rights retained by the original author(s) and/or performer(s);
+iii. publicity and privacy rights pertaining to a person's image or
+     likeness depicted in a Work;
+ iv. rights protecting against unfair competition in regards to a Work,
+     subject to the limitations in paragraph 4(a), below;
+  v. rights protecting the extraction, dissemination, use and reuse of data
+     in a Work;
+ vi. database rights (such as those arising under Directive 96/9/EC of the
+     European Parliament and of the Council of 11 March 1996 on the legal
+     protection of databases, and under any national implementation
+     thereof, including any amended or successor version of such
+     directive); and
+vii. other similar, equivalent or corresponding rights throughout the
+     world based on applicable law or treaty, and any national
+     implementations thereof.
+
+2. Waiver. To the greatest extent permitted by, but not in contravention
+of, applicable law, Affirmer hereby overtly, fully, permanently,
+irrevocably and unconditionally waives, abandons, and surrenders all of
+Affirmer's Copyright and Related Rights and associated claims and causes
+of action, whether now known or unknown (including existing as well as
+future claims and causes of action), in the Work (i) in all territories
+worldwide, (ii) for the maximum duration provided by applicable law or
+treaty (including future time extensions), (iii) in any current or future
+medium and for any number of copies, and (iv) for any purpose whatsoever,
+including without limitation commercial, advertising or promotional
+purposes (the "Waiver"). Affirmer makes the Waiver for the benefit of each
+member of the public at large and to the detriment of Affirmer's heirs and
+successors, fully intending that such Waiver shall not be subject to
+revocation, rescission, cancellation, termination, or any other legal or
+equitable action to disrupt the quiet enjoyment of the Work by the public
+as contemplated by Affirmer's express Statement of Purpose.
+
+3. Public License Fallback. Should any part of the Waiver for any reason
+be judged legally invalid or ineffective under applicable law, then the
+Waiver shall be preserved to the maximum extent permitted taking into
+account Affirmer's express Statement of Purpose. In addition, to the
+extent the Waiver is so judged Affirmer hereby grants to each affected
+person a royalty-free, non transferable, non sublicensable, non exclusive,
+irrevocable and unconditional license to exercise Affirmer's Copyright and
+Related Rights in the Work (i) in all territories worldwide, (ii) for the
+maximum duration provided by applicable law or treaty (including future
+time extensions), (iii) in any current or future medium and for any number
+of copies, and (iv) for any purpose whatsoever, including without
+limitation commercial, advertising or promotional purposes (the
+"License"). The License shall be deemed effective as of the date CC0 was
+applied by Affirmer to the Work. Should any part of the License for any
+reason be judged legally invalid or ineffective under applicable law, such
+partial invalidity or ineffectiveness shall not invalidate the remainder
+of the License, and in such case Affirmer hereby affirms that he or she
+will not (i) exercise any of his or her remaining Copyright and Related
+Rights in the Work or (ii) assert any associated claims and causes of
+action with respect to the Work, in either case contrary to Affirmer's
+express Statement of Purpose.
+
+4. Limitations and Disclaimers.
+
+ a. No trademark or patent rights held by Affirmer are waived, abandoned,
+    surrendered, licensed or otherwise affected by this document.
+ b. Affirmer offers the Work as-is and makes no representations or
+    warranties of any kind concerning the Work, express, implied,
+    statutory or otherwise, including without limitation warranties of
+    title, merchantability, fitness for a particular purpose, non
+    infringement, or the absence of latent or other defects, accuracy, or
+    the present or absence of errors, whether or not discoverable, all to
+    the greatest extent permissible under applicable law.
+ c. Affirmer disclaims responsibility for clearing rights of other persons
+    that may apply to the Work or any use thereof, including without
+    limitation any person's Copyright and Related Rights in the Work.
+    Further, Affirmer disclaims responsibility for obtaining any necessary
+    consents, permissions or other rights required for any use of the
+    Work.
+ d. Affirmer understands and acknowledges that Creative Commons is not a
+    party to this document and has no duty or obligation with respect to
+    this CC0 or use of the Work.
 ----- END LEGAL TEXT -----
 
 ===============================================================================
@@ -5114,6 +5324,38 @@ DEALINGS IN THE SOFTWARE.
 ----- END LEGAL TEXT -----
 
 ===============================================================================
+LEGAL TEXT SHA-256: b8c6939380a400f53e11923d50fcc4dd2fa1ba8339fd9d04cda38a0251b6c9b0
+Referenced by:
+- zeroize_derive 1.5.0/LICENSE-MIT
+----- BEGIN LEGAL TEXT -----
+Copyright (c) 2019-2026 The RustCrypto Project Developers
+
+Permission is hereby granted, free of charge, to any
+person obtaining a copy of this software and associated
+documentation files (the "Software"), to deal in the
+Software without restriction, including without
+limitation the rights to use, copy, modify, merge,
+publish, distribute, sublicense, and/or sell copies of
+the Software, and to permit persons to whom the Software
+is furnished to do so, subject to the following
+conditions:
+
+The above copyright notice and this permission notice
+shall be included in all copies or substantial portions
+of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF
+ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED
+TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A
+PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT
+SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY
+CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION
+OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
+IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
+DEALINGS IN THE SOFTWARE.
+----- END LEGAL TEXT -----
+
+===============================================================================
 LEGAL TEXT SHA-256: c16f8dcf1a368b83be78d826ea23de4079fe1b4469a0ab9ee20563f37ff3d44b
 Referenced by:
 - windows-link 0.2.1/license-apache-2.0
@@ -5564,6 +5806,8 @@ LEGAL TEXT SHA-256: cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc52
 Referenced by:
 - encoding_rs 0.8.42/LICENSE-APACHE
 - multiversion_no_op 1.0.0/LICENSE-APACHE
+- zeroize 1.9.2/LICENSE-APACHE
+- zeroize_derive 1.5.0/LICENSE-APACHE
 ----- BEGIN LEGAL TEXT -----
 
                                  Apache License

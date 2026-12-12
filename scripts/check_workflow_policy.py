@@ -2581,7 +2581,7 @@ def audit_core_release_evidence(path: Path, text: str) -> list[str]:
         "CairoSVG==2.9.1",
         "numpy==2.4.4",
         "openpyxl==3.1.5",
-        "Pillow==12.3.0",
+        "Pillow==13.0.0",
         "pyxlsb==1.0.10",
         "xlrd==2.0.2",
     ):
