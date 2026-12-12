@@ -2151,6 +2151,54 @@ fn ods_formula_without_cached_value_is_preserved() {
 }
 
 #[test]
+fn ods_alignment_preserves_inherited_values_and_reports_unsupported_properties() {
+    use crate::{HAlign, VAlign};
+
+    for (horizontal, vertical, expected_h, expected_v, losses) in [
+        ("start", "justify", HAlign::Left, VAlign::Top, 1),
+        ("end", "distributed", HAlign::Right, VAlign::Top, 1),
+        ("justify", "middle", HAlign::Left, VAlign::Center, 1),
+        ("center", "center", HAlign::Center, VAlign::Center, 0),
+        ("distributed", "bottom", HAlign::Right, VAlign::Bottom, 0),
+        ("centerContinuous", "top", HAlign::Right, VAlign::Top, 0),
+        ("unknown", "unknown", HAlign::Right, VAlign::Top, 1),
+    ] {
+        let content = format!(
+            r#"<office:document-content
+                xmlns:office="urn:oasis:names:tc:opendocument:xmlns:office:1.0"
+                xmlns:table="urn:oasis:names:tc:opendocument:xmlns:table:1.0"
+                xmlns:style="urn:oasis:names:tc:opendocument:xmlns:style:1.0"
+                xmlns:fo="urn:oasis:names:tc:opendocument:xmlns:xsl-fo-compatible:1.0">
+                <office:automatic-styles>
+                  <style:style style:name="Parent" style:family="table-cell">
+                    <style:paragraph-properties fo:text-align="right"/>
+                    <style:table-cell-properties style:vertical-align="top"/>
+                  </style:style>
+                  <style:style style:name="Child" style:family="table-cell" style:parent-style-name="Parent">
+                    <style:paragraph-properties fo:text-align="{horizontal}"/>
+                    <style:table-cell-properties style:vertical-align="{vertical}"/>
+                  </style:style>
+                </office:automatic-styles>
+                <office:body><office:spreadsheet><table:table table:name="Sheet1"><table:table-row>
+                  <table:table-cell table:style-name="Child" office:value-type="float" office:value="1"/>
+                </table:table-row></table:table></office:spreadsheet></office:body>
+            </office:document-content>"#
+        );
+        let workbook = Workbook::open(&ods_bytes(&content)).unwrap();
+        let sheet = &workbook.sheets[0];
+        let alignment = sheet.cell_style(0, 0).unwrap().align.as_ref().unwrap();
+        assert_eq!(alignment.horizontal, Some(expected_h), "{horizontal}");
+        assert_eq!(alignment.vertical, Some(expected_v), "{vertical}");
+        let unsupported = sheet
+            .style_losses()
+            .iter()
+            .find(|loss| loss.kind == StyleLossKind::UnsupportedProperty)
+            .map_or(0, |loss| loss.occurrences);
+        assert_eq!(unsupported, losses, "{horizontal}/{vertical}");
+    }
+}
+
+#[test]
 fn ods_style_cascade_retains_cell_row_column_text_and_number_formats() {
     let content = r#"<office:document-content xmlns:office="urn:oasis:names:tc:opendocument:xmlns:office:1.0" xmlns:table="urn:oasis:names:tc:opendocument:xmlns:table:1.0" xmlns:text="urn:oasis:names:tc:opendocument:xmlns:text:1.0"><office:body><office:spreadsheet><table:table table:name="Styled"><table:table-column table:style-name="Column" table:default-cell-style-name="Base" table:number-columns-repeated="2"/><table:table-row table:style-name="Row" table:default-cell-style-name="Base"><table:table-cell office:value-type="string"><text:p>row default</text:p></table:table-cell><table:table-cell table:style-name="Child" office:value-type="float" office:value="1234.5"><text:p><text:span text:style-name="Em">₩1,234.50</text:span></text:p></table:table-cell></table:table-row></table:table></office:spreadsheet></office:body></office:document-content>"#;
     let styles = r##"<office:document-styles xmlns:office="urn:oasis:names:tc:opendocument:xmlns:office:1.0" xmlns:style="urn:oasis:names:tc:opendocument:xmlns:style:1.0" xmlns:fo="urn:oasis:names:tc:opendocument:xmlns:xsl-fo-compatible:1.0" xmlns:number="urn:oasis:names:tc:opendocument:xmlns:datastyle:1.0"><office:styles><style:default-style style:family="table-cell"><style:text-properties fo:font-family="Noto Sans" fo:font-size="10pt"/></style:default-style><number:currency-style style:name="Money"><number:currency-symbol>₩</number:currency-symbol><number:number number:decimal-places="2" number:min-integer-digits="1" number:grouping="true"/></number:currency-style><style:style style:name="Base" style:family="table-cell" style:data-style-name="Money"><style:table-cell-properties fo:background-color="#ffeecc" fo:border="0.75pt solid #112233"/><style:text-properties fo:font-weight="bold"/></style:style><style:style style:name="Child" style:family="table-cell" style:parent-style-name="Base"><style:text-properties fo:color="#2244aa" fo:font-style="italic"/></style:style><style:style style:name="Row" style:family="table-row"><style:table-row-properties style:row-height="0.5in"/></style:style><style:style style:name="Column" style:family="table-column"><style:table-column-properties style:column-width="2cm"/></style:style><style:style style:name="Em" style:family="text"><style:text-properties fo:font-style="italic" fo:color="#008800"/></style:style></office:styles></office:document-styles>"##;
