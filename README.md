@@ -20,7 +20,7 @@ performs no Office automation, and spawns no subprocesses. Its parsers use
 bounded inputs and typed failures for malformed or unsupported documents.
 
 ```sh
-cargo add rxls@0.1.4 --features full
+cargo add rxls@0.2.0 --features full
 ```
 
 Want to help? Start with a [good first issue](https://github.com/HyunjoJung/rxls/issues?q=is%3Aissue%20is%3Aopen%20label%3A%22good%20first%20issue%22)
@@ -287,7 +287,7 @@ API documentation is published on [docs.rs](https://docs.rs/rxls). The
   workbook bytes never enter protocol messages or a network listener.
 
 ```sh
-cargo install rxls --version =0.1.4 --locked
+cargo install rxls --version =0.2.0 --locked
 rxls info book.xlsx
 rxls diagnose book.xlsx
 rxls csv book.xlsx --sheet 0 --max-output-bytes 1048576
@@ -303,11 +303,12 @@ bindings/mcp/target/release/rxls-mcp --root /path/to/spreadsheets
 See the [MCP server guide](bindings/mcp/README.md) for its nine tools, client
 configuration, filesystem boundary, and resource limits.
 
-The current published core is [0.1.4](https://crates.io/crates/rxls/0.1.4); the
-commands above select that version. The video demos and historical corpus/release
-evidence retain their original `0.1.3` identities. Current source changes require
-their own revision-specific checks. See [compatibility boundaries](docs/compatibility.md#release-and-source-boundaries)
-and the [0.1.4 changelog](CHANGELOG.md#014---2026-09-28).
+The native library and CLI in [0.2.0](https://crates.io/crates/rxls/0.2.0)
+require Rust 1.88 or newer. On Rust 1.85, pin
+[`rxls = "=0.1.4"`](https://crates.io/crates/rxls/0.1.4). The videos and
+historical corpus results above describe 0.1.3. See the
+[0.2.0 changelog](CHANGELOG.md#020---2026-12-13) and
+[compatibility boundaries](docs/compatibility.md#release-and-source-boundaries).
 The renderer,
 `@rxls/render-worker`, local MCP server, and VS Code preview are separately
 gated workspace surfaces and are not part of the published core crate contract.

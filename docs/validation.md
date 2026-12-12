@@ -39,10 +39,10 @@ pinned manifest and a valid SHA-256.
 
 Every core release is accepted only when the crate, tagged source, GitHub
 Release bundle, SBOM, checksums, and provenance are bound by the release
-manifest to one revision. The [published 0.1.4 release](https://github.com/HyunjoJung/rxls/releases/tag/v0.1.4)
-and [version-specific API documentation](https://docs.rs/rxls/0.1.4/rxls/) identify
-the current registry core. Subsequent source changes require fresh evidence
-for their exact candidate revision.
+manifest to one revision. The [0.2.0 release](https://github.com/HyunjoJung/rxls/releases/tag/v0.2.0)
+and [version-specific API documentation](https://docs.rs/rxls/0.2.0/rxls/) cover
+the Rust 1.88 core and CLI. Subsequent changes require fresh evidence for
+their exact candidate revision.
 
 The existing `0.1.3` evidence below remains bound to its published source.
 The immutable `v0.1.3` tag identifies source commit
@@ -142,10 +142,9 @@ release-evidence bundle.
 
 ## Installed distribution snapshot
 
-The 2026-10-13 registry audit checked the published versions listed in
-[compatibility boundaries](compatibility.md#release-and-source-boundaries)
-against crates.io, npm, Marketplace, and Open VSX, then exercised the installed
-artifacts:
+The 2026-10-13 registry audit checked core 0.1.4 and its contemporaneous
+adapters on crates.io, npm, Marketplace and Open VSX. The results below
+apply to those exact versions.
 
 - `cargo +1.85.0 install rxls --version =0.1.4 --locked` into an isolated prefix
   succeeded. The installed CLI reported `rxls 0.1.4`, read a generated XLSX,

@@ -9,11 +9,10 @@ package can be saved without silently discarding unknown content.
 
 ## Version scope
 
-The released `rxls` core **0.1.4** includes the formula-cache batch API below,
-`Spreadsheet::set_formula_cached_values`, along with `Workbook::evaluate_cells`
-and `FormulaUnsupportedReason::TextLimitExceeded`. These APIs are absent from
-registry core 0.1.3. Use `rxls = "=0.1.4"` or a reviewed source checkout for
-the batch example.
+Core **0.2.0** includes the formula-cache batch API below.
+Version 0.1.4 introduced `Spreadsheet::set_formula_cached_values`,
+`Workbook::evaluate_cells` and `FormulaUnsupportedReason::TextLimitExceeded`.
+Use `rxls = "=0.2.0"` to reproduce the current editing behavior.
 The npm `rxls-wasm` core adapter (0.1.4) and `@rxls/render-worker` (0.3.0)
 have separate public interfaces and release boundaries. See
 [Compatibility](compatibility.md) and [Formula support](formulas.md).
@@ -53,7 +52,7 @@ unannounced package rewrite.
 
 Individual operations that touch several parts use clone-and-swap mutation.
 `Spreadsheet::transaction` exposes the same rule for caller-defined batches.
-The following example works with core 0.1.3 and 0.1.4; it requires an
+The following example works with core 0.1.3, 0.1.4 and 0.2.0. It requires an
 editable `book.xlsx` containing a worksheet named `Data`:
 
 ```rust
@@ -176,7 +175,7 @@ fn main() -> rxls::Result<()> {
 The current package-preserving surface covers:
 
 - cell values, formulas with cached values, and rectangular range updates;
-- cache-only formula batches in core 0.1.4, as described above;
+- cache-only formula batches introduced in core 0.1.4, as described above;
 - document properties, defined names, active sheet, and calculation metadata;
 - sheet add, rename, delete, visibility, active-sheet, and tab-color operations;
 - row heights, column widths and visibility, panes, view state, page setup, and
@@ -189,8 +188,8 @@ Coordinate limits follow XLSX: rows are zero-based through 1,048,575 and columns
 through 16,383. Public methods return typed errors for invalid sheets,
 coordinates, relationships, or unsupported package state.
 
-The following formula-group, cell-text, dimension and sheet-title fixes are
-currently in the source checkout and will ship in a subsequent core release.
+Core 0.2.0 includes the following formula-group, cell-text, dimension and
+sheet-title fixes.
 
 Cell replacement and clearing must cover an entire shared or array formula
 group. Use `set_cell_range_values` or `clear_range` for a group spanning several

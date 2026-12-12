@@ -12,9 +12,12 @@ import sys
 import tarfile
 import tempfile
 import textwrap
+import tomllib
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
+import smoke_crate_distribution as smoke
 from smoke_crate_distribution import SmokeError, _safe_extract_crate
 from test_support import make_python_stub_executable
 
@@ -24,6 +27,22 @@ SCRIPT = ROOT / "scripts" / "smoke_crate_distribution.py"
 
 
 class CrateDistributionSmokeTests(unittest.TestCase):
+    def test_registry_consumer_uses_the_release_rust_floor(self) -> None:
+        # Inspect the actual external consumer before its first Cargo invocation.
+        def inspect_manifest(command, **kwargs):
+            self.assertEqual(command[1], "generate-lockfile")
+            path = Path(command[command.index("--manifest-path") + 1])
+            manifest = tomllib.loads(path.read_text(encoding="utf-8"))
+            self.assertEqual(manifest["package"]["rust-version"], expected)
+            self.assertEqual(manifest["dependencies"]["rxls"]["version"], "=" + version)
+            raise SmokeError("inspected consumer")
+
+        current, floor = smoke._package_versions(ROOT)
+        for version, expected in ((current, floor), ("0.1.4", "1.85")):
+            with self.subTest(version=version), patch.object(smoke, "_run", inspect_manifest):
+                with self.assertRaisesRegex(SmokeError, "inspected consumer"):
+                    smoke.smoke(smoke.parse_args(["--registry-version", version]))
+
     def test_crate_extraction_rejects_cross_platform_traversal_and_devices(self) -> None:
         drive = "C" + ":"
         extended_prefix = "\\" * 2 + "?" + "\\"
@@ -114,6 +133,8 @@ class CrateDistributionSmokeTests(unittest.TestCase):
                         assert 'edition = "2021"' in text
                         assert 'rust-version = "1.88"' in text
                         assert 'resolver = "3"' in text
+                        assert 'path = "../source/rxls-0.1.2"' in text
+                        assert (manifest.parent / "../source/rxls-0.1.2/Cargo.toml").is_file()
                         manifest.with_name("Cargo.lock").write_text('version = 4\\n\\n[[package]]\\nname = "rxls"\\nversion = "0.1.2"\\n', encoding="utf-8", newline="\\n")
                     elif args[0] == "run":
                         print("rxls external consumer ok: sheets=1")

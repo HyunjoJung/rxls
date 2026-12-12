@@ -6,10 +6,17 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
-## [0.2.0] - Unreleased
+## [0.2.0] - 2026-12-13
+
+This release covers the native Rust library and CLI. It requires Rust 1.88.
+Applications on Rust 1.85 can keep using `rxls = "=0.1.4"`. The viewer,
+renderer, npm packages, VS Code extension and MCP server have separate
+distribution schedules.
 
 ### Added
 
+- Added `VAlign::Center` as an alias of `VAlign::Middle`. Existing matches
+  keep working. XLSX and ODS continue to use their own alignment spellings.
 - Added a private editor-embed development package with independent iframe
   instances, bounded load/save/dispose calls, and the viewer's existing editing,
   history and workbook-copy behavior. Builds include matching runtime assets
@@ -35,11 +42,11 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Changed
 
-- Raised the source checkout's minimum Rust version to 1.88. Published 0.1.3
-  and 0.1.4 artifacts retain their historical Rust 1.85 requirement.
-- Updated the core and general WASM development versions to 0.2.0 and the
-  render worker to 0.4.0 for its breaking response contract. These versions
-  are reserved for the next releases; this entry does not record publication.
+- Raised the minimum Rust version from 1.85 to 1.88. The dependency graph
+  pins compatible UUID and encoding versions and uses the ZIP 9.7 patch line.
+- Updated the general WASM source version to 0.2.0 and the render worker
+  source version to 0.4.0 for its breaking response contract. Neither version
+  implies an npm publication.
 - Updated the XML reader while retaining the pinned raw-XML parser used by
   package-preserving XLSX edits.
 - Moved calculation observations into Rust session snapshots. Undo and redo
@@ -536,8 +543,8 @@ Apache POI, or runtime subprocess dependency.
   comments, metadata, charts, drawings, and editable package parts after the
   `quick-xml` migration.
 
-[Unreleased]: https://github.com/HyunjoJung/rxls/compare/v0.1.4...HEAD
-[0.2.0]: https://github.com/HyunjoJung/rxls/compare/v0.1.4...HEAD
+[Unreleased]: https://github.com/HyunjoJung/rxls/compare/v0.2.0...HEAD
+[0.2.0]: https://github.com/HyunjoJung/rxls/releases/tag/v0.2.0
 [0.1.4]: https://github.com/HyunjoJung/rxls/releases/tag/v0.1.4
 [0.1.3]: https://github.com/HyunjoJung/rxls/releases/tag/v0.1.3
 [0.1.2]: https://github.com/HyunjoJung/rxls/releases/tag/v0.1.2

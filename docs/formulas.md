@@ -9,13 +9,13 @@ is not a complete Excel calculation engine.
 
 ## Version scope
 
-The released native core is `rxls` **0.1.4** (`v0.1.4`). It provides
+The native core `rxls` **0.2.0** provides
 `Workbook::evaluate_cell`, `Workbook::evaluate_cells`,
 `Spreadsheet::set_formula_cached_values`, and
 `FormulaUnsupportedReason::TextLimitExceeded`, including the shared UTF-8 text
-budgets described below. Use `rxls = "=0.1.4"` or a reviewed source checkout
-for the batch examples. Core 0.1.3 supports single-cell evaluation but does not
-provide these batch APIs or the text-limit variant.
+budgets described below. Use `rxls = "=0.2.0"` for the examples. Release
+0.1.4 introduced the batch APIs and the text-limit variant. Core 0.1.3
+supports single-cell evaluation.
 
 The npm packages `rxls-wasm` (core adapter, 0.1.4) and
 `@rxls/render-worker` (render/edit worker, 0.3.0) are separate distributions.
@@ -71,27 +71,26 @@ AND OR NOT ISNA ISERROR ISNUMBER ISTEXT ISBLANK
 Invalid argument counts produce Excel-compatible value errors where the
 supported function contract defines them.
 
-The source checkout preserves punctuation inside double-quoted formula text:
+Core 0.2.0 preserves punctuation inside double-quoted formula text.
 `LEN("a@b.com")` returns 7 and `LEN("[x]")` returns 3. Embedded double quotes
 use doubled quotes. OpenFormula semicolon separators and bracket references
 normalize only outside quoted text; quoted sheet names keep their punctuation
 and doubled apostrophes. Actual external references and array syntax retain
 their typed fallbacks. Stored source and caches are unchanged by evaluation.
 
-The next-release source accepts the exact case-insensitive `_xlfn.IFNA(...)`
+Core 0.2.0 accepts the exact case-insensitive `_xlfn.IFNA(...)`
 storage spelling as an IFNA call. This alias applies only to function calls;
 text, defined names and sheet names retain their original meaning. Other
 qualified future functions remain outside the supported subset.
 
-The next-release source makes `ISNUMBER` inspect numeric type without converting
-text: `ISNUMBER("3")` is false. `ISBLANK` is true for an absent referenced cell,
+In 0.2.0, `ISNUMBER` checks the numeric type without converting text.
+`ISNUMBER("3")` is false. `ISBLANK` is true for an absent referenced cell,
 and false for empty text, including a formula returning `""`. `ISNA`, `ISERROR`,
 `ISNUMBER`, `ISTEXT` and `ISBLANK` inspect actual one-cell ranges without
 coercion; multi-cell and whole-axis arrays return `ArraySemantics` regardless
 of the number of stored values. Wrong arity returns `#VALUE!` first.
 
-The source checkout includes aggregate coercion fixes for the next core
-release. `SUM`, `AVERAGE`, `MIN`, `MAX` and `PRODUCT` ignore referenced text,
+In 0.2.0, `SUM`, `AVERAGE`, `MIN`, `MAX` and `PRODUCT` ignore referenced text,
 booleans and blanks, including single-cell ranges and defined references.
 Direct numeric text and booleans contribute; invalid direct text returns
 `#VALUE!`. `COUNT` ignores errors, and `COUNTA` distinguishes a missing cell
@@ -105,7 +104,7 @@ These scalar conditional and unary paths accept actual one-cell ranges;
 selected multi-cell or whole-axis arrays return `ArraySemantics`, even when
 only one value is stored. Direct bounded range aggregates remain supported.
 
-The next-release source also rounds `ROUND`, `ROUNDUP`, `ROUNDDOWN` and `TRUNC`
+Core 0.2.0 rounds `ROUND`, `ROUNDUP`, `ROUNDDOWN` and `TRUNC`
 using a bounded 15-significant-digit decimal coefficient before applying the
 requested decimal step. Nearest ties round away from zero; `ROUNDUP` moves away
 and `ROUNDDOWN`/`TRUNC` move toward zero. This removes binary scaling noise while
@@ -214,8 +213,8 @@ adapter addition is available in the source checkout.
 ## Typed fallback reasons
 
 `FormulaUnsupportedReason::code()` provides a stable machine-readable code.
-This table describes core 0.1.4; `TextLimitExceeded` was added after core
-0.1.3. Both enums are `#[non_exhaustive]`, so consumers
+This table covers 0.2.0. Core 0.1.4 introduced `TextLimitExceeded`.
+Both enums are `#[non_exhaustive]`, so consumers
 should retain a catch-all arm when matching them.
 
 | Reason | Code | Meaning |
