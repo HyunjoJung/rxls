@@ -34,7 +34,7 @@
         "executable_sha256": "02a8df1726463faedb3adef289b3d1bdeabb7785c837fd8c174023aeeeb4d312",
         "implementation": "cpython",
         "numpy_version": "2.4.4",
-        "pillow_version": "12.3.0",
+        "pillow_version": "13.0.0",
         "version": "3.14.4"
       },
       "source": {
