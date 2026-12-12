@@ -2122,7 +2122,7 @@ mod tests {
                 .workbook_set_cells(Parameters(recalc_params(&id, true)))
                 .err()
                 .expect("recalculation must fail");
-            assert!(error.contains(code), "{label}: {error}");
+            assert!(error.contains(code), "{label}: expected error code {code}");
             assert_eq!(session_snapshot(&server, &id), before, "{label}");
             // The same edit remains valid under the original non-recalculation API.
             server
