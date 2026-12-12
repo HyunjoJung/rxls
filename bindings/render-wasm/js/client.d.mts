@@ -42,6 +42,7 @@ export type {
   ViewportPreparationReport,
   ViewportIdentity,
   ViewportTileIdentity,
+  CalculationObservation,
   CloseDocumentResult,
   DocumentPropertiesInspection,
   EditableCachedCell,

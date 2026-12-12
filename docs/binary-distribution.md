@@ -9,7 +9,7 @@ remains maintainer controlled; this workflow has read-only repository access
 and does not create releases or publish packages.
 
 Names include both source versions, the full source revision and platform:
-`rxls-0.1.4-mcp-0.1.0-candidate-<40-character-sha>-windows-x64.zip`.
+`rxls-0.2.0-mcp-0.1.0-candidate-<40-character-sha>-windows-x64.zip`.
 The candidate is distinct from the published `v0.1.4` artifact. Its internal
 `candidate.json` records a prepared archive. A separate verification receipt
 records successful local or hosted execution, with the archive SHA-256 and
@@ -25,7 +25,7 @@ lock; the MCP notice retains its own locked native coverage. Distinct locked
 versions are covered separately. No runtime Rust toolchain is required to run
 these unpacked binaries.
 
-The CLI is compiled with Rust 1.85.0 and `full` plus its default CLI feature;
+The CLI is compiled with Rust 1.88.0 and `full` plus its default CLI feature;
 MCP is compiled with Rust 1.88.0. Both use release mode, locked dependencies,
 explicit native targets and separate target directories. The source must be
 an exact clean committed checkout, including nonignored untracked files.
@@ -67,7 +67,7 @@ python scripts/check_workflow_policy.py
 python scripts/binary_candidate.py build --expected-sha <full-sha> --platform windows-x64 --output-dir target/binary-candidate-attempt01
 ```
 
-Install the two pinned Rust toolchains first. Use a fresh exact clone or worktree rather
+Install the pinned Rust toolchain first. Use a fresh exact clone or worktree rather
 than deleting user files or modifying an active checkout to satisfy the
 clean-source requirement. The output directory must be fresh and below
 `target/` or `local/`. Preserve failure logs and use a new directory for each

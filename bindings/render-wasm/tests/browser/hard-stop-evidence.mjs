@@ -89,9 +89,9 @@ export function correlateHardStopTarget({
     throw new Error("hard-stop page started termination before the controller command");
   }
   const elapsedMs = Math.ceil(destroyedAtEpochMs - proof.startedEpochMs);
-  if (elapsedMs > NATIVE_HARD_STOP_DEADLINE_MS) {
+  if (elapsedMs > proof.deadlineMs) {
     throw new Error(
-      `hard-stop worker target ended after ${elapsedMs}ms, native deadline ${NATIVE_HARD_STOP_DEADLINE_MS}ms`
+      `hard-stop worker target ended after ${elapsedMs}ms, deadline ${proof.deadlineMs}ms`
     );
   }
 
@@ -128,7 +128,8 @@ export function correlateHardStopTarget({
     rejectedRequests: proof.rejectedRequests,
     wasmFrame: pauseEvidence.wasmFrame,
     elapsedMs,
-    deadlineMs: NATIVE_HARD_STOP_DEADLINE_MS,
+    deadlineMs: proof.deadlineMs,
+    absenceDeadlineMs: NATIVE_HARD_STOP_DEADLINE_MS,
     clientElapsedMs: proof.elapsedMs,
     clientDeadlineMs: proof.deadlineMs,
     absenceElapsedMs,

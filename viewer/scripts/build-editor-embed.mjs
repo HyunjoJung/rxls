@@ -1,3 +1,4 @@
+import { PROTOCOL } from "../../bindings/render-wasm/js/protocol.mjs";
 import { build } from "vite";
 import { createHash, randomUUID } from "node:crypto";
 import { copyFile, lstat, mkdir, readFile, readdir, realpath, writeFile } from "node:fs/promises";
@@ -98,7 +99,7 @@ for (const name of ["THIRD_PARTY_NOTICES.txt", "assets/THIRD_PARTY_NOTICES.txt"]
 files.push(record("THIRD_PARTY_NOTICES.txt", Buffer.from(notices)));
 files.sort((a, b) => a.path < b.path ? -1 : a.path > b.path ? 1 : 0);
 const bundleId = createHash("sha256").update(JSON.stringify(files)).digest("hex");
-const runtime = { bundleId, packageVersion: metadata.version, workerProtocol: "rxls.render-worker.v2" };
+const runtime = { bundleId, packageVersion: metadata.version, workerProtocol: PROTOCOL };
 const manifest = JSON.stringify({ schemaVersion: 1, runtime, files }, null, 2) + "\n";
 if (Buffer.byteLength(manifest) > metadataReserve) throw new Error("Editor asset manifest exceeds its reserved budget.");
 await writeFile(path.join(assets, "embed-manifest.json"), manifest, { flag: "wx" });

@@ -98,7 +98,7 @@ export function requireState(value) {
 export function requireRuntimeIdentity(value) {
   requireCondition(record(value) && DIGEST.test(value.bundleId) &&
     typeof value.packageVersion === "string" && value.packageVersion.length > 0 && value.packageVersion.length <= 64 &&
-    value.workerProtocol === "rxls.render-worker.v2", "runtime_mismatch",
+    value.workerProtocol === "rxls.render-worker.v3", "runtime_mismatch",
   "The packaged editor runtime identity is invalid.");
   return Object.freeze({ bundleId: value.bundleId, packageVersion: value.packageVersion, workerProtocol: value.workerProtocol });
 }

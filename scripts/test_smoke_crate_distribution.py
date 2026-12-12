@@ -63,7 +63,7 @@ class CrateDistributionSmokeTests(unittest.TestCase):
             package = work / "rxls-0.1.2"
             package.mkdir()
             (package / "Cargo.toml").write_text(
-                '[package]\nname = "rxls"\nversion = "0.1.2"\n',
+                '[package]\nname = "rxls"\nversion = "0.1.2"\nrust-version = "1.88"\n',
                 encoding="utf-8",
             )
             crate = work / "rxls-0.1.2.crate"
@@ -112,7 +112,7 @@ class CrateDistributionSmokeTests(unittest.TestCase):
                         manifest = Path(args[args.index("--manifest-path") + 1])
                         text = manifest.read_text(encoding="utf-8")
                         assert 'edition = "2021"' in text
-                        assert 'rust-version = "1.85"' in text
+                        assert 'rust-version = "1.88"' in text
                         assert 'resolver = "3"' in text
                         manifest.with_name("Cargo.lock").write_text('version = 4\\n\\n[[package]]\\nname = "rxls"\\nversion = "0.1.2"\\n', encoding="utf-8", newline="\\n")
                     elif args[0] == "run":
@@ -174,7 +174,7 @@ class CrateDistributionSmokeTests(unittest.TestCase):
             self.assertEqual(evidence["external_consumer"], "passed")
             self.assertEqual(evidence["cargo_install"], "passed")
             resolution = evidence["consumer_resolution"]
-            self.assertEqual(resolution["rust_version"], "1.85")
+            self.assertEqual(resolution["rust_version"], "1.88")
             self.assertEqual(resolution["resolver"], "3")
             self.assertEqual(resolution["packages"], [{"name": "rxls", "version": "0.1.2", "source": None, "checksum": None}])
             fake_lock = b'version = 4\n\n[[package]]\nname = "rxls"\nversion = "0.1.2"\n'

@@ -63,7 +63,8 @@ test("hard-stop lifecycle requires nonce, active WASM pause, destruction, and ab
       rejectedRequests: 2,
       wasmFrame: wasmPause.wasmFrame,
       elapsedMs: 400,
-      deadlineMs: 2_500,
+      deadlineMs: 1_000,
+      absenceDeadlineMs: 2_500,
       clientElapsedMs: 1,
       clientDeadlineMs: 1_000,
       absenceElapsedMs: 400,
@@ -146,23 +147,24 @@ test("client rejection and native teardown have independent exact deadlines", ()
   };
   const evidence = correlateHardStopTarget({
     ...base,
-    destroyedTargets: new Map([["hard-stop", 12_500]])
+    destroyedTargets: new Map([["hard-stop", 12_000]])
   });
-  assert.equal(evidence.elapsedMs, 2_500);
-  assert.equal(evidence.deadlineMs, 2_500);
+  assert.equal(evidence.elapsedMs, 2_000);
+  assert.equal(evidence.deadlineMs, 2_000);
+  assert.equal(evidence.absenceDeadlineMs, 2_500);
   assert.equal(evidence.clientElapsedMs, 1);
   assert.equal(evidence.clientDeadlineMs, 2_000);
   assert.equal(evidence.absenceElapsedMs, 2_500);
   assert.equal(hardStopObservationDeadlineEpochMs(base.proof), 12_500);
   assert.equal(correlateHardStopTarget({
     ...base,
-    destroyedTargets: new Map([["hard-stop", 12_500]]),
+    destroyedTargets: new Map([["hard-stop", 12_000]]),
     proof: { ...base.proof, elapsedMs: 2_000, completedEpochMs: 12_000 }
   }).clientElapsedMs, 2_000);
   assert.throws(() => correlateHardStopTarget({
     ...base,
     destroyedTargets: new Map([["hard-stop", 12_501]])
-  }), /native deadline 2500ms/);
+  }), /deadline 2000ms/);
   assert.throws(() => correlateHardStopTarget({
     ...base,
     destroyedTargets: new Map([["hard-stop", 12_000]]),

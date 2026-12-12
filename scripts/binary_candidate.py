@@ -160,7 +160,7 @@ def native_host(selected: str, compilers: dict) -> dict:
     rule = PLATFORMS[selected]
     if platform.system() != rule["system"] or platform.machine().lower() not in rule["machines"]:
         raise ValueError("native runner OS/CPU mismatch; cross compilation is not accepted")
-    for name, version in (("cli", "1.85.0"), ("mcp", "1.88.0")):
+    for name, version in (("cli", "1.88.0"), ("mcp", "1.88.0")):
         text = compilers[name]["rustc_verbose"]
         if not text.startswith(f"rustc {version} ") or f"\nhost: {rule['target']}\n" not in text:
             raise ValueError("compiler version/native host mismatch")
@@ -194,7 +194,7 @@ def validate_manifest(manifest: object, revision: str, selected: str) -> dict:
     if not isinstance(versions, dict) or set(versions) != {"cli", "mcp"} or not isinstance(compilers, dict) or set(compilers) != {"cli", "mcp"} or not isinstance(manifest.get("host"), dict):
         raise ValueError("candidate version/compiler/host metadata malformed")
     candidate_name(versions["cli"], versions["mcp"], revision, selected)
-    for name, version in (("cli", "1.85.0"), ("mcp", "1.88.0")):
+    for name, version in (("cli", "1.88.0"), ("mcp", "1.88.0")):
         compiler = compilers[name]
         if not isinstance(compiler, dict) or compiler.get("toolchain") != version or not isinstance(compiler.get("rustc_verbose"), str) or not compiler["rustc_verbose"].startswith(f"rustc {version} ") or f"\nhost: {PLATFORMS[selected]['target']}\n" not in compiler["rustc_verbose"] or not isinstance(compiler.get("cargo_version"), str) or not compiler["cargo_version"].startswith(f"cargo {version} "):
             raise ValueError("candidate native compiler metadata mismatch")
@@ -292,11 +292,11 @@ def build(root: Path, revision: str, selected: str, out: Path) -> dict:
     source_hashes = {name: sha256_file(source / name) for name in SOURCE_FILES}
     logs = out / "logs"
     compilers = {}
-    for name, version in (("cli", "1.85.0"), ("mcp", "1.88.0")):
+    for name, version in (("cli", "1.88.0"), ("mcp", "1.88.0")):
         compilers[name] = {"toolchain": version, "rustc_verbose": run(["rustc", f"+{version}", "-vV"], source, logs / f"{name}-rustc.log").decode("utf-8"), "cargo_version": run(["cargo", f"+{version}", "-V"], source, logs / f"{name}-cargo.log").decode("utf-8").strip()}
     host = native_host(selected, compilers)
     target = PLATFORMS[selected]["target"]
-    for name, version in (("cli", "1.85.0"), ("mcp", "1.88.0")):
+    for name, version in (("cli", "1.88.0"), ("mcp", "1.88.0")):
         command = ["cargo", f"+{version}", "build", "--release", "--locked", "--target", target, "--target-dir", str(out / f"work/target-{name}")]
         command += ["--features", "full", "--bin", "rxls"] if name == "cli" else ["--manifest-path", "bindings/mcp/Cargo.toml", "--bin", "rxls-mcp"]
         run(command, source, logs / f"{name}-build.log", timeout=1800)
@@ -305,7 +305,7 @@ def build(root: Path, revision: str, selected: str, out: Path) -> dict:
     run([sys.executable, "scripts/render_supply_chain.py", "notice", "--profile", "mcp", "--check", "bindings/mcp/THIRD_PARTY_NOTICES.txt"], source, logs / "notice-check.log", timeout=300, env=notice_env)
     supply = load_helper(source / "scripts/render_supply_chain.py", "native_supply_chain")
     metadata_by_binary = {}
-    for name, version, path in (("cli", "1.85.0", "Cargo.toml"), ("mcp", "1.88.0", "bindings/mcp/Cargo.toml")):
+    for name, version, path in (("cli", "1.88.0", "Cargo.toml"), ("mcp", "1.88.0", "bindings/mcp/Cargo.toml")):
         command = ["cargo", f"+{version}", "metadata", "--format-version", "1", "--locked", "--filter-platform", target, "--manifest-path", path]
         if name == "cli":
             command += ["--features", "full"]

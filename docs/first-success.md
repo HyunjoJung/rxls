@@ -9,10 +9,10 @@ their own versions; see [release/source boundaries](compatibility.md#release-and
 
 ## Rust: typed records without an input file
 
-Use Rust 1.85+ and this checkout's [typed_rows example](../examples/typed_rows.rs):
+Use Rust 1.88+ and this checkout's [typed_rows example](../examples/typed_rows.rs):
 
 ```sh
-cargo +1.85.0 run --locked --features serde --example typed_rows
+cargo +1.88.0 run --locked --features serde --example typed_rows
 ```
 
 It writes and reopens a tiny XLSX in memory, treats the header as field names and propagates
@@ -26,7 +26,7 @@ Bridge: price=88, awarded=false
 For create/read/evaluate/edit/save/reopen, run the existing [API journey](../examples/api_journeys.rs):
 
 ```sh
-cargo +1.85.0 run --locked --example api_journeys -- target/first-success.xlsx
+cargo +1.88.0 run --locked --example api_journeys -- target/first-success.xlsx
 ```
 
 That example checks the operations and writes a workbook with worksheet `Data` and value `84`
@@ -39,7 +39,7 @@ belongs to this checkout, while its public API works with the released crate.
 After the API journey above, use the current source CLI:
 
 ```sh
-cargo +1.85.0 run --locked --bin rxls -- info target/first-success.xlsx
+cargo +1.88.0 run --locked --bin rxls -- info target/first-success.xlsx
 ```
 
 The output identifies worksheet `Data`. For a registry installation instead:
