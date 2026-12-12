@@ -73,7 +73,7 @@ data:
 ```bash
 python3 -m pip install \
   "CairoSVG==2.9.0" "numpy==2.4.4" "openpyxl==3.1.5" \
-  "Pillow==12.3.0" "pyxlsb==1.0.10" "xlrd==2.0.2" "odfpy==1.4.1"
+  "Pillow==13.0.0" "pyxlsb==1.0.10" "xlrd==2.0.2" "odfpy==1.4.1"
 python3 scripts/public_hygiene_audit.py
 cargo fmt --all -- --check
 cargo clippy --all-targets --all-features --locked -- -D warnings
