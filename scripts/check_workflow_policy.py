@@ -68,16 +68,24 @@ RENDER_PACKAGE_WASM_BINDGEN_BUILD_RUST = "1.88.0"
 RENDER_PACKAGE_WASM_BINDGEN_VERSION = "0.2.129"
 REVIEWED_ACTION_ALLOWLIST = {
     "actions/setup-node": (
-        "949feb2413d6458794dcd2491c4babbbce0c15c1",
+        "8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce",
+        "v7.2.0",
+    ),
+    "actions/setup-python": (
+        "6d4fd22b20465ccc0f7354476588e8df7c9ca0e0",
         "v7.1.0",
     ),
+    "Swatinem/rust-cache": (
+        "d1527c8f67ef9af357290475d4af4b0fab8f12e0",
+        "v2.9.3",
+    ),
     "github/codeql-action/init": (
-        "24c54180a607b1449ed407dd24f251e4e9147c8d",
-        "v4.38.3",
+        "33d7b85da1a04171e211befe2c739303b9a4c066",
+        "v4.39.3",
     ),
     "github/codeql-action/analyze": (
-        "24c54180a607b1449ed407dd24f251e4e9147c8d",
-        "v4.38.3",
+        "33d7b85da1a04171e211befe2c739303b9a4c066",
+        "v4.39.3",
     ),
     "actions/deploy-pages": (
         "368f82528645a54fb793d4d04e342629a3f51346",
@@ -136,7 +144,7 @@ ORACLE_BUILDX_ACTION = (
 )
 ORACLE_CHECKOUT_ACTION = "actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1"
 ORACLE_SETUP_PYTHON_ACTION = (
-    "actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97"
+    f"actions/setup-python@{REVIEWED_ACTION_ALLOWLIST['actions/setup-python'][0]}"
 )
 ORACLE_UPLOAD_ARTIFACT_ACTION = (
     "actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9"
@@ -154,7 +162,7 @@ ORACLE_RENDER_STEP_SHA256 = (
     "042c5a9253170bd88c6496aeb307b42cb6a0ef855bdafa8e50c3eee8a3b4ba4d",
     "bb2ff7258a91fd630b1cb20e19c8276a625f295c6f52b38fe37fc4e2424e9933",
     "1266e4280f579884aef9895f70988b7a58ac80f791e5b1dae6d63bfa1b001ede",
-    "f14b7dfb812098fb6d42a40b09a3eeae8fc9f8be29182170c2ae3db46477c6bb",
+    "19c7ba4e8836788a014cf860fdb197653435fbbf8ced37136b4e9c0fa6c1fc2b",
     "99f88a9fbc95afee85f30034fee7787fc9330d942ffdffaae37e481342cf1f81",
     "d15ad995dbb356fe982c9053f55d1c266a4ead68448d375dcffbab876d3834fa",
     "d7309145407cf422dfc95d5fce782e01278fd42a8a878c31f14405033fdd833f",
@@ -188,16 +196,16 @@ ORACLE_HARDENING_IMAGE_STEP_SHA256 = (
     "0eb9eed39fa3ee4cf36536dd1c16a0ac1f0cc33b7c9c3c894445a294a5578138",
 )
 ORACLE_RENDER_WORKFLOW_SHA256 = (
-    "9dbbadd175ad28608cfa19b138ac4eaec95ede8f223ecb980e83ee7ee8d45578"
+    "bfd386ec44f9c0c806bc4e9a78700b4c3be17e9c32ead92b57b92c65ef19432c"
 )
 ORACLE_HARDENING_WORKFLOW_SHA256 = (
-    "c550d17a5313fe7eece6c46d668c25fcd7f6fa4a2ebbaabaa7d672db681ac953"
+    "4c840f66fb1ada93e9c69d244d232cc267cdb84b63ae9dc72a297f4feef193f0"
 )
 RENDER_PACKAGE_RELEASE_WORKFLOW_SHA256 = (
-    "d942304a23f0de67fb5ddcd142cff5af7ed07f133b05b9357f43e95d624e31f8"
+    "14550d939bc1ab98d08f0ca64519b012520b82de9f2e3fd24b9691ea06445e1b"
 )
 WASM_PACKAGE_RELEASE_WORKFLOW_SHA256 = (
-    "7e53b440dfe1138874536e4d108778bead06d44d6886b9d8489bd34082945b6d"
+    "d9db77d8ae74aedbbd5a3ac6ae090c33d914657d15ec253dc836a74879a45f50"
 )
 ORACLE_BUILDKIT_IMAGE = (
     "docker.io/moby/buildkit:v0.31.2@sha256:"
@@ -2429,10 +2437,8 @@ def audit_core_release_evidence(path: Path, text: str) -> list[str]:
         if len(assignment.findall(active)) != 1:
             errors.append(f"{path}: core WASM packing must pin exact {name}={value}")
 
-    setup_node_header = (
-        "- uses: actions/setup-node@"
-        "949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0"
-    )
+    node_sha, node_version = REVIEWED_ACTION_ALLOWLIST["actions/setup-node"]
+    setup_node_header = f"- uses: actions/setup-node@{node_sha} # {node_version}"
     setup_node_step = _single_yaml_block(
         path,
         verify_job,

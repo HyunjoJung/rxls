@@ -148,23 +148,25 @@ class WorkflowPolicyTests(unittest.TestCase):
         valid = (
             "steps:\n"
             "  - uses: actions/setup-node@"
-            "949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0\n"
+            "8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0\n"
         )
         self.assertEqual(self.policy.audit_action_pins(path, valid), [])
 
         mutations = {
             "commit": valid.replace(
-                "949feb2413d6458794dcd2491c4babbbce0c15c1", "a" * 40
+                "8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce", "a" * 40
             ),
-            "comment": valid.replace("# v7.1.0", "# v6.5.0"),
+            "comment": valid.replace("# v7.2.0", "# v7.1.0"),
         }
         for name, workflow in mutations.items():
             with self.subTest(name=name):
                 self.assertTrue(self.policy.audit_action_pins(path, workflow))
 
-    def test_codeql_and_pages_require_reviewed_identity_and_comment(self) -> None:
+    def test_reviewed_actions_require_matching_identity_and_comment(self) -> None:
         path = Path(".github/workflows/example.yml")
         for action in (
+            "actions/setup-python",
+            "Swatinem/rust-cache",
             "github/codeql-action/init",
             "github/codeql-action/analyze",
             "actions/deploy-pages",
@@ -182,8 +184,8 @@ class WorkflowPolicyTests(unittest.TestCase):
 
     def test_codeql_rejects_updating_only_one_action(self) -> None:
         original = CODEQL_WORKFLOW.read_text(encoding="utf-8")
-        updated = "24c54180a607b1449ed407dd24f251e4e9147c8d # v4.38.3"
-        previous = "1c5b675653bb5c22dbe9b12b556ec555138e09fd # v4.38.1"
+        updated = "33d7b85da1a04171e211befe2c739303b9a4c066 # v4.39.3"
+        previous = "24c54180a607b1449ed407dd24f251e4e9147c8d # v4.38.3"
         for action in ("init", "analyze"):
             modified = original.replace(
                 f"github/codeql-action/{action}@{updated}",
