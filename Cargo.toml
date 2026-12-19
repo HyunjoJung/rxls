@@ -130,7 +130,7 @@ path = "src/main.rs"
 required-features = ["cli"]
 
 [dependencies]
-cfb = "0.15"
+cfb = "0.17"
 # cfb accepts newer uuid releases requiring Rust 1.89; keep fresh consumers
 # on the reviewed Rust 1.88-compatible release without resolver overrides.
 uuid = { version = "=1.26.1", default-features = false }
