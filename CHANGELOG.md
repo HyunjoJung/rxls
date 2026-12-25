@@ -6,7 +6,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
-## [0.2.1] - Unreleased
+## [0.2.1] - 2026-12-25
 
 This release covers the native Rust library and CLI. The public API and the
 Rust 1.88 requirement are the same as in 0.2.0. The viewer, renderer, npm
@@ -557,8 +557,8 @@ Apache POI, or runtime subprocess dependency.
   comments, metadata, charts, drawings, and editable package parts after the
   `quick-xml` migration.
 
-[Unreleased]: https://github.com/HyunjoJung/rxls/compare/v0.2.0...HEAD
-[0.2.1]: https://github.com/HyunjoJung/rxls/compare/v0.2.0...HEAD
+[Unreleased]: https://github.com/HyunjoJung/rxls/compare/v0.2.1...HEAD
+[0.2.1]: https://github.com/HyunjoJung/rxls/releases/tag/v0.2.1
 [0.2.0]: https://github.com/HyunjoJung/rxls/releases/tag/v0.2.0
 [0.1.4]: https://github.com/HyunjoJung/rxls/releases/tag/v0.1.4
 [0.1.3]: https://github.com/HyunjoJung/rxls/releases/tag/v0.1.3

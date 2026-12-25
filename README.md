@@ -307,7 +307,7 @@ The native library and CLI in [0.2.1](https://crates.io/crates/rxls/0.2.1)
 require Rust 1.88 or newer. On Rust 1.85, pin
 [`rxls = "=0.1.4"`](https://crates.io/crates/rxls/0.1.4). The videos and
 historical corpus results above describe 0.1.3. See the
-[0.2.1 changelog](CHANGELOG.md#021---unreleased) and
+[0.2.1 changelog](CHANGELOG.md#021---2026-12-25) and
 [compatibility boundaries](docs/compatibility.md#release-and-source-boundaries).
 The renderer,
 `@rxls/render-worker`, local MCP server, and VS Code preview are separately

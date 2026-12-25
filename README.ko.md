@@ -307,7 +307,7 @@ bindings/mcp/target/release/rxls-mcp --root /path/to/spreadsheets
 사용할 수 있습니다. Rust 1.85를 유지한다면
 [`rxls = "=0.1.4"`](https://crates.io/crates/rxls/0.1.4)로 고정하세요.
 시연 영상과 기존 코퍼스 결과는 0.1.3 기준입니다.
-[0.2.1 변경 기록](CHANGELOG.md#021---unreleased)과
+[0.2.1 변경 기록](CHANGELOG.md#021---2026-12-25)과
 [버전별 지원 범위](docs/compatibility.md#release-and-source-boundaries)를 참고하세요.
 렌더러, `@rxls/render-worker`, 로컬 MCP 서버, VS Code 미리보기는 코어와 별도로
 검증하고 배포합니다.
