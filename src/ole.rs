@@ -39,9 +39,13 @@ pub(crate) fn read_workbook_stream(bytes: &[u8]) -> Result<WorkbookStream> {
         Ok(mut cfb) => {
             for name in ["/Workbook", "/Book"] {
                 if cfb.exists(name) && cfb.is_stream(name) {
-                    let mut s = cfb.open_stream(name)?;
                     let mut buf = Vec::new();
-                    s.read_to_end(&mut buf)?;
+                    let read = cfb
+                        .open_stream(name)
+                        .and_then(|mut stream| stream.read_to_end(&mut buf));
+                    if let Err(error) = read {
+                        return recover_repaired_container(bytes).ok_or(error.into());
+                    }
                     return Ok(WorkbookStream {
                         bytes: buf,
                         container_mode: crate::ContainerParseMode::Primary,
@@ -55,6 +59,9 @@ pub(crate) fn read_workbook_stream(bytes: &[u8]) -> Result<WorkbookStream> {
             {
                 return Err(Error::EncryptedPackage);
             }
+            if let Some(stream) = recover_repaired_container(bytes) {
+                return Ok(stream);
+            }
             Err(Error::MissingWorkbook)
         }
         // The primary `cfb` reader rejects some containers that Excel/POI/xlrd
@@ -66,14 +73,28 @@ pub(crate) fn read_workbook_stream(bytes: &[u8]) -> Result<WorkbookStream> {
             if tolerant::has_streams(bytes, &["EncryptedPackage", "EncryptionInfo"]) {
                 return Err(Error::EncryptedPackage);
             }
-            tolerant::read_workbook_stream(bytes)
-                .map(|bytes| WorkbookStream {
-                    bytes,
-                    container_mode: crate::ContainerParseMode::TolerantCfbDirectoryWalk,
-                })
-                .ok_or(Error::InvalidCfb("not a valid .xls compound file"))
+            read_tolerant(bytes).ok_or(Error::InvalidCfb("not a valid .xls compound file"))
         }
     }
+}
+
+fn read_tolerant(bytes: &[u8]) -> Option<WorkbookStream> {
+    tolerant::read_workbook_stream(bytes).map(|bytes| WorkbookStream {
+        bytes,
+        container_mode: crate::ContainerParseMode::TolerantCfbDirectoryWalk,
+    })
+}
+
+/// Since 0.16 the `cfb` crate opens some malformed containers by cutting chains
+/// or dropping directory links, which can truncate or hide the workbook stream.
+/// Keep reading those through the tolerant walk. A container that passes strict
+/// validation was not repaired, so its original error stands.
+fn recover_repaired_container(bytes: &[u8]) -> Option<WorkbookStream> {
+    let strict = cfb::OpenOptions::new().strict();
+    if strict.open_with(Cursor::new(bytes)).is_ok() {
+        return None;
+    }
+    read_tolerant(bytes)
 }
 
 /// Read an optional root-level OLE stream by trying the provided names in order.
@@ -433,6 +454,100 @@ mod tests {
             stream.container_mode,
             crate::ContainerParseMode::TolerantCfbDirectoryWalk
         );
+    }
+
+    /// A V3 container with a large `Aaa` stream stored before `Workbook`.
+    fn two_stream_container(workbook: &[u8]) -> Vec<u8> {
+        use std::io::{Cursor, Write};
+        let mut comp =
+            cfb::CompoundFile::create_with_version(cfb::Version::V3, Cursor::new(Vec::new()))
+                .unwrap();
+        for (name, data) in [("/Aaa", &[7u8; 8192][..]), ("/Workbook", workbook)] {
+            comp.create_stream(name).unwrap().write_all(data).unwrap();
+        }
+        comp.flush().unwrap();
+        comp.into_inner().into_inner()
+    }
+
+    fn u32_at(bytes: &[u8], offset: usize) -> u32 {
+        u32::from_le_bytes(bytes[offset..offset + 4].try_into().unwrap())
+    }
+
+    fn directory_entry(bytes: &[u8], name: &str) -> usize {
+        let needle: Vec<u8> = name
+            .encode_utf16()
+            .chain([0])
+            .flat_map(u16::to_le_bytes)
+            .collect();
+        bytes
+            .windows(needle.len())
+            .position(|window| window == needle)
+            .unwrap()
+    }
+
+    #[test]
+    fn cross_linked_workbook_chain_is_still_recovered_in_full() {
+        let workbook: Vec<u8> = (0..20_000u32).map(|i| (i % 251) as u8).collect();
+        let mut bytes = two_stream_container(&workbook);
+        let fat = (u32_at(&bytes, 0x4C) as usize + 1) * 512;
+        let next = |bytes: &[u8], sector: u32| u32_at(bytes, fat + sector as usize * 4);
+        // Point the last `Aaa` sector into the middle of the `Workbook` chain.
+        let start = u32_at(&bytes, directory_entry(&bytes, "Workbook") + 116);
+        let middle = next(&bytes, next(&bytes, start));
+        let mut last = u32_at(&bytes, directory_entry(&bytes, "Aaa") + 116);
+        while next(&bytes, last) != 0xFFFF_FFFE {
+            last = next(&bytes, last);
+        }
+        let link = fat + last as usize * 4;
+        bytes[link..link + 4].copy_from_slice(&middle.to_le_bytes());
+
+        let stream = read_workbook_stream(&bytes).unwrap();
+        assert_eq!(stream.bytes, workbook);
+        assert_eq!(
+            stream.container_mode,
+            crate::ContainerParseMode::TolerantCfbDirectoryWalk
+        );
+    }
+
+    #[test]
+    fn workbook_hidden_by_an_invalid_directory_link_is_still_recovered() {
+        let workbook = vec![9u8; 20_000];
+        let mut bytes = two_stream_container(&workbook);
+        // Replace every link to the `Workbook` entry with a reserved value.
+        let root = directory_entry(&bytes, "Root Entry");
+        let id = ((directory_entry(&bytes, "Workbook") - root) / 128) as u32;
+        let aaa = directory_entry(&bytes, "Aaa");
+        let mut replaced = 0;
+        for offset in [root + 76, aaa + 68, aaa + 72] {
+            if u32_at(&bytes, offset) == id {
+                bytes[offset..offset + 4].copy_from_slice(&0xFFFF_FFFEu32.to_le_bytes());
+                replaced += 1;
+            }
+        }
+        assert_eq!(replaced, 1);
+
+        let stream = read_workbook_stream(&bytes).unwrap();
+        assert_eq!(stream.bytes, workbook);
+        assert_eq!(
+            stream.container_mode,
+            crate::ContainerParseMode::TolerantCfbDirectoryWalk
+        );
+    }
+
+    #[test]
+    fn valid_container_without_a_workbook_still_reports_it_missing() {
+        use std::io::{Cursor, Write};
+        let mut comp = cfb::CompoundFile::create(Cursor::new(Vec::new())).unwrap();
+        comp.create_stream("/Other")
+            .unwrap()
+            .write_all(b"data")
+            .unwrap();
+        comp.flush().unwrap();
+        let bytes = comp.into_inner().into_inner();
+        assert!(matches!(
+            read_workbook_stream(&bytes),
+            Err(Error::MissingWorkbook)
+        ));
     }
 
     #[test]
