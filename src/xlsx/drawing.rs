@@ -243,22 +243,32 @@ pub(super) fn parse_drawing_refs_bounded(
                         field = Some(AnchorField::ColOffset);
                         field_text.clear();
                     }
-                    b"pic" => current.as_mut().expect("drawing").kind = DrawingRefKind::Image,
+                    b"pic" => {
+                        if let Some(item) = current.as_mut() {
+                            item.kind = DrawingRefKind::Image;
+                        }
+                    }
                     b"blip" => {
-                        let item = current.as_mut().expect("drawing");
+                        let Some(item) = current.as_mut() else {
+                            continue;
+                        };
                         if item.kind == DrawingRefKind::Image && item.rid.is_none() {
                             item.rid = bounded_drawing_attr(&e, b"embed", losses);
                         }
                     }
                     b"chart" => {
-                        let item = current.as_mut().expect("drawing");
+                        let Some(item) = current.as_mut() else {
+                            continue;
+                        };
                         item.kind = DrawingRefKind::Chart;
                         if item.rid.is_none() {
                             item.rid = bounded_drawing_attr(&e, b"id", losses);
                         }
                     }
                     b"cNvPr" => {
-                        let item = current.as_mut().expect("drawing");
+                        let Some(item) = current.as_mut() else {
+                            continue;
+                        };
                         if item.metadata.name.is_none() {
                             item.metadata.name = bounded_drawing_attr(&e, b"name", losses);
                         }
@@ -268,10 +278,11 @@ pub(super) fn parse_drawing_refs_bounded(
                         }
                     }
                     b"xfrm" => {
-                        current.as_mut().expect("drawing").metadata.rotation_mdeg =
-                            attr(&e, b"rot")
+                        if let Some(item) = current.as_mut() {
+                            item.metadata.rotation_mdeg = attr(&e, b"rot")
                                 .and_then(|value| value.parse::<i32>().ok())
                                 .map(|value| value / 60);
+                        }
                     }
                     b"ext"
                         if !anchor_requires_to
@@ -281,7 +292,9 @@ pub(super) fn parse_drawing_refs_bounded(
                     {
                         let width = attr(&e, b"cx").and_then(|value| value.parse::<u64>().ok());
                         let height = attr(&e, b"cy").and_then(|value| value.parse::<u64>().ok());
-                        let item = current.as_mut().expect("drawing");
+                        let Some(item) = current.as_mut() else {
+                            continue;
+                        };
                         if item.metadata.absolute_size_emu.is_none() {
                             item.metadata.absolute_size_emu = width.zip(height);
                         }
@@ -292,13 +305,17 @@ pub(super) fn parse_drawing_refs_bounded(
                     b"pos" => {
                         let x = attr(&e, b"x").and_then(|value| value.parse::<i64>().ok());
                         let y = attr(&e, b"y").and_then(|value| value.parse::<i64>().ok());
-                        current.as_mut().expect("drawing").metadata.from_offset_emu = x.zip(y);
+                        if let Some(item) = current.as_mut() {
+                            item.metadata.from_offset_emu = x.zip(y);
+                        }
                         if x.is_some() ^ y.is_some() {
                             add_drawing_loss(losses, StyleLossKind::DrawingMetadataPartial, 1);
                         }
                     }
                     b"srcRect" => {
-                        current.as_mut().expect("drawing").metadata.crop = Some(drawing_crop(&e));
+                        if let Some(item) = current.as_mut() {
+                            item.metadata.crop = Some(drawing_crop(&e));
+                        }
                     }
                     b"desc" => {
                         desc_depth = 1;
@@ -310,22 +327,32 @@ pub(super) fn parse_drawing_refs_bounded(
             }
             Ok(Event::Empty(e)) if current.is_some() && anchor_depth == 1 => {
                 match local(e.name().as_ref()) {
-                    b"pic" => current.as_mut().expect("drawing").kind = DrawingRefKind::Image,
+                    b"pic" => {
+                        if let Some(item) = current.as_mut() {
+                            item.kind = DrawingRefKind::Image;
+                        }
+                    }
                     b"blip" => {
-                        let item = current.as_mut().expect("drawing");
+                        let Some(item) = current.as_mut() else {
+                            continue;
+                        };
                         if item.kind == DrawingRefKind::Image && item.rid.is_none() {
                             item.rid = bounded_drawing_attr(&e, b"embed", losses);
                         }
                     }
                     b"chart" => {
-                        let item = current.as_mut().expect("drawing");
+                        let Some(item) = current.as_mut() else {
+                            continue;
+                        };
                         item.kind = DrawingRefKind::Chart;
                         if item.rid.is_none() {
                             item.rid = bounded_drawing_attr(&e, b"id", losses);
                         }
                     }
                     b"cNvPr" => {
-                        let item = current.as_mut().expect("drawing");
+                        let Some(item) = current.as_mut() else {
+                            continue;
+                        };
                         if item.metadata.name.is_none() {
                             item.metadata.name = bounded_drawing_attr(&e, b"name", losses);
                         }
@@ -335,10 +362,11 @@ pub(super) fn parse_drawing_refs_bounded(
                         }
                     }
                     b"xfrm" => {
-                        current.as_mut().expect("drawing").metadata.rotation_mdeg =
-                            attr(&e, b"rot")
+                        if let Some(item) = current.as_mut() {
+                            item.metadata.rotation_mdeg = attr(&e, b"rot")
                                 .and_then(|value| value.parse::<i32>().ok())
                                 .map(|value| value / 60);
+                        }
                     }
                     b"ext"
                         if !anchor_requires_to
@@ -348,7 +376,9 @@ pub(super) fn parse_drawing_refs_bounded(
                     {
                         let width = attr(&e, b"cx").and_then(|value| value.parse::<u64>().ok());
                         let height = attr(&e, b"cy").and_then(|value| value.parse::<u64>().ok());
-                        let item = current.as_mut().expect("drawing");
+                        let Some(item) = current.as_mut() else {
+                            continue;
+                        };
                         if item.metadata.absolute_size_emu.is_none() {
                             item.metadata.absolute_size_emu = width.zip(height);
                         }
@@ -359,13 +389,17 @@ pub(super) fn parse_drawing_refs_bounded(
                     b"pos" => {
                         let x = attr(&e, b"x").and_then(|value| value.parse::<i64>().ok());
                         let y = attr(&e, b"y").and_then(|value| value.parse::<i64>().ok());
-                        current.as_mut().expect("drawing").metadata.from_offset_emu = x.zip(y);
+                        if let Some(item) = current.as_mut() {
+                            item.metadata.from_offset_emu = x.zip(y);
+                        }
                         if x.is_some() ^ y.is_some() {
                             add_drawing_loss(losses, StyleLossKind::DrawingMetadataPartial, 1);
                         }
                     }
                     b"srcRect" => {
-                        current.as_mut().expect("drawing").metadata.crop = Some(drawing_crop(&e));
+                        if let Some(item) = current.as_mut() {
+                            item.metadata.crop = Some(drawing_crop(&e));
+                        }
                     }
                     _ => {}
                 }
@@ -463,7 +497,9 @@ pub(super) fn parse_drawing_refs_bounded(
                         if let (Some(section), Some(field), Ok(value)) =
                             (section, field, field_text.trim().parse::<i64>())
                         {
-                            let item = current.as_mut().expect("drawing");
+                            let Some(item) = current.as_mut() else {
+                                continue;
+                            };
                             match (section, field) {
                                 (AnchorSection::From, AnchorField::Row) => {
                                     item.from.0 = value.clamp(0, XLSX_MAX_ROW) as u32;
@@ -508,16 +544,10 @@ pub(super) fn parse_drawing_refs_bounded(
                     }
                     b"from" | b"to" => section = None,
                     b"desc" if desc_depth > 0 => {
-                        if current
-                            .as_ref()
-                            .expect("drawing")
-                            .metadata
-                            .alt_text
-                            .is_none()
-                            && !desc_text.trim().is_empty()
-                        {
-                            current.as_mut().expect("drawing").metadata.alt_text =
-                                Some(desc_text.trim().to_string());
+                        if let Some(item) = current.as_mut() {
+                            if item.metadata.alt_text.is_none() && !desc_text.trim().is_empty() {
+                                item.metadata.alt_text = Some(desc_text.trim().to_string());
+                            }
                         }
                         desc_depth = 0;
                     }

@@ -333,7 +333,7 @@ fn decompile_impl(rgce: &[u8], rgb_extra: &[u8], context: &Context<'_>) -> Strin
                     0x0F => " ",
                     0x10 => ",",
                     0x11 => ":",
-                    _ => unreachable!(),
+                    _ => "?",
                 };
                 let (Some(b), Some(a)) = (stack.pop(), stack.pop()) else {
                     return joined(&stack);

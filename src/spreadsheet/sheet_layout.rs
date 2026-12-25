@@ -673,13 +673,12 @@ fn find_frozen_pane(tree: &XmlTree) -> Option<(NodeId, NodeId)> {
 }
 
 fn sml_set_freeze_panes(tree: &mut XmlTree, freeze: Option<(u32, u16)>) -> Result<()> {
-    let freeze = freeze.filter(|&(row, col)| row > 0 || col > 0);
-    if freeze.is_none() {
+    let Some((row, col)) = freeze.filter(|&(row, col)| row > 0 || col > 0) else {
         while let Some((view, pane)) = find_frozen_pane(tree) {
             tree.remove_child(view, pane)?;
         }
         return Ok(());
-    }
+    };
 
     let worksheet = tree
         .root_element()
@@ -714,7 +713,6 @@ fn sml_set_freeze_panes(tree: &mut XmlTree, freeze: Option<(u32, u16)>) -> Resul
     ] {
         tree.remove_attr(pane, attribute);
     }
-    let (row, col) = freeze.expect("filtered above");
     if col > 0 {
         tree.set_attr(pane, b"xSplit", col.to_string().as_bytes())?;
     }
@@ -725,8 +723,8 @@ fn sml_set_freeze_panes(tree: &mut XmlTree, freeze: Option<(u32, u16)>) -> Resul
     let active_pane = match (row > 0, col > 0) {
         (true, true) => b"bottomRight".as_slice(),
         (true, false) => b"bottomLeft".as_slice(),
-        (false, true) => b"topRight".as_slice(),
-        (false, false) => unreachable!(),
+        // The filter above leaves a frozen column when no row is frozen.
+        (false, _) => b"topRight".as_slice(),
     };
     tree.set_attr(pane, b"activePane", active_pane)?;
     tree.set_attr(pane, b"state", b"frozen")?;
