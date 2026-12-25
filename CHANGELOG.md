@@ -12,11 +12,12 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   Duplicate-attribute checks on crafted XML now use randomly keyed hashing, and
   malformed tags no longer yield attributes from inside another quoted value.
   Package edits keep their separately pinned raw XML parser.
-- Sheet names with a reference that XML cannot resolve, such as `&#xFFFF;` or
-  `&nbsp;`, keep that reference as written instead of opening as an empty name.
-  Edits addressed to such a sheet now reach that sheet. In other attributes,
-  `&#xFFFE;` and `&#xFFFF;` are read as U+FFFD, and values with other
-  unresolvable references are still ignored.
+- Sheet names with a reference that XML cannot resolve keep that reference as
+  written. Before, a reference such as `&nbsp;` or `&#0;` made the whole name
+  open as empty, while `&#xFFFE;` and `&#xFFFF;` opened as the characters U+FFFE
+  and U+FFFF, which XML does not allow. Edits addressed to such a sheet now reach
+  that sheet. In other attributes, `&#xFFFE;` and `&#xFFFF;` are read as U+FFFD,
+  and values with other unresolvable references are still ignored.
 - Updated `wasm-bindgen` to 0.2.131 and `js-sys` to 0.3.108 for the WASM
   packages, with the matching CLI pins and regenerated notices. Generated
   TypeScript now also accepts `number[]` for byte arguments, which the generated
