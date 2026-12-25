@@ -4998,11 +4998,13 @@ steps:
         gate = "        run: python3 scripts/run_public_corpus_gate.py\n"
         condition = "        if: ${{ steps.corpus_scope.outputs.run != 'false' }}\n"
         header = "      - name: Run full pinned public-corpus gate\n"
+        token = "        env:\n          GITHUB_TOKEN: ${{ github.token }}\n"
         mutations = {
             CI_WORKFLOW: (
                 (condition, "        if: ${{ steps.corpus_scope.outputs.run == 'true' }}\n"),
                 (condition, "        if: false\n"),
                 (gate, "        continue-on-error: true\n" + gate),
+                (token, ""),
                 (gate, gate.replace(".py\n", ".py || true\n")),
                 ("BASE_SHA: ${{ github.event.pull_request.base.sha }}", "BASE_SHA: HEAD"),
                 ('--changed-since "$BASE_SHA" |', "--changed-since HEAD |"),
@@ -5010,7 +5012,9 @@ steps:
                 (header, "      - run: python3 scripts/fetch-public-corpus.py\n" + header),
             ),
             RELEASE_WORKFLOW: (
-                (header + gate, ""),
+                (header + token + gate, ""),
+                (token, ""),
+                (token, token.replace("github.token", "secrets.CARGO_REGISTRY_TOKEN")),
                 (gate, "        if: false\n" + gate),
                 (gate, gate.replace(".py\n", '.py --changed-since ""\n')),
                 (header, "      - run: rxls corpus-report local/x.json\n" + header),

@@ -256,6 +256,8 @@ jobs:
           PY
 
       - name: Run full pinned public-corpus gate
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
         run: python3 scripts/run_public_corpus_gate.py
 
       - name: Measure the largest public workbook

@@ -2272,14 +2272,17 @@ def audit_public_corpus_gate(path: Path, text: str) -> list[str]:
         path, job, "- name: Run full pinned public-corpus gate", 6,
         f"public-corpus gate in {job_name}", errors,
     )
-    expected = [("run", PUBLIC_CORPUS_GATE)]
+    expected = [("env", ""), ("run", PUBLIC_CORPUS_GATE)]
+    if _yaml_mapping_entries_at_indent(gate, 10) != [
+        ("GITHUB_TOKEN", "${{ github.token }}")
+    ]:
+        errors.append(
+            f"{path}: public-corpus gate must list files with only the read-only "
+            "workflow token, not the shared anonymous API limit"
+        )
     if ci:
         # An empty scope result must run the gate, so compare with 'false'.
-        expected = [
-            ("if", "${{ steps.corpus_scope.outputs.run != 'false' }}"),
-            ("env", ""),
-            *expected,
-        ]
+        expected.insert(0, ("if", "${{ steps.corpus_scope.outputs.run != 'false' }}"))
         if {"if", "continue-on-error"} & {
             key for key, _ in _yaml_mapping_entries_at_indent(job, 4)
         }:
