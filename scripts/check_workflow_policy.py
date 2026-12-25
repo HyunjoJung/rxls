@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import argparse
 import ast
+import difflib
 import hashlib
 import re
 import shlex
@@ -1255,7 +1256,27 @@ def _audit_oracle_buildx_setup(path: Path, text: str, errors: list[str]) -> None
     ):
         errors.append(
             f"{path}: oracle workflows must build only through the reviewed wrapper"
+            + _storage_run_sha256_changes(path, text)
         )
+
+
+def _storage_run_sha256_changes(path: Path, text: str) -> str:
+    """Name edited storage lifecycle scripts, which lose their reviewed exemption."""
+
+    digests = [
+        hashlib.sha256(script.encode("utf-8")).hexdigest()
+        for script in _workflow_run_scripts(text)
+        if "bash scripts/render-oracle-build-storage.sh" in script
+    ]
+    found = [item for item in digests if item not in ORACLE_BUILD_STORAGE_RUN_SHA256]
+    if not found:
+        return ""
+    missing = sorted(ORACLE_BUILD_STORAGE_RUN_SHA256.difference(digests))
+    return (
+        "".join(f"\n  found edited storage run script {item}" for item in found)
+        + "".join(f"\n  expected storage run script     {item}" for item in missing)
+        + _reviewed_sha256_guidance(path, "ORACLE_BUILD_STORAGE_RUN_SHA256")
+    )
 
 
 def _audit_oracle_build_storage(
@@ -1758,6 +1779,7 @@ def _audit_exact_job_step_sequence(
     job_name: str,
     expected_uses: tuple[str, ...],
     expected_step_sha256: tuple[str, ...],
+    step_constant: str,
     errors: list[str],
 ) -> None:
     """Authenticate every complete step and action in one oracle-build job."""
@@ -1834,13 +1856,55 @@ def _audit_exact_job_step_sequence(
         errors.append(
             f"{path}: oracle-build job {job_name!r} must preserve the exact "
             "reviewed step count, order, and complete step contents"
+            + _step_sha256_changes(actual_step_sha256, expected_step_sha256)
+            + _reviewed_sha256_guidance(path, step_constant)
         )
+
+
+def _step_sha256_changes(actual: list[str], expected: tuple[str, ...]) -> str:
+    """List only the steps whose reviewed digests changed."""
+
+    changes = [f"\n  found {len(actual)} steps, expected {len(expected)}"]
+    matcher = difflib.SequenceMatcher(None, expected, actual, autojunk=False)
+    for tag, old_start, old_end, new_start, new_end in matcher.get_opcodes():
+        if tag == "equal":
+            continue
+        changes.extend(
+            f"\n  expected step {index + 1}: {expected[index]}"
+            for index in range(old_start, old_end)
+        )
+        changes.extend(
+            f"\n  found step {index + 1}:    {actual[index]}"
+            for index in range(new_start, new_end)
+        )
+    return "".join(changes)
+
+
+def _reviewed_sha256_guidance(path: Path, constant: str) -> str:
+    """Explain how to review a hash-pinned file before accepting its new digest."""
+
+    return (
+        "\n  Review the complete change against the last reviewed version:"
+        f"\n    git diff origin/main -- {shlex.quote(path.as_posix())}"
+        "\n  If it is not intended, restore the file. If it is intended and reviewed, "
+        f"put the found value in {constant} in scripts/check_workflow_policy.py."
+    )
+
+
+def _reviewed_sha256_mismatch(
+    path: Path, constant: str, actual: str, expected: str
+) -> str:
+    return (
+        f"\n  found    {actual}\n  expected {expected}"
+        + _reviewed_sha256_guidance(path, constant)
+    )
 
 
 def _audit_exact_workflow_sha256(
     path: Path,
     text: str,
     expected_sha256: str,
+    constant: str,
     errors: list[str],
 ) -> None:
     """Authenticate every byte of a reviewed oracle workflow."""
@@ -1850,6 +1914,7 @@ def _audit_exact_workflow_sha256(
         errors.append(
             f"{path}: complete active workflow and execution context must match "
             "the reviewed SHA-256"
+            + _reviewed_sha256_mismatch(path, constant, actual_sha256, expected_sha256)
         )
 
 
@@ -2247,6 +2312,77 @@ def audit_ci_package_versions(path: Path, text: str) -> list[str]:
             errors.append(f"{path}: installed consumer must retain {command!r}")
     if re.search(r"target/package/rxls-[0-9]", active):
         errors.append(f"{path}: CI must not hardcode a released package version")
+    return errors
+
+
+PUBLIC_CORPUS_GATE = "python3 scripts/run_public_corpus_gate.py"
+# Stages owned by the shared script. The three CI checks of the small calamine
+# subset use --corpus, not the full manifest.
+PUBLIC_CORPUS_STAGE = re.compile(
+    r"fetch-public-corpus\.py|verify_public_baseline\.py|(?<![-\w])corpus-report\s|"
+    r"-parity\.py .*--manifest"
+)
+
+
+def audit_public_corpus_gate(path: Path, text: str) -> list[str]:
+    """Run the full public corpus through one script in both CI and the release."""
+
+    errors: list[str] = []
+    active = _without_commented_lines(text)
+    ci = path.name == "ci.yml"
+    job_name = "public-parity" if ci else "verify"
+    jobs = _single_yaml_block(path, active, "jobs:", 0, "workflow jobs", errors)
+    job = _single_yaml_block(path, jobs, f"{job_name}:", 2, f"{job_name} job", errors)
+    gate = _single_yaml_block(
+        path, job, "- name: Run full pinned public-corpus gate", 6,
+        f"public-corpus gate in {job_name}", errors,
+    )
+    expected = [("env", ""), ("run", PUBLIC_CORPUS_GATE)]
+    if _yaml_mapping_entries_at_indent(gate, 10) != [
+        ("GITHUB_TOKEN", "${{ github.token }}")
+    ]:
+        errors.append(
+            f"{path}: public-corpus gate must list files with only the read-only "
+            "workflow token, not the shared anonymous API limit"
+        )
+    if ci:
+        # An empty scope result must run the gate, so compare with 'false'.
+        expected.insert(0, ("if", "${{ steps.corpus_scope.outputs.run != 'false' }}"))
+        if {"if", "continue-on-error"} & {
+            key for key, _ in _yaml_mapping_entries_at_indent(job, 4)
+        }:
+            errors.append(f"{path}: {job_name} must run for every change and fail closed")
+        scope = _single_yaml_block(
+            path, job, "- name: Check whether the full public corpus is affected", 6,
+            "public-corpus scope step", errors,
+        )
+        if (
+            [key for key, _ in _yaml_mapping_entries_at_indent(scope, 8)]
+            != ["id", "shell", "env", "run"]
+            or _yaml_mapping_entries_at_indent(scope, 10)[:1]
+            != [("BASE_SHA", "${{ github.event.pull_request.base.sha }}")]
+            or _normalized_active_commands(scope)[-5:] != [
+                "set -euo pipefail",
+                'if [ -n "$BASE_SHA" ]; then',
+                'git fetch --no-tags --depth=1 origin "$BASE_SHA" || true',
+                "fi",
+                f'{PUBLIC_CORPUS_GATE} --changed-since "$BASE_SHA" | tee -a "$GITHUB_OUTPUT"',
+            ]
+        ):
+            errors.append(
+                f"{path}: public-corpus scope must compare the exact pull request base"
+            )
+    if _yaml_mapping_entries_at_indent(gate, 8) != expected:
+        errors.append(
+            f"{path}: public-corpus gate must be exactly {PUBLIC_CORPUS_GATE!r}"
+            + (" with the reviewed scope condition" if ci else " without conditions")
+        )
+    for command in _normalized_active_commands(active):
+        if PUBLIC_CORPUS_STAGE.search(command):
+            errors.append(
+                f"{path}: run public-corpus stages only through "
+                f"scripts/run_public_corpus_gate.py, found {command!r}"
+            )
     return errors
 
 
@@ -3111,8 +3247,17 @@ def _audit_core_rehearsal(path: Path, active: str, verify_job: str, rehearsal: s
 
 def audit_core_handoff_helper(path: Path, text: str) -> list[str]:
     """Keep both receiving jobs on the reviewed bounded, non-publishing helper."""
-    if hashlib.sha256(text.encode("utf-8")).hexdigest() != CORE_HANDOFF_HELPER_SHA256:
-        return [f"{path}: shared release handoff differs from its reviewed implementation"]
+    actual_sha256 = hashlib.sha256(text.encode("utf-8")).hexdigest()
+    if actual_sha256 != CORE_HANDOFF_HELPER_SHA256:
+        return [
+            f"{path}: shared release handoff differs from its reviewed implementation"
+            + _reviewed_sha256_mismatch(
+                path,
+                "CORE_HANDOFF_HELPER_SHA256",
+                actual_sha256,
+                CORE_HANDOFF_HELPER_SHA256,
+            )
+        ]
     return []
 
 
@@ -3354,6 +3499,7 @@ def audit_render_oracle_workflow(path: Path, text: str) -> list[str]:
         path,
         text,
         ORACLE_RENDER_WORKFLOW_SHA256,
+        "ORACLE_RENDER_WORKFLOW_SHA256",
         errors,
     )
     active = _without_commented_lines(text)
@@ -3369,6 +3515,7 @@ def audit_render_oracle_workflow(path: Path, text: str) -> list[str]:
             ORACLE_UPLOAD_ARTIFACT_ACTION,
         ),
         ORACLE_RENDER_STEP_SHA256,
+        "ORACLE_RENDER_STEP_SHA256",
         errors,
     )
     _audit_oracle_buildx_setup(path, active, errors)
@@ -4490,6 +4637,7 @@ def audit_render_hardening_workflow(path: Path, text: str) -> list[str]:
         path,
         text,
         ORACLE_HARDENING_WORKFLOW_SHA256,
+        "ORACLE_HARDENING_WORKFLOW_SHA256",
         errors,
     )
     active = _without_commented_lines(text)
@@ -4680,6 +4828,7 @@ def audit_render_hardening_workflow(path: Path, text: str) -> list[str]:
             ORACLE_UPLOAD_ARTIFACT_ACTION,
         ),
         ORACLE_HARDENING_IMAGE_STEP_SHA256,
+        "ORACLE_HARDENING_IMAGE_STEP_SHA256",
         errors,
     )
     image_runners = re.findall(r"^\s{4}runs-on:\s*(\S+)\s*$", image_job, re.MULTILINE)
@@ -5360,6 +5509,7 @@ def audit_render_package_release_workflow(path: Path, text: str) -> list[str]:
         path,
         text,
         RENDER_PACKAGE_RELEASE_WORKFLOW_SHA256,
+        "RENDER_PACKAGE_RELEASE_WORKFLOW_SHA256",
         errors,
     )
     text = _without_commented_lines(text)
@@ -6303,6 +6453,7 @@ def audit_wasm_package_release_workflow(path: Path, text: str) -> list[str]:
         path,
         text,
         WASM_PACKAGE_RELEASE_WORKFLOW_SHA256,
+        "WASM_PACKAGE_RELEASE_WORKFLOW_SHA256",
         errors,
     )
     active = _without_commented_lines(text)
@@ -7009,8 +7160,19 @@ def _audit_oracle_build_storage_helper(root: Path) -> list[str]:
     helper = root / relative
     if helper.is_symlink() or not helper.is_file():
         return [f"{relative}: missing or non-regular reviewed oracle storage helper"]
-    if hashlib.sha256(helper.read_bytes()).hexdigest() != ORACLE_BUILD_STORAGE_HELPER_SHA256:
-        return [f"{relative}: oracle storage helper must match its reviewed SHA256"]
+    actual_sha256 = hashlib.sha256(helper.read_bytes()).hexdigest()
+    if actual_sha256 != ORACLE_BUILD_STORAGE_HELPER_SHA256:
+        return [
+            f"{relative}: oracle storage helper must match its reviewed SHA256"
+            + _reviewed_sha256_mismatch(
+                relative,
+                "ORACLE_BUILD_STORAGE_HELPER_SHA256",
+                actual_sha256,
+                ORACLE_BUILD_STORAGE_HELPER_SHA256,
+            )
+            + "\n  The oracle workflows check this digest too, so update it there and "
+            "follow any workflow digest errors that appear next."
+        ]
     return []
 
 
@@ -7032,6 +7194,7 @@ def audit_repository(root: Path) -> list[str]:
             errors.extend(audit_tool_commands(relative, text))
         if path.name in {"ci.yml", "release.yml"}:
             errors.extend(audit_semver_gate(relative, text))
+            errors.extend(audit_public_corpus_gate(relative, text))
         if path.name == "ci.yml":
             errors.extend(audit_ci_feature_matrix(relative, text))
             errors.extend(audit_ci_package_versions(relative, text))

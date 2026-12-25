@@ -245,7 +245,22 @@ class CorePackageGateTests(unittest.TestCase):
             manifest = MANIFEST.replace(', "dep:quick-xml-raw"', '')
             write_crate(crate, {"Cargo.toml": manifest.encode()})
             errors, _ = MODULE.validate(crate)
-        self.assertIn("core feature semantics changed", errors)
+        self.assertEqual(len(errors), 1, errors)
+        self.assertIn("core feature semantics changed: xlsx is ", errors[0])
+        self.assertIn('expected ["dep:zip", "dep:quick-xml", "dep:quick-xml-raw"]', errors[0])
+        self.assertIn("EXPECTED_FEATURES in scripts/check_core_package.py", errors[0])
+
+    def test_dependency_errors_name_the_change(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            crate = Path(directory) / "rxls.crate"
+            manifest = MANIFEST.replace("[dependencies.serde]", "[dependencies.rayon]")
+            write_crate(crate, {"Cargo.toml": manifest.encode()})
+            errors, _ = MODULE.validate(crate)
+        self.assertEqual(len(errors), 1, errors)
+        self.assertIn(
+            "core dependency profile changed: added rayon; removed serde.", errors[0]
+        )
+        self.assertIn("ALLOWED_DEPENDENCIES in scripts/check_core_package.py", errors[0])
 
     def test_rejects_render_tree_and_internal_plan(self) -> None:
         with tempfile.TemporaryDirectory() as directory:

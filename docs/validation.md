@@ -100,23 +100,14 @@ python3 scripts/smoke_crate_distribution.py \
 
 ```bash
 python3 scripts/fetch-public-corpus.py --dry-run
-python3 scripts/fetch-public-corpus.py
-cargo build --all-features --example extract --locked
-cargo run --bin rxls --all-features --locked -- corpus-report local/public-corpus/manifest.json | tee target/release-corpus-report.txt
-python3 scripts/xls-xlrd-parity.py --manifest local/public-corpus/manifest.json --bin target/debug/examples/extract --corpus-report target/release-corpus-report.txt --min 0.99 --show-worst 20 --show-skips 200 | tee target/release-xls-parity-full.txt
-python3 scripts/xlsx-openpyxl-parity.py --manifest local/public-corpus/manifest.json --bin target/debug/examples/extract --corpus-report target/release-corpus-report.txt --min 0.99 --show-worst 20 --show-skips 200 | tee target/release-ooxml-parity-full.txt
-python3 scripts/xlsb-pyxlsb-parity.py --manifest local/public-corpus/manifest.json --bin target/debug/examples/extract --expected-values tests/oracles/xlsb-visible-values.json --corpus-report target/release-corpus-report.txt --min 0.99 --show-skips 200 | tee target/release-xlsb-parity-full.txt
-python3 scripts/ods-odfpy-parity.py --manifest local/public-corpus/manifest.json --bin target/debug/examples/extract --corpus-report target/release-corpus-report.txt --min 0.99 --show-skips 200 | tee target/release-ods-parity-full.txt
-python3 scripts/verify_public_baseline.py \
-  --corpus-report target/release-corpus-report.txt \
-  --xls target/release-xls-parity-full.txt \
-  --ooxml target/release-ooxml-parity-full.txt \
-  --xlsb target/release-xlsb-parity-full.txt \
-  --ods target/release-ods-parity-full.txt \
-  --readme README.md \
-  --readme-ko README.ko.md \
-  --validation-doc docs/validation.md
+python3 -m pip install "openpyxl==3.1.5" "pyxlsb==1.0.10" "xlrd==2.0.2"
+python3 scripts/run_public_corpus_gate.py
 ```
+
+The gate downloads the pinned files, writes its reports under `target/`, and
+ends with a list of only the files that differ from the recorded expectations.
+The release runs the same script, and so does CI when a change can affect the
+result.
 
 The dry run must report 916 files. Downloads go to the gitignored
 `local/public-corpus` directory; the repository commits the pinned fetch recipe,
