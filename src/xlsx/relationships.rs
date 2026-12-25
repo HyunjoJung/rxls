@@ -1,7 +1,7 @@
 use std::collections::{BTreeSet, HashMap};
 
 use quick_xml::events::Event;
-use quick_xml::{Reader, XmlVersion};
+use quick_xml::Reader;
 
 use super::{canonical_part_name, local, qualified_prefix};
 
@@ -129,14 +129,7 @@ fn relationship_root_context(
         } else {
             return None;
         };
-        let value = attribute
-            .normalized_value_with(
-                XmlVersion::Implicit1_0,
-                1,
-                quick_xml::escape::resolve_xml_entity,
-            )
-            .ok()?
-            .into_owned();
+        let value = crate::xmlattr::decode(&attribute)?;
         if namespaces.insert(prefix, value).is_some() {
             return None;
         }
@@ -312,14 +305,7 @@ fn parse_ooxml_relationship_element(
         if slot.is_some() {
             return None;
         }
-        let value = attribute
-            .normalized_value_with(
-                XmlVersion::Implicit1_0,
-                1,
-                quick_xml::escape::resolve_xml_entity,
-            )
-            .ok()?
-            .into_owned();
+        let value = crate::xmlattr::decode(&attribute)?;
         if value.len() > max_field_bytes {
             return None;
         }

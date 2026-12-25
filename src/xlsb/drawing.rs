@@ -1,7 +1,7 @@
 use std::io::Read;
 
 use quick_xml::events::{BytesRef, Event};
-use quick_xml::{Reader, XmlVersion};
+use quick_xml::Reader;
 
 use crate::{
     Chart, DrawingAnchorBehavior, DrawingCrop, DrawingMetadata, DrawingObjectKind, Image, ImageFmt,
@@ -23,16 +23,7 @@ fn xml_local<N: AsRef<[u8]> + ?Sized>(name: &N) -> &[u8] {
 fn xml_attr(e: &quick_xml::events::BytesStart<'_>, key: &[u8]) -> Option<String> {
     e.attributes().flatten().find_map(|attribute| {
         (xml_local(attribute.key.as_ref()) == key)
-            .then(|| {
-                attribute
-                    .normalized_value_with(
-                        XmlVersion::Implicit1_0,
-                        1,
-                        quick_xml::escape::resolve_xml_entity,
-                    )
-                    .ok()
-                    .map(|value| value.into_owned())
-            })
+            .then(|| crate::xmlattr::decode(&attribute))
             .flatten()
     })
 }
