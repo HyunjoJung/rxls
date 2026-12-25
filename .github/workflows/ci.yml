@@ -378,7 +378,7 @@ jobs:
         with:
           python-version: "3.11"
       - name: Install public reference readers
-        run: python3 -m pip install "xlrd==2.0.2" "pyxlsb==1.0.10"
+        run: python3 -m pip install "openpyxl==3.1.5" "pyxlsb==1.0.10" "xlrd==2.0.2"
       - name: Fetch pinned calamine reference corpus
         id: reference
         shell: bash
@@ -407,11 +407,32 @@ jobs:
         run: |
           set -o pipefail
           python3 scripts/ods-odfpy-parity.py --corpus local/ods --bin target/debug/examples/extract --min 0.99 --show-skips 20 | tee target/ci-ods-parity.txt
+      # Runs for every push to main and for pull requests that can change a
+      # result. Skipping the step keeps this required job green. When the base
+      # commit cannot be compared, the gate runs.
+      - name: Check whether the full public corpus is affected
+        id: corpus_scope
+        shell: bash
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: |
+          set -euo pipefail
+          if [ -n "$BASE_SHA" ]; then
+            git fetch --no-tags --depth=1 origin "$BASE_SHA" || true
+          fi
+          python3 scripts/run_public_corpus_gate.py --changed-since "$BASE_SHA" | tee -a "$GITHUB_OUTPUT"
+      - name: Run full pinned public-corpus gate
+        if: ${{ steps.corpus_scope.outputs.run != 'false' }}
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: python3 scripts/run_public_corpus_gate.py
       - name: Upload parity diagnostics
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: public-parity-diagnostics-${{ github.run_attempt }}
-          path: target/ci-*.txt
+          path: |
+            target/ci-*.txt
+            target/release-*.txt
           if-no-files-found: warn
           retention-days: 14

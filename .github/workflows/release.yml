@@ -256,40 +256,17 @@ jobs:
           PY
 
       - name: Run full pinned public-corpus gate
+        run: python3 scripts/run_public_corpus_gate.py
+
+      - name: Measure the largest public workbook
         shell: bash
         run: |
-          set -o pipefail
-          python3 scripts/fetch-public-corpus.py
-          cargo build --all-features --example extract --locked
-          cargo run --bin rxls --all-features --locked -- corpus-report local/public-corpus/manifest.json | tee target/release-corpus-report.txt
           python3 scripts/measure-performance.py \
             --bin target/release/rxls \
             --operation diagnose \
             --case largest-corpus=local/public-corpus/apache-poi/test-data/spreadsheet/ex45698-22488.xls \
             --repeat 3 --max-seconds 30 --max-rss-mib 1024 \
             --output target/release-performance-largest.json
-
-          python3 scripts/xls-xlrd-parity.py --manifest local/public-corpus/manifest.json --bin target/debug/examples/extract --corpus-report target/release-corpus-report.txt --min 0.99 --show-worst 20 --show-skips 200 | tee target/release-xls-parity-full.txt
-          grep -E "^(provenance:|manifest:|files:|rxls vs)" target/release-xls-parity-full.txt > target/release-xls-parity-summary.txt
-
-          python3 scripts/xlsx-openpyxl-parity.py --manifest local/public-corpus/manifest.json --bin target/debug/examples/extract --corpus-report target/release-corpus-report.txt --min 0.99 --show-worst 20 --show-skips 200 | tee target/release-ooxml-parity-full.txt
-          grep -E "^(provenance:|manifest:|files:|rxls vs)" target/release-ooxml-parity-full.txt > target/release-ooxml-parity-summary.txt
-
-          python3 scripts/xlsb-pyxlsb-parity.py --manifest local/public-corpus/manifest.json --bin target/debug/examples/extract --expected-values tests/oracles/xlsb-visible-values.json --corpus-report target/release-corpus-report.txt --min 0.99 --show-skips 200 | tee target/release-xlsb-parity-full.txt
-          grep -E "^(provenance:|manifest:|files:|rxls vs)" target/release-xlsb-parity-full.txt > target/release-xlsb-parity-summary.txt
-
-          python3 scripts/ods-odfpy-parity.py --manifest local/public-corpus/manifest.json --bin target/debug/examples/extract --corpus-report target/release-corpus-report.txt --min 0.99 --show-skips 200 | tee target/release-ods-parity-full.txt
-          grep -E "^(provenance:|manifest:|files:|rxls vs)" target/release-ods-parity-full.txt > target/release-ods-parity-summary.txt
-
-          python3 scripts/verify_public_baseline.py \
-            --corpus-report target/release-corpus-report.txt \
-            --xls target/release-xls-parity-full.txt \
-            --ooxml target/release-ooxml-parity-full.txt \
-            --xlsb target/release-xlsb-parity-full.txt \
-            --ods target/release-ods-parity-full.txt \
-            --readme README.md \
-            --readme-ko README.ko.md \
-            --validation-doc docs/validation.md
 
       - name: Smoke package-edited XLSM through LibreOffice
         shell: bash

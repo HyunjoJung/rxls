@@ -50,6 +50,11 @@ SOURCES = {
 
 def request_json(url: str) -> object:
     req = Request(url, headers={"User-Agent": USER_AGENT})
+    # Hosted runners share the anonymous API limit. Never forward the token to
+    # another host after a redirect.
+    token = os.environ.get("GITHUB_TOKEN")
+    if token and url.startswith("https://api.github.com/"):
+        req.add_unredirected_header("Authorization", f"Bearer {token}")
     with urlopen(req, timeout=60) as resp:
         return json.load(resp)
 
