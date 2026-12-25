@@ -6,14 +6,19 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.2.1] - Unreleased
+
+This release covers the native Rust library and CLI. The public API and the
+Rust 1.88 requirement are the same as in 0.2.0. The viewer, renderer, npm
+packages, VS Code extension and MCP server are not published with it.
+
 ### Changed
 
-- Updated `cfb` to 0.17.0, `encoding_rs` to 0.8.44, `chrono` to 0.4.46, `serde`
-  to 1.0.230 and `sha2` to 0.11.3 across the affected dependency locks, with
-  regenerated notices for the WASM and MCP distributions. Rust 1.88 remains the
-  minimum supported version.
-- Kept recovering damaged `.xls` containers that `cfb` 0.17 now opens with
-  shortened chains or dropped directory entries.
+- Updated `cfb` to 0.17, `encoding_rs` to 0.8.44 and `chrono` to 0.4.46.
+- Some damaged `.xls` files that needed container recovery in 0.2.0 may now
+  open through the regular container reader. For those files, diagnostics
+  report the `Primary` container mode instead of `TolerantCfbDirectoryWalk`.
+  Recovery still applies when the regular reader cannot return the workbook.
 
 ## [0.2.0] - 2026-12-13
 
@@ -553,6 +558,7 @@ Apache POI, or runtime subprocess dependency.
   `quick-xml` migration.
 
 [Unreleased]: https://github.com/HyunjoJung/rxls/compare/v0.2.0...HEAD
+[0.2.1]: https://github.com/HyunjoJung/rxls/compare/v0.2.0...HEAD
 [0.2.0]: https://github.com/HyunjoJung/rxls/releases/tag/v0.2.0
 [0.1.4]: https://github.com/HyunjoJung/rxls/releases/tag/v0.1.4
 [0.1.3]: https://github.com/HyunjoJung/rxls/releases/tag/v0.1.3

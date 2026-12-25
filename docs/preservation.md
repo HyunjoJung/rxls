@@ -9,10 +9,10 @@ package can be saved without silently discarding unknown content.
 
 ## Version scope
 
-Core **0.2.0** includes the formula-cache batch API below.
+Core **0.2.1** includes the formula-cache batch API below.
 Version 0.1.4 introduced `Spreadsheet::set_formula_cached_values`,
 `Workbook::evaluate_cells` and `FormulaUnsupportedReason::TextLimitExceeded`.
-Use `rxls = "=0.2.0"` to reproduce the current editing behavior.
+Use `rxls = "=0.2.1"` to reproduce the current editing behavior.
 The npm `rxls-wasm` core adapter (0.1.4) and `@rxls/render-worker` (0.3.0)
 have separate public interfaces and release boundaries. See
 [Compatibility](compatibility.md) and [Formula support](formulas.md).
@@ -52,7 +52,7 @@ unannounced package rewrite.
 
 Individual operations that touch several parts use clone-and-swap mutation.
 `Spreadsheet::transaction` exposes the same rule for caller-defined batches.
-The following example works with core 0.1.3, 0.1.4 and 0.2.0. It requires an
+The following example works with core 0.1.3 and later. It requires an
 editable `book.xlsx` containing a worksheet named `Data`:
 
 ```rust
