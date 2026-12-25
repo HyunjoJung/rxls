@@ -5,7 +5,7 @@ Scope:
 - Manifest: bindings/wasm/Cargo.toml
 - Target: wasm32-unknown-unknown
 - Dependency edges: Cargo normal edges for the production target
-- Cargo lock SHA-256: 7e1741ecd040b8b7c690dd74f55f1a804316746a45f35880699112828d0e5177
+- Cargo lock SHA-256: 7a7b8820950f6a42df457b40925894d77365e0aa3243f46a9ca0f88672920b22
 - Third-party packages: 50
 - Unique legal texts: 44
 
