@@ -17,6 +17,7 @@ ACTION_RE = re.compile(
     r"(?:\s+#\s*(?P<comment>.+?))?\s*$"
 )
 FULL_SHA_RE = re.compile(r"[0-9a-f]{40}")
+RELEASE_TAG_RE = re.compile(r"v[0-9]+(?:\.[0-9]+)*")
 REMOTE_ACTION_RE = re.compile(r"[^/\s]+/[^@\s]+@.+")
 RELEASE_VERSIONS = {
     "RELEASE_RUST_VERSION": "1.96.1",
@@ -1489,6 +1490,24 @@ def _audit_exact_wasm_bindgen_install(
     return errors
 
 
+def _reviewed_pin_guidance(action: str, comment: str, expected_comment: str) -> str:
+    """Explain how to restore or deliberately replace one reviewed action pin."""
+
+    repository = "/".join(action.split("/")[:2])
+    # The comment is workflow text, so only a plain tag may enter the command.
+    tag = comment if RELEASE_TAG_RE.fullmatch(comment) else expected_comment
+    return (
+        "\n  To keep the reviewed version, restore the expected value."
+        f"\n  To adopt {tag}, confirm that its official release tag points to the "
+        "new SHA:"
+        f"\n    gh api repos/{repository}/commits/refs/tags/{tag} --jq .sha"
+        "\n  Then update REVIEWED_ACTION_ALLOWLIST in "
+        "scripts/check_workflow_policy.py, every workflow using this action, and "
+        "the matching pins in scripts/test_workflow_policy.py. If the policy also "
+        "reports a whole-workflow SHA-256, update that constant after review."
+    )
+
+
 def audit_action_pins(path: Path, text: str) -> list[str]:
     """Return policy violations for remote action references in one workflow."""
 
@@ -1519,15 +1538,18 @@ def audit_action_pins(path: Path, text: str) -> list[str]:
         reviewed = REVIEWED_ACTION_ALLOWLIST.get(action)
         if reviewed is not None:
             expected_ref, expected_comment = reviewed
+            current_comment = (comment or "").strip()
+            guidance = _reviewed_pin_guidance(action, current_comment, expected_comment)
             if ref != expected_ref:
                 errors.append(
                     f"{path}:{line_number}: {action} must use the reviewed immutable "
-                    "commit SHA"
+                    f"commit SHA: found {ref}, expected {expected_ref}{guidance}"
                 )
             if comment is None or comment.strip() != expected_comment:
                 errors.append(
                     f"{path}:{line_number}: {action} must use the reviewed version "
-                    "comment"
+                    f"comment: found {current_comment or 'none'}, expected "
+                    f"{expected_comment}{guidance}"
                 )
     return errors
 

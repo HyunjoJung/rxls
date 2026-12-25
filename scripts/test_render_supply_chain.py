@@ -435,19 +435,76 @@ class RenderSupplyChainTests(unittest.TestCase):
         self.assertNotIn("dev-only", rendered)
         self.assertNotIn(temporary, rendered)
 
+    def _assert_checked_notice(self, profile: str, path: Path, rendered: str) -> None:
+        # Comparing with assertEqual would print the whole notice on failure.
+        checked_bytes = (ROOT / path).read_bytes()
+        if b"\r" in checked_bytes or checked_bytes != rendered.encode("utf-8"):
+            command = self.supply.regenerate_command("notice", profile, path)
+            self.fail(self.supply.drift_message("notice", path, command))
+
+    def _assert_notice_contains(self, expected: str, rendered: str) -> None:
+        if expected not in rendered:
+            self.fail(
+                f"the current locked closure has no {expected!r}; if that dependency "
+                "changed on purpose, update this expectation in "
+                "scripts/test_render_supply_chain.py"
+            )
+
+    def test_check_failures_name_the_file_and_regeneration_command(self) -> None:
+        python = "python" if self.supply.os.name == "nt" else "python3"
+        cases = (
+            ("notice", "render-worker", None, ""),
+            ("notice", "core-wasm", Path("bindings/wasm/Cargo.toml"), ""),
+            ("notice", "mcp", None, ""),
+            ("sbom", "core-wasm", None, ""),
+            ("sbom", "mcp", Path("other/Cargo.toml"), " --manifest-path other/Cargo.toml"),
+        )
+        with tempfile.TemporaryDirectory() as temporary:
+            for label, profile, manifest, extra in cases:
+                check = Path(temporary) / f"{label}-{profile}.txt"
+                command = (
+                    f"{python} scripts/render_supply_chain.py {label} "
+                    f"--profile {profile}{extra} --output "
+                )
+                for state, payload, reason in (
+                    ("missing", None, f"cannot read checked {label}"),
+                    ("undecodable", b"\xff", "not valid UTF-8"),
+                    ("stale", b"stale\n", "differs from the locked closure"),
+                ):
+                    if payload is not None:
+                        check.write_bytes(payload)
+                    with self.subTest(label=label, profile=profile, state=state):
+                        with self.assertRaises(self.supply.SupplyChainError) as caught:
+                            self.supply._write_or_check(
+                                "current\n",
+                                output=None,
+                                check=check,
+                                label=label,
+                                profile=profile,
+                                manifest_path=manifest,
+                            )
+                        message = str(caught.exception)
+                        self.assertIn(reason, message)
+                        self.assertIn(check.as_posix(), message)
+                        self.assertIn(command, message)
+                        self.assertIn("do not edit it by hand", message)
+                check.write_bytes(b"current\n")
+                self.supply._write_or_check(
+                    "current\n", output=None, check=check, label=label, profile=profile
+                )
+
     def test_checked_notice_matches_current_locked_production_closure(self) -> None:
         manifest = ROOT / "bindings" / "render-wasm" / "Cargo.toml"
         metadata = self.supply.cargo_metadata(manifest)
         lock, lock_sha256 = self.supply.cargo_lock(manifest)
         rendered, summary = self.supply.render_notice(metadata, lock, lock_sha256)
 
-        checked = (ROOT / "bindings" / "render-wasm" / "THIRD_PARTY_NOTICES.txt")
-        checked_bytes = checked.read_bytes()
-        self.assertNotIn(b"\r", checked_bytes)
-        self.assertEqual(checked_bytes, rendered.encode("utf-8"))
-        self.assertIn("PACKAGE: subsetter 0.2.6", rendered)
-        self.assertIn("subsetter 0.2.6/NOTICE", rendered)
-        self.assertIn("PACKAGE: rustc-hash 2.1.3", rendered)
+        self._assert_checked_notice(
+            "render-worker", Path("bindings/render-wasm/THIRD_PARTY_NOTICES.txt"), rendered
+        )
+        self._assert_notice_contains("PACKAGE: subsetter 0.2.6", rendered)
+        self._assert_notice_contains("subsetter 0.2.6/NOTICE", rendered)
+        self._assert_notice_contains("PACKAGE: rustc-hash 2.1.3", rendered)
         self.assertGreater(summary["packages"], 0)
         self.assertGreater(summary["legal_texts"], 0)
 
@@ -464,11 +521,10 @@ class RenderSupplyChainTests(unittest.TestCase):
             notice_title="RXLS WASM THIRD-PARTY NOTICES",
         )
 
-        checked = ROOT / "bindings" / "wasm" / "THIRD_PARTY_NOTICES.txt"
-        checked_bytes = checked.read_bytes()
-        self.assertNotIn(b"\r", checked_bytes)
-        self.assertEqual(checked_bytes, rendered.encode("utf-8"))
-        self.assertIn("PACKAGE: wasm-bindgen 0.2.129", rendered)
+        self._assert_checked_notice(
+            "core-wasm", Path("bindings/wasm/THIRD_PARTY_NOTICES.txt"), rendered
+        )
+        self._assert_notice_contains("PACKAGE: wasm-bindgen 0.2.129", rendered)
         self.assertGreater(summary["packages"], 0)
         self.assertGreater(summary["legal_texts"], 0)
 
