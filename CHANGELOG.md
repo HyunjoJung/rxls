@@ -6,6 +6,13 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Changed
+
+- Updated the `quick-xml` reader behind the XLSX, XLSB and ODS paths to 0.43.0.
+  Duplicate-attribute checks on crafted XML now use randomly keyed hashing, and
+  malformed tags no longer yield attributes from inside another quoted value.
+  Package edits keep their separately pinned raw XML parser.
+
 ## [0.2.1] - 2026-12-25
 
 This release covers the native Rust library and CLI. The public API and the

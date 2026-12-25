@@ -262,10 +262,10 @@ testable preservation contract.
 
 ## Raw XML parser compatibility
 
-String-based XLSX, XLSB, and ODS readers use `quick-xml` 0.42. The two package
+String-based XLSX, XLSB, and ODS readers use `quick-xml` 0.43. The two package
 preservation byte-reader paths, `XmlTree` and `[Content_Types].xml`, retain an
 exact `quick-xml-raw` alias at 0.41.0. This is a deliberate compatibility
-exception: 0.42 requires every event to be valid UTF-8 before dispatch, whereas
+exception: 0.43 requires every event to be valid UTF-8 before dispatch, whereas
 these paths preserve uninterpreted comments, CDATA, processing instructions,
 declarations, doctypes, and prolog/epilog bytes without rewriting their payloads.
 Replacing invalid bytes or silently making previously editable packages
