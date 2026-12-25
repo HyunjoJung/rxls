@@ -182,6 +182,35 @@ class WorkflowPolicyTests(unittest.TestCase):
                 with self.subTest(action=action, mutation=name):
                     self.assertTrue(self.policy.audit_action_pins(path, modified))
 
+    def test_reviewed_action_errors_explain_the_fix(self) -> None:
+        path = Path(".github/workflows/example.yml")
+        action = "github/codeql-action/init"
+        commit, version = self.policy.REVIEWED_ACTION_ALLOWLIST[action]
+        found = "a" * 40
+        cases = (
+            ("v9.8.7", "v9.8.7", "v9.8.7"),
+            ("v9; echo unsafe", "v9; echo unsafe", version),
+            (None, "none", version),
+        )
+        for comment, shown, tag in cases:
+            suffix = "" if comment is None else f" # {comment}"
+            errors = self.policy.audit_action_pins(
+                path, f"steps:\n  - uses: {action}@{found}{suffix}\n"
+            )
+            sha_error = next(error for error in errors if "commit SHA:" in error)
+            comment_error = next(error for error in errors if "comment:" in error)
+            with self.subTest(comment=comment):
+                self.assertIn(f"found {found}, expected {commit}", sha_error)
+                self.assertIn(f"found {shown}, expected {version}", comment_error)
+                for error in (sha_error, comment_error):
+                    self.assertIn(
+                        f"\n    gh api repos/github/codeql-action/commits/refs/tags/{tag} "
+                        "--jq .sha\n",
+                        error,
+                    )
+                    self.assertIn("REVIEWED_ACTION_ALLOWLIST", error)
+                    self.assertIn("scripts/test_workflow_policy.py", error)
+
     def test_codeql_rejects_updating_only_one_action(self) -> None:
         original = CODEQL_WORKFLOW.read_text(encoding="utf-8")
         updated = "536ab0cf61cdc964bbc218ac93b5274e7c297b2c # v4.39.7"

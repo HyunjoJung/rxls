@@ -10,6 +10,7 @@ import json
 import os
 from pathlib import Path
 import re
+import shlex
 import subprocess
 import sys
 import tarfile
@@ -698,8 +699,52 @@ def _inputs(
     return metadata, lock, lock_sha256
 
 
+def regenerate_command(
+    command: str,
+    profile: str,
+    path: Path,
+    *,
+    manifest_path: Path | None = None,
+) -> str:
+    """Return the copyable command that rewrites one checked output."""
+
+    arguments = [
+        "python" if os.name == "nt" else "python3",
+        GENERATOR,
+        command,
+        "--profile",
+        profile,
+    ]
+    if manifest_path is not None and manifest_path != PROFILE_CONFIGS[profile]["manifest"]:
+        arguments.extend(["--manifest-path", manifest_path.as_posix()])
+    arguments.extend(["--output", path.as_posix()])
+    return shlex.join(arguments)
+
+
+def regenerate_hint(regenerate: str) -> str:
+    return (
+        "This file is generated; do not edit it by hand.\n"
+        "If the Cargo.lock change is intended, run this from the repository root, "
+        "then review the diff:\n"
+        f"  {regenerate}"
+    )
+
+
+def drift_message(label: str, path: Path, regenerate: str) -> str:
+    return (
+        f"checked {label} differs from the locked closure: {path.as_posix()}\n"
+        f"{regenerate_hint(regenerate)}"
+    )
+
+
 def _write_or_check(
-    rendered: str, *, output: Path | None, check: Path | None, label: str
+    rendered: str,
+    *,
+    output: Path | None,
+    check: Path | None,
+    label: str,
+    profile: str,
+    manifest_path: Path | None = None,
 ) -> None:
     if output is not None:
         output.parent.mkdir(parents=True, exist_ok=True)
@@ -707,12 +752,17 @@ def _write_or_check(
         return
     if check is None:
         raise SupplyChainError(f"{label} requires --output or --check")
+    regenerate = regenerate_command(label, profile, check, manifest_path=manifest_path)
     try:
         existing = check.read_bytes().decode("utf-8")
     except (OSError, UnicodeDecodeError) as error:
-        raise SupplyChainError(f"cannot read checked {label}") from error
+        reason = getattr(error, "strerror", None) or "not valid UTF-8"
+        raise SupplyChainError(
+            f"cannot read checked {label}: {check.as_posix()} ({reason})\n"
+            f"{regenerate_hint(regenerate)}"
+        ) from error
     if existing != rendered:
-        raise SupplyChainError(f"checked {label} differs from the locked closure")
+        raise SupplyChainError(drift_message(label, check, regenerate))
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -762,6 +812,8 @@ def main(argv: list[str] | None = None) -> int:
             output=args.output,
             check=args.check,
             label=args.command,
+            profile=args.profile,
+            manifest_path=args.manifest_path,
         )
         mode = "generated" if args.output is not None else "verified"
         details = " ".join(f"{name}={value}" for name, value in sorted(summary.items()))
