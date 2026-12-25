@@ -6442,7 +6442,7 @@
     }
   },
   "comparable_files": 800,
-  "configuration_sha256": "2cfabc6a6dfc729e55bd7e7c15892831ac5ade8041b49c207c3dc6ec909e3eec",
+  "configuration_sha256": "3b04c0f9e0f9ed63daeca08d3823860c03260b21d8c9ddb0aedcfa28aa19c3a4",
   "input_files": 800,
   "input_set_sha256": "45dfaaac5e94e98da038c561d98eed48e8785f56749760d39bac8a720b132db9",
   "schema": "rxls.render-parity-ratchet-envelope.v1",
@@ -6450,8 +6450,8 @@
     "candidate_count": 2,
     "candidate_schema": "rxls.render-parity-observed-candidate.v1",
     "candidate_sha256s": [
-      "7f01dfdb1385090940f7912ab2b9e439db7e36c83ad22c81cece47f3721169a5",
-      "7f01dfdb1385090940f7912ab2b9e439db7e36c83ad22c81cece47f3721169a5"
+      "1e7b2b060950fbb7d24fc8dba3d11c628ce90b2b025df6d2028b6397dcdc8b3c",
+      "1e7b2b060950fbb7d24fc8dba3d11c628ce90b2b025df6d2028b6397dcdc8b3c"
     ],
     "delta_bounds": [
       "p90",
