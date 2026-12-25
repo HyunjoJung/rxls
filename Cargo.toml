@@ -17,6 +17,7 @@ exclude = [
     ".env",
     ".env.*",
     ".github/",
+    "AGENTS.md",
     "bindings/",
     "extensions/",
     "fuzz/",
