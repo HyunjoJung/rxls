@@ -2114,6 +2114,78 @@ steps:
                         errors,
                     )
 
+    def test_reviewed_digest_errors_explain_the_fix(self) -> None:
+        guidance = (
+            "git diff origin/main -- {path}\n",
+            "put the found value in {constant} in scripts/check_workflow_policy.py",
+        )
+        workflows = (
+            ("RENDER_ORACLE_WORKFLOW", "ORACLE_RENDER_WORKFLOW_SHA256", "render_oracle"),
+            (
+                "RENDER_HARDENING_WORKFLOW",
+                "ORACLE_HARDENING_WORKFLOW_SHA256",
+                "render_hardening",
+            ),
+            (
+                "RENDER_PACKAGE_RELEASE_WORKFLOW",
+                "RENDER_PACKAGE_RELEASE_WORKFLOW_SHA256",
+                "render_package_release",
+            ),
+            (
+                "WASM_PACKAGE_RELEASE_WORKFLOW",
+                "WASM_PACKAGE_RELEASE_WORKFLOW_SHA256",
+                "wasm_package_release",
+            ),
+        )
+        for source, constant, name in workflows:
+            workflow = globals()[source]
+            path = workflow.relative_to(ROOT)
+            changed = workflow.read_text(encoding="utf-8") + "# changed\n"
+            errors = getattr(self.policy, f"audit_{name}_workflow")(path, changed)
+            with self.subTest(constant=constant):
+                self.assertEqual(len(errors), 1, errors)
+                found = hashlib.sha256(changed.encode("utf-8")).hexdigest()
+                self.assertIn(f"found    {found}\n", errors[0])
+                self.assertIn(f"expected {getattr(self.policy, constant)}\n", errors[0])
+                for part in guidance:
+                    self.assertIn(
+                        part.format(path=path.as_posix(), constant=constant), errors[0]
+                    )
+
+        helper = Path("scripts/core_release_handoff.py")
+        changed = (ROOT / helper).read_text(encoding="utf-8") + "# changed\n"
+        (error,) = self.policy.audit_core_handoff_helper(helper, changed)
+        for part in guidance:
+            self.assertIn(
+                part.format(path=helper.as_posix(), constant="CORE_HANDOFF_HELPER_SHA256"),
+                error,
+            )
+
+    def test_edited_storage_run_script_names_its_constant(self) -> None:
+        path = RENDER_ORACLE_WORKFLOW.relative_to(ROOT)
+        original = RENDER_ORACLE_WORKFLOW.read_text(encoding="utf-8")
+        self.assertEqual(self.policy._storage_run_sha256_changes(path, original), "")
+        changed = original.replace(
+            self.policy.ORACLE_BUILD_STORAGE_HELPER_SHA256, "a" * 64
+        )
+        message = self.policy._storage_run_sha256_changes(path, changed)
+        self.assertEqual(message.count("found edited storage run script"), 2)
+        for digest in self.policy.ORACLE_BUILD_STORAGE_RUN_SHA256:
+            self.assertIn(f"expected storage run script     {digest}", message)
+        self.assertIn("in ORACLE_BUILD_STORAGE_RUN_SHA256", message)
+
+    def test_step_digest_changes_list_only_changed_steps(self) -> None:
+        changes = self.policy._step_sha256_changes(["a", "x", "c", "d"], ("a", "b", "c"))
+        self.assertEqual(
+            changes.splitlines()[1:],
+            [
+                "  found 4 steps, expected 3",
+                "  expected step 2: b",
+                "  found step 2:    x",
+                "  found step 4:    d",
+            ],
+        )
+
     def test_render_oracle_rejects_weakened_full_campaign_contract(self) -> None:
         original = RENDER_ORACLE_WORKFLOW.read_text(encoding="utf-8")
         mutations = {
