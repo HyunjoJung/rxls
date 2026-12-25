@@ -12,6 +12,11 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   Duplicate-attribute checks on crafted XML now use randomly keyed hashing, and
   malformed tags no longer yield attributes from inside another quoted value.
   Package edits keep their separately pinned raw XML parser.
+- Sheet names with a reference that XML cannot resolve, such as `&#xFFFF;` or
+  `&nbsp;`, keep that reference as written instead of opening as an empty name.
+  Edits addressed to such a sheet now reach that sheet. In other attributes,
+  `&#xFFFE;` and `&#xFFFF;` are read as U+FFFD, and values with other
+  unresolvable references are still ignored.
 
 ## [0.2.1] - 2026-12-25
 

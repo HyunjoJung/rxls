@@ -2438,3 +2438,57 @@ fn document_properties_commit_core_and_app_together() {
         Some("Committed company")
     );
 }
+
+/// XML 1.0 section 2.2 forbids U+FFFE and U+FFFF even as character references.
+/// Two sheets whose names contain them must not collapse to the same empty
+/// name, or an edit addressed to the second would change the first.
+#[test]
+fn sheets_with_unresolvable_name_references_stay_distinct_when_edited() {
+    let mut source = Workbook::new();
+    source.add_sheet("First").write(0, 0, Cell::Number(1.0));
+    source.add_sheet("Second").write(0, 0, Cell::Number(2.0));
+    let source = source.to_xlsx();
+    let workbook = String::from_utf8(zip_member(&source, "xl/workbook.xml")).unwrap();
+    let first = zip_member(&source, "xl/worksheets/sheet1.xml");
+
+    for (one, two) in [("S&#xFFFE;", "S&#xFFFF;"), ("R & D", "Q&nbsp;1")] {
+        let damaged = workbook
+            .replace("name=\"First\"", &format!("name=\"{one}\""))
+            .replace("name=\"Second\"", &format!("name=\"{two}\""));
+        assert_ne!(damaged, workbook);
+        let bytes = replace_zip_member(&source, "xl/workbook.xml", damaged.as_bytes());
+
+        let mut spreadsheet = Spreadsheet::open(&bytes).unwrap();
+        assert_eq!(spreadsheet.workbook().sheet_names(), [one, two]);
+        spreadsheet
+            .set_cell_value(two, 0, 0, Cell::Number(9.0))
+            .unwrap();
+        let saved = spreadsheet.save().unwrap();
+
+        assert_eq!(
+            zip_member(&saved, "xl/workbook.xml"),
+            damaged.as_bytes(),
+            "the damaged part must stay byte-identical"
+        );
+        assert_eq!(zip_member(&saved, "xl/worksheets/sheet1.xml"), first);
+        let reopened = Workbook::open(&saved).unwrap();
+        assert_eq!(reopened.sheet_names(), [one, two]);
+        assert_eq!(reopened.sheets[1].cell(0, 0), Some(&Cell::Number(9.0)));
+    }
+}
+
+/// The digits of a forbidden character reference must not extend a cell
+/// reference: the cell stays at B2 instead of being dropped as out of range.
+#[test]
+fn forbidden_character_reference_after_a_cell_reference_keeps_the_cell() {
+    let worksheet = String::from_utf8(MINIMAL_WORKSHEET_XML.to_vec())
+        .unwrap()
+        .replace(
+            "<row r=\"1\"><c r=\"A1\">",
+            "<row r=\"2\"><c r=\"B2&#xFFFF;\">",
+        );
+    assert!(worksheet.contains("B2&#xFFFF;"));
+    let bytes = minimal_xlsx_with_worksheet(worksheet.as_bytes(), MINIMAL_CONTENT_TYPES_XML);
+    let workbook = Workbook::open(&bytes).unwrap();
+    assert_eq!(workbook.sheets[0].cell(1, 1), Some(&Cell::Number(1.0)));
+}

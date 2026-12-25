@@ -75,7 +75,7 @@ pub(super) fn parse_workbook(xml: &str) -> ParsedWorkbook {
                     active_sheet = attr(&e, b"activeTab").and_then(|s| s.parse::<usize>().ok());
                 }
                 b"sheet" => {
-                    let name = attr(&e, b"name").unwrap_or_default();
+                    let name = crate::xmlattr::sheet_name(&e).unwrap_or_default();
                     let rid = attr(&e, b"id").unwrap_or_default();
                     let visibility = match attr(&e, b"state").as_deref() {
                         Some(s) if s.eq_ignore_ascii_case("hidden") => Visibility::Hidden,

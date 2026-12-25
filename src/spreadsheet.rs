@@ -1,7 +1,7 @@
 //! Editable spreadsheet wrapper with retained OOXML package bytes.
 
 use quick_xml::events::Event;
-use quick_xml::{Reader, XmlVersion};
+use quick_xml::Reader;
 
 use crate::xmltree::{NodeId, XmlTree};
 use crate::{package::Package, Error, Result, Workbook};
@@ -320,7 +320,7 @@ fn workbook_sheet_rid(xml: &str, sheet_name: &str) -> Option<String> {
         match reader.read_event() {
             Ok(Event::Start(e)) | Ok(Event::Empty(e))
                 if local(e.name().as_ref()) == b"sheet"
-                    && attr(&e, b"name").as_deref() == Some(sheet_name) =>
+                    && crate::xmlattr::sheet_name(&e).as_deref() == Some(sheet_name) =>
             {
                 return attr(&e, b"id");
             }
@@ -400,16 +400,7 @@ fn workbook_sheet_index(tree: &XmlTree, name: &str) -> Option<usize> {
 
 fn attr(e: &quick_xml::events::BytesStart<'_>, key: &[u8]) -> Option<String> {
     e.attributes().flatten().find_map(|a| {
-        (local(a.key.as_ref()) == key).then(|| {
-            a.normalized_value_with(
-                XmlVersion::Implicit1_0,
-                1,
-                quick_xml::escape::resolve_xml_entity,
-            )
-            .ok()
-            .map(|value| value.into_owned())
-            .unwrap_or_default()
-        })
+        (local(a.key.as_ref()) == key).then(|| crate::xmlattr::decode(&a).unwrap_or_default())
     })
 }
 

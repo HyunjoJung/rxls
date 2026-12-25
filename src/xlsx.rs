@@ -23,7 +23,7 @@ use std::collections::{BTreeSet, HashMap};
 use std::io::Read;
 
 use quick_xml::events::{BytesRef, Event};
-use quick_xml::{Reader, XmlVersion};
+use quick_xml::Reader;
 
 #[cfg(test)]
 use chart::parse_chart_rgb;
@@ -621,14 +621,7 @@ fn markup_is_supported(xml: &str, policy: MarkupNamespacePolicy) -> bool {
     fn decoded_attribute_value(
         attribute: &quick_xml::events::attributes::Attribute<'_>,
     ) -> Option<String> {
-        attribute
-            .normalized_value_with(
-                XmlVersion::Implicit1_0,
-                1,
-                quick_xml::escape::resolve_xml_entity,
-            )
-            .ok()
-            .map(|value| value.into_owned())
+        crate::xmlattr::decode(attribute)
     }
 
     fn inspect_element(
@@ -758,13 +751,7 @@ fn theme_markup_is_supported(xml: &str) -> bool {
 fn attr(e: &quick_xml::events::BytesStart<'_>, key: &[u8]) -> Option<String> {
     e.attributes().flatten().find_map(|a| {
         if local(a.key.as_ref()) == key {
-            a.normalized_value_with(
-                XmlVersion::Implicit1_0,
-                1,
-                quick_xml::escape::resolve_xml_entity,
-            )
-            .ok()
-            .map(|v| v.into_owned())
+            crate::xmlattr::decode(&a)
         } else {
             None
         }
@@ -784,16 +771,7 @@ fn unique_attr(
         if value.is_some() {
             return Err(());
         }
-        value = Some(
-            attribute
-                .normalized_value_with(
-                    XmlVersion::Implicit1_0,
-                    1,
-                    quick_xml::escape::resolve_xml_entity,
-                )
-                .map_err(|_| ())?
-                .into_owned(),
-        );
+        value = Some(crate::xmlattr::decode(&attribute).ok_or(())?);
     }
     Ok(value)
 }

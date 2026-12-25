@@ -15,7 +15,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::io::Read;
 
 use quick_xml::events::{BytesRef, Event};
-use quick_xml::{Reader, XmlVersion};
+use quick_xml::Reader;
 
 use crate::error::{Error, Result};
 use crate::model::ImportedAxisMeasure;
@@ -97,13 +97,7 @@ fn local<N: AsRef<[u8]> + ?Sized>(name: &N) -> &[u8] {
 fn attr(e: &quick_xml::events::BytesStart<'_>, key: &[u8]) -> Option<String> {
     e.attributes().flatten().find_map(|a| {
         if local(a.key.as_ref()) == key {
-            a.normalized_value_with(
-                XmlVersion::Implicit1_0,
-                1,
-                quick_xml::escape::resolve_xml_entity,
-            )
-            .ok()
-            .map(|v| v.into_owned())
+            crate::xmlattr::decode(&a)
         } else {
             None
         }
@@ -1201,7 +1195,7 @@ fn parse_content(xml: &str, styles: &OdsResolvedStyles, image_parts: &ImageParts
                     }
                 }
                 b"table" => {
-                    name = attr(&e, b"name").unwrap_or_default();
+                    name = crate::xmlattr::sheet_name(&e).unwrap_or_default();
                     style_losses = styles.losses.clone();
                     let table_style_name = attr(&e, b"style-name");
                     let default_cell_name = attr(&e, b"default-cell-style-name");
@@ -1508,7 +1502,7 @@ fn parse_content(xml: &str, styles: &OdsResolvedStyles, image_parts: &ImageParts
                     }
                 }
                 b"table" => {
-                    let name = attr(&e, b"name").unwrap_or_default();
+                    let name = crate::xmlattr::sheet_name(&e).unwrap_or_default();
                     let mut style_losses = styles.losses.clone();
                     let table_style_name = attr(&e, b"style-name");
                     let default_cell_name = attr(&e, b"default-cell-style-name");

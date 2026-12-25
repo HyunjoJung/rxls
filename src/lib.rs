@@ -94,6 +94,8 @@ mod xls;
 mod xlsb;
 #[cfg(feature = "xlsx")]
 mod xlsx;
+#[cfg(any(feature = "xlsx", feature = "ods"))]
+mod xmlattr;
 #[cfg(feature = "xlsx")]
 mod xmltree;
 #[cfg(feature = "xlsx")]
