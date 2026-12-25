@@ -627,14 +627,14 @@ impl Package {
         let entry = self
             .parts
             .get_mut(&key)
-            .expect("key resolved by find_part_key must exist in parts");
+            .ok_or(Error::Zip("OOXML package part is missing"))?;
         if let Part::Raw(bytes) = entry {
             *entry = Part::Xml(XmlTree::parse(bytes)?);
         }
         self.touched.insert(key);
         match entry {
             Part::Xml(t) => Ok(t),
-            Part::Raw(_) => unreachable!("just promoted to Xml"),
+            Part::Raw(_) => Err(Error::Zip("OOXML package part is not editable XML")),
         }
     }
 
@@ -966,13 +966,15 @@ impl Package {
         // Relationship IDs are opaque XML IDs, so switch to a deterministic
         // non-numeric namespace and scan until an actually unused value is
         // found instead of returning the saturated duplicate forever.
-        for ordinal in 1..=u64::MAX {
+        // The package entry budget keeps the scan far below `u64::MAX`.
+        let mut ordinal = 1_u64;
+        loop {
             let candidate = format!("rxlsId{ordinal}");
             if !self.relationship_id_is_used(&candidate) {
                 return candidate;
             }
+            ordinal = ordinal.saturating_add(1);
         }
-        unreachable!("the package entry budget guarantees a free relationship id")
     }
 
     fn relationship_id_is_used(&self, id: &str) -> bool {

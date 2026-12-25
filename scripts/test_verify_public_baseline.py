@@ -12,7 +12,7 @@ import unittest
 ROOT = Path(__file__).resolve().parents[1]
 SCRIPT = ROOT / "scripts" / "verify_public_baseline.py"
 BASELINE = ROOT / "tests" / "oracles" / "public-corpus-baseline.json"
-RELEASE_WORKFLOW = ROOT / ".github" / "workflows" / "release.yml"
+GATE = ROOT / "scripts" / "run_public_corpus_gate.py"
 
 
 def _load():
@@ -25,12 +25,12 @@ def _load():
 
 
 class PublicBaselineTests(unittest.TestCase):
-    def test_release_workflow_verifies_all_public_claim_documents(self) -> None:
-        workflow = RELEASE_WORKFLOW.read_text(encoding="utf-8")
+    def test_corpus_gate_verifies_all_public_claim_documents(self) -> None:
+        gate = GATE.read_text(encoding="utf-8")
 
-        self.assertIn("--readme README.md", workflow)
-        self.assertIn("--readme-ko README.ko.md", workflow)
-        self.assertIn("--validation-doc docs/validation.md", workflow)
+        self.assertIn('"--readme", "README.md"', gate)
+        self.assertIn('"--readme-ko", "README.ko.md"', gate)
+        self.assertIn('"--validation-doc", "docs/validation.md"', gate)
 
     def test_public_documents_match_checked_in_baseline(self) -> None:
         module = _load()

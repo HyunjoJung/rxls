@@ -174,31 +174,38 @@ pub(super) fn parse_xlsb_drawing_refs(xml: &str) -> Vec<XlsbDrawingRef> {
                     b"rowOff" if current.is_some() => field = Some(DrawingMarkerField::RowOffset),
                     b"colOff" if current.is_some() => field = Some(DrawingMarkerField::ColOffset),
                     b"blip" if current.is_some() => {
-                        let item = current.as_mut().expect("drawing");
+                        let Some(item) = current.as_mut() else {
+                            continue;
+                        };
                         if item.rid.is_none() {
                             item.rid = xml_attr(&e, b"embed");
                             item.kind = XlsbDrawingKind::Image;
                         }
                     }
                     b"chart" if current.is_some() => {
-                        let item = current.as_mut().expect("drawing");
+                        let Some(item) = current.as_mut() else {
+                            continue;
+                        };
                         if item.rid.is_none() {
                             item.rid = xml_attr(&e, b"id");
                             item.kind = XlsbDrawingKind::Chart;
                         }
                     }
                     b"cNvPr" if current.is_some() => {
-                        let item = current.as_mut().expect("drawing");
+                        let Some(item) = current.as_mut() else {
+                            continue;
+                        };
                         item.metadata.name = xml_attr(&e, b"name")
                             .filter(|value| value.len() <= MAX_XLSB_DRAWING_TEXT);
                         item.metadata.alt_text = xml_attr(&e, b"descr")
                             .filter(|value| value.len() <= MAX_XLSB_DRAWING_TEXT);
                     }
                     b"xfrm" if current.is_some() => {
-                        current.as_mut().expect("drawing").metadata.rotation_mdeg =
-                            xml_attr(&e, b"rot")
+                        if let Some(item) = current.as_mut() {
+                            item.metadata.rotation_mdeg = xml_attr(&e, b"rot")
                                 .and_then(|value| value.parse::<i32>().ok())
                                 .map(|value| value / 60);
+                        }
                     }
                     b"ext"
                         if current.as_ref().is_some_and(|item| {
@@ -208,7 +215,9 @@ pub(super) fn parse_xlsb_drawing_refs(xml: &str) -> Vec<XlsbDrawingRef> {
                         let width = xml_attr(&e, b"cx").and_then(|value| value.parse::<u64>().ok());
                         let height =
                             xml_attr(&e, b"cy").and_then(|value| value.parse::<u64>().ok());
-                        let item = current.as_mut().expect("drawing");
+                        let Some(item) = current.as_mut() else {
+                            continue;
+                        };
                         if item.metadata.absolute_size_emu.is_none() {
                             item.metadata.absolute_size_emu = width.zip(height);
                         }
@@ -216,7 +225,9 @@ pub(super) fn parse_xlsb_drawing_refs(xml: &str) -> Vec<XlsbDrawingRef> {
                     b"pos" if current.is_some() => {
                         let x = xml_attr(&e, b"x").and_then(|value| value.parse::<i64>().ok());
                         let y = xml_attr(&e, b"y").and_then(|value| value.parse::<i64>().ok());
-                        current.as_mut().expect("drawing").metadata.from_offset_emu = x.zip(y);
+                        if let Some(item) = current.as_mut() {
+                            item.metadata.from_offset_emu = x.zip(y);
+                        }
                     }
                     b"srcRect" if current.is_some() => {
                         let edge = |name| {
@@ -225,12 +236,14 @@ pub(super) fn parse_xlsb_drawing_refs(xml: &str) -> Vec<XlsbDrawingRef> {
                                 .map(|value| value.saturating_mul(10).min(1_000_000))
                                 .unwrap_or(0)
                         };
-                        current.as_mut().expect("drawing").metadata.crop = Some(DrawingCrop {
-                            left_ppm: edge(b"l"),
-                            top_ppm: edge(b"t"),
-                            right_ppm: edge(b"r"),
-                            bottom_ppm: edge(b"b"),
-                        });
+                        if let Some(item) = current.as_mut() {
+                            item.metadata.crop = Some(DrawingCrop {
+                                left_ppm: edge(b"l"),
+                                top_ppm: edge(b"t"),
+                                right_ppm: edge(b"r"),
+                                bottom_ppm: edge(b"b"),
+                            });
+                        }
                     }
                     b"desc" if current.is_some() => {
                         desc_depth = 1;
@@ -245,21 +258,27 @@ pub(super) fn parse_xlsb_drawing_refs(xml: &str) -> Vec<XlsbDrawingRef> {
             }
             Ok(Event::Empty(e)) if current.is_some() => match xml_local(e.name().as_ref()) {
                 b"blip" => {
-                    let item = current.as_mut().expect("drawing");
+                    let Some(item) = current.as_mut() else {
+                        continue;
+                    };
                     if item.rid.is_none() {
                         item.rid = xml_attr(&e, b"embed");
                         item.kind = XlsbDrawingKind::Image;
                     }
                 }
                 b"chart" => {
-                    let item = current.as_mut().expect("drawing");
+                    let Some(item) = current.as_mut() else {
+                        continue;
+                    };
                     if item.rid.is_none() {
                         item.rid = xml_attr(&e, b"id");
                         item.kind = XlsbDrawingKind::Chart;
                     }
                 }
                 b"cNvPr" => {
-                    let item = current.as_mut().expect("drawing");
+                    let Some(item) = current.as_mut() else {
+                        continue;
+                    };
                     item.metadata.name =
                         xml_attr(&e, b"name").filter(|value| value.len() <= MAX_XLSB_DRAWING_TEXT);
                     item.metadata.alt_text =
@@ -272,7 +291,9 @@ pub(super) fn parse_xlsb_drawing_refs(xml: &str) -> Vec<XlsbDrawingRef> {
                 {
                     let width = xml_attr(&e, b"cx").and_then(|value| value.parse::<u64>().ok());
                     let height = xml_attr(&e, b"cy").and_then(|value| value.parse::<u64>().ok());
-                    let item = current.as_mut().expect("drawing");
+                    let Some(item) = current.as_mut() else {
+                        continue;
+                    };
                     if item.metadata.absolute_size_emu.is_none() {
                         item.metadata.absolute_size_emu = width.zip(height);
                     }
@@ -280,7 +301,9 @@ pub(super) fn parse_xlsb_drawing_refs(xml: &str) -> Vec<XlsbDrawingRef> {
                 b"pos" => {
                     let x = xml_attr(&e, b"x").and_then(|value| value.parse::<i64>().ok());
                     let y = xml_attr(&e, b"y").and_then(|value| value.parse::<i64>().ok());
-                    current.as_mut().expect("drawing").metadata.from_offset_emu = x.zip(y);
+                    if let Some(item) = current.as_mut() {
+                        item.metadata.from_offset_emu = x.zip(y);
+                    }
                 }
                 b"srcRect" => {
                     let edge = |name| {
@@ -289,12 +312,14 @@ pub(super) fn parse_xlsb_drawing_refs(xml: &str) -> Vec<XlsbDrawingRef> {
                             .map(|value| value.saturating_mul(10).min(1_000_000))
                             .unwrap_or(0)
                     };
-                    current.as_mut().expect("drawing").metadata.crop = Some(DrawingCrop {
-                        left_ppm: edge(b"l"),
-                        top_ppm: edge(b"t"),
-                        right_ppm: edge(b"r"),
-                        bottom_ppm: edge(b"b"),
-                    });
+                    if let Some(item) = current.as_mut() {
+                        item.metadata.crop = Some(DrawingCrop {
+                            left_ppm: edge(b"l"),
+                            top_ppm: edge(b"t"),
+                            right_ppm: edge(b"r"),
+                            bottom_ppm: edge(b"b"),
+                        });
+                    }
                 }
                 _ => {}
             },
@@ -319,7 +344,9 @@ pub(super) fn parse_xlsb_drawing_refs(xml: &str) -> Vec<XlsbDrawingRef> {
                         if let (Some(marker), Some(field), Ok(value)) =
                             (marker, field, field_text.trim().parse::<i64>())
                         {
-                            let item = current.as_mut().expect("drawing");
+                            let Some(item) = current.as_mut() else {
+                                continue;
+                            };
                             match (marker, field) {
                                 (DrawingMarker::From, DrawingMarkerField::Row) => {
                                     item.from.0 = value.max(0).min(i64::from(MAX_ROW)) as u32;
@@ -363,8 +390,9 @@ pub(super) fn parse_xlsb_drawing_refs(xml: &str) -> Vec<XlsbDrawingRef> {
                     b"from" | b"to" => marker = None,
                     b"desc" if desc_depth > 0 => {
                         if !desc_text.trim().is_empty() {
-                            current.as_mut().expect("drawing").metadata.alt_text =
-                                Some(desc_text.trim().to_string());
+                            if let Some(item) = current.as_mut() {
+                                item.metadata.alt_text = Some(desc_text.trim().to_string());
+                            }
                         }
                         desc_depth = 0;
                     }

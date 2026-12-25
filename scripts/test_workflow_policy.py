@@ -5066,6 +5066,42 @@ steps:
                 self.assertNotEqual(changed, workflow)
                 self.assertTrue(self.policy.audit_ci_package_versions(Path("ci.yml"), changed))
 
+    def test_public_corpus_gate_is_shared_and_fails_closed(self) -> None:
+        gate = "        run: python3 scripts/run_public_corpus_gate.py\n"
+        condition = "        if: ${{ steps.corpus_scope.outputs.run != 'false' }}\n"
+        header = "      - name: Run full pinned public-corpus gate\n"
+        token = "        env:\n          GITHUB_TOKEN: ${{ github.token }}\n"
+        mutations = {
+            CI_WORKFLOW: (
+                (condition, "        if: ${{ steps.corpus_scope.outputs.run == 'true' }}\n"),
+                (condition, "        if: false\n"),
+                (gate, "        continue-on-error: true\n" + gate),
+                (token, ""),
+                (gate, gate.replace(".py\n", ".py || true\n")),
+                ("BASE_SHA: ${{ github.event.pull_request.base.sha }}", "BASE_SHA: HEAD"),
+                ('--changed-since "$BASE_SHA" |', "--changed-since HEAD |"),
+                ("  public-parity:\n", "  public-parity:\n    if: false\n"),
+                (header, "      - run: python3 scripts/fetch-public-corpus.py\n" + header),
+            ),
+            RELEASE_WORKFLOW: (
+                (header + token + gate, ""),
+                (token, ""),
+                (token, token.replace("github.token", "secrets.CARGO_REGISTRY_TOKEN")),
+                (gate, "        if: false\n" + gate),
+                (gate, gate.replace(".py\n", '.py --changed-since ""\n')),
+                (header, "      - run: rxls corpus-report local/x.json\n" + header),
+            ),
+        }
+        for source, changes in mutations.items():
+            name = Path(source.name)
+            workflow = source.read_text(encoding="utf-8")
+            self.assertEqual(self.policy.audit_public_corpus_gate(name, workflow), [])
+            for old, new in changes:
+                with self.subTest(workflow=name, mutation=new):
+                    changed = workflow.replace(old, new, 1)
+                    self.assertNotEqual(changed, workflow)
+                    self.assertTrue(self.policy.audit_public_corpus_gate(name, changed))
+
     def test_ci_package_lanes_use_the_source_release_identity(self) -> None:
         workflow = CI_WORKFLOW.read_text(encoding="utf-8")
 

@@ -214,8 +214,16 @@ impl<'a> Range<'a> {
             start.0 <= end.0 && start.1 <= end.1,
             "range start must not be after range end"
         );
+        #[expect(
+            clippy::expect_used,
+            reason = "documented `# Panics` contract: the caller passed a column outside the worksheet grid"
+        )]
         let start_col =
             u16::try_from(start.1).expect("range start column exceeds rxls worksheet grid");
+        #[expect(
+            clippy::expect_used,
+            reason = "documented `# Panics` contract: the caller passed a column outside the worksheet grid"
+        )]
         let end_col = u16::try_from(end.1).expect("range end column exceeds rxls worksheet grid");
         Self {
             start: Some((start.0, start_col)),
@@ -255,6 +263,10 @@ impl<'a> Range<'a> {
         let mut entries = BTreeMap::new();
 
         for ((row, col), value) in cells {
+            #[expect(
+                clippy::expect_used,
+                reason = "documented `# Panics` contract: the caller passed a column outside the worksheet grid"
+            )]
             let col = u16::try_from(col).expect("range column exceeds rxls worksheet grid");
             start = Some(match start {
                 Some((r0, c0)) => (r0.min(row), c0.min(col)),
@@ -288,6 +300,10 @@ impl<'a> Range<'a> {
     /// Panics if `pos` is above or left of an existing range start, or if the
     /// column is outside rxls' worksheet grid.
     pub fn set_value(&mut self, pos: (u32, u32), value: impl Into<Cell>) {
+        #[expect(
+            clippy::expect_used,
+            reason = "documented `# Panics` contract: the caller passed a column outside the worksheet grid"
+        )]
         let col = u16::try_from(pos.1).expect("range column exceeds rxls worksheet grid");
         let row = pos.0;
         match (self.start, self.end) {
@@ -849,8 +865,16 @@ impl<'a> FormulaRange<'a> {
             start.0 <= end.0 && start.1 <= end.1,
             "formula range start must not be after range end"
         );
+        #[expect(
+            clippy::expect_used,
+            reason = "documented `# Panics` contract: the caller passed a column outside the worksheet grid"
+        )]
         let start_col =
             u16::try_from(start.1).expect("formula range start column exceeds rxls worksheet grid");
+        #[expect(
+            clippy::expect_used,
+            reason = "documented `# Panics` contract: the caller passed a column outside the worksheet grid"
+        )]
         let end_col =
             u16::try_from(end.1).expect("formula range end column exceeds rxls worksheet grid");
         Self {
@@ -891,6 +915,10 @@ impl<'a> FormulaRange<'a> {
         let mut entries = BTreeMap::new();
 
         for ((row, col), formula) in formulas {
+            #[expect(
+                clippy::expect_used,
+                reason = "documented `# Panics` contract: the caller passed a column outside the worksheet grid"
+            )]
             let col = u16::try_from(col).expect("formula range column exceeds rxls worksheet grid");
             start = Some(match start {
                 Some((r0, c0)) => (r0.min(row), c0.min(col)),
@@ -921,6 +949,10 @@ impl<'a> FormulaRange<'a> {
     /// Panics if `pos` is above or left of an existing range start, or if the
     /// column is outside rxls' worksheet grid.
     pub fn set_value(&mut self, pos: (u32, u32), formula: impl Into<String>) {
+        #[expect(
+            clippy::expect_used,
+            reason = "documented `# Panics` contract: the caller passed a column outside the worksheet grid"
+        )]
         let col = u16::try_from(pos.1).expect("formula range column exceeds rxls worksheet grid");
         let row = pos.0;
         match (self.start, self.end) {

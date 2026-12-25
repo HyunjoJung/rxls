@@ -963,7 +963,7 @@ fn update_chart_text_property_capture(
                     .flatten()
                     .as_deref()
                     .and_then(parse_chart_rgb),
-                _ => unreachable!("guarded chart text color"),
+                _ => None,
             };
             match color {
                 Some(color) if !duplicate_color => {
@@ -995,13 +995,19 @@ fn update_chart_text_property_capture(
                 capture.unsupported = true;
                 return;
             };
-            let color = capture.color.as_mut().expect("chart color checked above");
+            let Some(color) = capture.color.as_mut() else {
+                capture.unsupported = true;
+                return;
+            };
             color.color = match name {
                 b"lumMod" => apply_chart_luminance(color.color, value, 0),
                 b"lumOff" => apply_chart_luminance(color.color, 100_000, value),
                 b"tint" => apply_chart_luminance(color.color, value, 100_000 - value),
                 b"shade" => apply_chart_luminance(color.color, value, 0),
-                _ => unreachable!("guarded luminance transform"),
+                _ => {
+                    capture.unsupported = true;
+                    return;
+                }
             };
         }
         b"lumMod" | b"lumOff" | b"tint" | b"shade" => capture.unsupported = true,
@@ -1582,8 +1588,8 @@ fn parse_chart_text_styles_unified(
                                 body.body_unsupported |=
                                     !chart_text_norm_autofit_is_neutral(&element);
                             }
-                            b"spAutoFit" => body.body_unsupported = true,
-                            _ => unreachable!("guarded chart text autofit"),
+                            // `spAutoFit`, the only other guarded name.
+                            _ => body.body_unsupported = true,
                         }
                     } else {
                         body.body_unsupported = true;
@@ -1704,8 +1710,8 @@ fn parse_chart_text_styles_unified(
                                 body.body_unsupported |=
                                     !chart_text_norm_autofit_is_neutral(&element);
                             }
-                            b"spAutoFit" => body.body_unsupported = true,
-                            _ => unreachable!("guarded chart text autofit"),
+                            // `spAutoFit`, the only other guarded name.
+                            _ => body.body_unsupported = true,
                         }
                     } else {
                         body.body_unsupported = true;
@@ -1772,7 +1778,9 @@ fn parse_chart_text_styles_unified(
                         finish_chart_text_property_element(capture, name);
                         continue;
                     }
-                    let (target, capture, _) = property.take().expect("text property is active");
+                    let Some((target, capture, _)) = property.take() else {
+                        continue;
+                    };
                     if let Some(body) = body.as_mut() {
                         body.apply_property(target, capture);
                     }
@@ -2485,7 +2493,9 @@ pub(super) fn parse_chart_data_labels(xml: &str) -> (bool, bool) {
                 if let Some((depth, _, _)) = capture.as_mut() {
                     *depth = depth.saturating_sub(1);
                     if *depth == 0 {
-                        let (_, target, policy) = capture.take().expect("label capture is active");
+                        let Some((_, target, policy)) = capture.take() else {
+                            continue;
+                        };
                         retain_policy(
                             target,
                             policy.finish(),
@@ -2947,7 +2957,9 @@ pub(super) fn parse_chart_axis_semantics(xml: &str) -> ChartAxisSemantics {
                     }
                     *depth = depth.saturating_sub(1);
                     if *depth == 0 {
-                        let (_, completed, _) = axis.take().expect("axis capture is active");
+                        let Some((_, completed, _)) = axis.take() else {
+                            continue;
+                        };
                         if axes.len() < MAX_XLSX_CHART_AXIS_ITEMS {
                             axes.push(completed);
                         } else {
@@ -2957,7 +2969,9 @@ pub(super) fn parse_chart_axis_semantics(xml: &str) -> ChartAxisSemantics {
                 } else if let Some((depth, _)) = plot.as_mut() {
                     *depth = depth.saturating_sub(1);
                     if *depth == 0 {
-                        let (_, completed) = plot.take().expect("plot capture is active");
+                        let Some((_, completed)) = plot.take() else {
+                            continue;
+                        };
                         if plots.len() < MAX_XLSX_CHART_AXIS_ITEMS {
                             plots.push(completed);
                         } else {
@@ -3079,17 +3093,15 @@ pub(super) fn parse_chart_axis_semantics(xml: &str) -> ChartAxisSemantics {
         .iter()
         .filter(|role| **role == Some(ChartAxisContext::Value))
         .count();
+    let category_index = roles
+        .iter()
+        .position(|role| *role == Some(ChartAxisContext::Category));
+    let value_index = roles
+        .iter()
+        .position(|role| *role == Some(ChartAxisContext::Value));
     if category_count != 1 || value_count != 1 || roles.iter().any(Option::is_none) {
         semantics.unsupported_topology = true;
-    } else {
-        let category_index = roles
-            .iter()
-            .position(|role| *role == Some(ChartAxisContext::Category))
-            .expect("validated category axis role");
-        let value_index = roles
-            .iter()
-            .position(|role| *role == Some(ChartAxisContext::Value))
-            .expect("validated value axis role");
+    } else if let (Some(category_index), Some(value_index)) = (category_index, value_index) {
         let category_axis = &axes[category_index];
         let value_axis = &axes[value_index];
         if category_axis.cross_axis_id != value_axis.id
@@ -3273,18 +3285,18 @@ pub(crate) fn parse_chart_with_theme(
             Ok(Event::Start(e)) => match local(e.name().as_ref()) {
                 b"chart" => chart_depth = chart_depth.saturating_add(1),
                 name if chart_kind_element(name).is_some() => {
-                    let observed = chart_kind_element(name).expect("guarded chart kind");
+                    let Some(observed) = chart_kind_element(name) else {
+                        continue;
+                    };
                     observe_chart_kind(&mut kind, observed, &mut unsupported_reasons);
                     if observed == ChartKind::Bar {
                         bar_chart_depth = bar_chart_depth.saturating_add(1);
                     }
                 }
                 name if chart_3d_kind_element(name).is_some() => {
-                    observe_chart_kind(
-                        &mut kind,
-                        chart_3d_kind_element(name).expect("guarded 3-D chart kind"),
-                        &mut unsupported_reasons,
-                    );
+                    if let Some(observed) = chart_3d_kind_element(name) {
+                        observe_chart_kind(&mut kind, observed, &mut unsupported_reasons);
+                    }
                     add_chart_unsupported(
                         &mut unsupported_reasons,
                         ChartUnsupportedReason::ThreeDimensional,
@@ -3846,17 +3858,15 @@ pub(crate) fn parse_chart_with_theme(
                 _ => {}
             },
             Ok(Event::Empty(e)) => match local(e.name().as_ref()) {
-                name if chart_kind_element(name).is_some() => observe_chart_kind(
-                    &mut kind,
-                    chart_kind_element(name).expect("guarded chart kind"),
-                    &mut unsupported_reasons,
-                ),
+                name if chart_kind_element(name).is_some() => {
+                    if let Some(observed) = chart_kind_element(name) {
+                        observe_chart_kind(&mut kind, observed, &mut unsupported_reasons);
+                    }
+                }
                 name if chart_3d_kind_element(name).is_some() => {
-                    observe_chart_kind(
-                        &mut kind,
-                        chart_3d_kind_element(name).expect("guarded 3-D chart kind"),
-                        &mut unsupported_reasons,
-                    );
+                    if let Some(observed) = chart_3d_kind_element(name) {
+                        observe_chart_kind(&mut kind, observed, &mut unsupported_reasons);
+                    }
                     add_chart_unsupported(
                         &mut unsupported_reasons,
                         ChartUnsupportedReason::ThreeDimensional,
@@ -4361,14 +4371,15 @@ pub(crate) fn parse_chart_with_theme(
                 b"title" if title_target.is_some() => {
                     let text = title_text.trim();
                     if title_text_valid && !text.is_empty() {
-                        match title_target.expect("title target checked above") {
-                            ChartTitleTarget::Main => title = Some(text.to_string()),
-                            ChartTitleTarget::CategoryAxis => {
+                        match title_target {
+                            Some(ChartTitleTarget::Main) => title = Some(text.to_string()),
+                            Some(ChartTitleTarget::CategoryAxis) => {
                                 category_axis_title = Some(text.to_string());
                             }
-                            ChartTitleTarget::ValueAxis => {
+                            Some(ChartTitleTarget::ValueAxis) => {
                                 value_axis_title = Some(text.to_string());
                             }
+                            None => {}
                         }
                     }
                     title_target = None;
