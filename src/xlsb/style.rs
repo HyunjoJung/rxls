@@ -902,8 +902,8 @@ fn verified_xlsb_style_provenance(
     .then(|| {
         let styles = parsed_styles
             .iter()
-            .map(|style| style.as_ref().expect("validated style"))
-            .collect::<Vec<_>>();
+            .map(Option::as_ref)
+            .collect::<Option<Vec<_>>>()?;
         let mut unique_xfs = HashSet::with_capacity(styles.len());
         if !styles.iter().all(|style| unique_xfs.insert(style.xf_index)) {
             return None;

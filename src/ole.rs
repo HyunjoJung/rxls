@@ -39,17 +39,14 @@ pub(crate) fn read_workbook_stream(bytes: &[u8]) -> Result<WorkbookStream> {
         Ok(mut cfb) => {
             for name in ["/Workbook", "/Book"] {
                 if cfb.exists(name) && cfb.is_stream(name) {
-                    let mut buf = Vec::new();
-                    let read = cfb
-                        .open_stream(name)
-                        .and_then(|mut stream| stream.read_to_end(&mut buf));
-                    if let Err(error) = read {
-                        return recover_repaired_container(bytes).ok_or(error.into());
-                    }
-                    return Ok(WorkbookStream {
-                        bytes: buf,
-                        container_mode: crate::ContainerParseMode::Primary,
-                    });
+                    return match read_whole_stream(&mut cfb, name) {
+                        Ok(bytes) => Ok(WorkbookStream {
+                            bytes,
+                            container_mode: crate::ContainerParseMode::Primary,
+                        }),
+                        Err(error) if is_strictly_valid(bytes) => Err(error.into()),
+                        Err(_) => read_damaged_container(bytes),
+                    };
                 }
             }
             if cfb.exists("/EncryptedPackage")
@@ -59,42 +56,59 @@ pub(crate) fn read_workbook_stream(bytes: &[u8]) -> Result<WorkbookStream> {
             {
                 return Err(Error::EncryptedPackage);
             }
-            if let Some(stream) = recover_repaired_container(bytes) {
-                return Ok(stream);
+            if is_strictly_valid(bytes) {
+                return Err(Error::MissingWorkbook);
             }
-            Err(Error::MissingWorkbook)
+            // The repair may have hidden the streams. If they are not there
+            // either, this is a readable container without a workbook.
+            match read_damaged_container(bytes) {
+                Err(Error::InvalidCfb(_)) => Err(Error::MissingWorkbook),
+                result => result,
+            }
         }
         // The primary `cfb` reader rejects some containers that Excel/POI/xlrd
         // accept — most commonly a directory whose red-black-tree sibling
         // ordering violates [MS-CFB] though the streams are otherwise intact.
         // Fall back to a lenient, bounds-checked walk that scans the directory
         // entries linearly and reads the workbook stream by name.
-        Err(_) => {
-            if tolerant::has_streams(bytes, &["EncryptedPackage", "EncryptionInfo"]) {
-                return Err(Error::EncryptedPackage);
-            }
-            read_tolerant(bytes).ok_or(Error::InvalidCfb("not a valid .xls compound file"))
-        }
+        Err(_) => read_damaged_container(bytes),
     }
 }
 
-fn read_tolerant(bytes: &[u8]) -> Option<WorkbookStream> {
-    tolerant::read_workbook_stream(bytes).map(|bytes| WorkbookStream {
-        bytes,
-        container_mode: crate::ContainerParseMode::TolerantCfbDirectoryWalk,
-    })
+/// Read a container that the `cfb` crate rejects or had to repair.
+fn read_damaged_container(bytes: &[u8]) -> Result<WorkbookStream> {
+    if tolerant::has_streams(bytes, &["EncryptedPackage", "EncryptionInfo"]) {
+        return Err(Error::EncryptedPackage);
+    }
+    tolerant::read_workbook_stream(bytes)
+        .map(|bytes| WorkbookStream {
+            bytes,
+            container_mode: crate::ContainerParseMode::TolerantCfbDirectoryWalk,
+        })
+        .ok_or(Error::InvalidCfb("not a valid .xls compound file"))
 }
 
 /// Since 0.16 the `cfb` crate opens some malformed containers by cutting chains
-/// or dropping directory links, which can truncate or hide the workbook stream.
-/// Keep reading those through the tolerant walk. A container that passes strict
-/// validation was not repaired, so its original error stands.
-fn recover_repaired_container(bytes: &[u8]) -> Option<WorkbookStream> {
+/// or dropping directory links, which can truncate or hide a stream. A container
+/// that passes strict validation was not repaired, so its original error stands.
+fn is_strictly_valid(bytes: &[u8]) -> bool {
     let strict = cfb::OpenOptions::new().strict();
-    if strict.open_with(Cursor::new(bytes)).is_ok() {
-        return None;
+    strict.open_with(Cursor::new(bytes)).is_ok()
+}
+
+/// Read a stream and require the size its directory entry declares ([MS-CFB]
+/// 2.6.1). A cut chain otherwise ends early without an error.
+fn read_whole_stream(
+    cfb: &mut cfb::CompoundFile<Cursor<Vec<u8>>>,
+    name: &str,
+) -> std::io::Result<Vec<u8>> {
+    let mut stream = cfb.open_stream(name)?;
+    let mut buf = Vec::new();
+    stream.read_to_end(&mut buf)?;
+    if (buf.len() as u64) < stream.len() {
+        return Err(std::io::ErrorKind::UnexpectedEof.into());
     }
-    read_tolerant(bytes)
+    Ok(buf)
 }
 
 /// Read an optional root-level OLE stream by trying the provided names in order.
@@ -107,10 +121,7 @@ pub(crate) fn read_optional_stream(bytes: &[u8], names: &[&str]) -> Option<Vec<u
     let mut cfb = cfb::CompoundFile::open(Cursor::new(bytes.to_vec())).ok()?;
     for name in names {
         if cfb.exists(name) && cfb.is_stream(name) {
-            let mut stream = cfb.open_stream(name).ok()?;
-            let mut buf = Vec::new();
-            stream.read_to_end(&mut buf).ok()?;
-            return Some(buf);
+            return read_whole_stream(&mut cfb, name).ok();
         }
     }
     None
@@ -532,6 +543,60 @@ mod tests {
             stream.container_mode,
             crate::ContainerParseMode::TolerantCfbDirectoryWalk
         );
+    }
+
+    #[test]
+    fn container_cut_inside_the_workbook_chain_reports_an_invalid_container() {
+        // `cfb` opens it, but the chain runs past the end of the file and the
+        // declared stream size exceeds the container.
+        let mut bytes = two_stream_container(&[9u8; 20_000]);
+        bytes.truncate(12_000);
+        assert!(cfb::CompoundFile::open(std::io::Cursor::new(&bytes[..])).is_ok());
+        assert!(matches!(
+            read_workbook_stream(&bytes),
+            Err(Error::InvalidCfb(_))
+        ));
+    }
+
+    #[test]
+    fn broken_workbook_chain_is_reported_as_recovered() {
+        let mut bytes = two_stream_container(&[9u8; 20_000]);
+        let fat = (u32_at(&bytes, 0x4C) as usize + 1) * 512;
+        // Link the first `Workbook` sector outside the file. `cfb` ends the
+        // chain there and returns one sector without an error.
+        let start = u32_at(&bytes, directory_entry(&bytes, "Workbook") + 116);
+        let link = fat + start as usize * 4;
+        bytes[link..link + 4].copy_from_slice(&0x00FF_FFFFu32.to_le_bytes());
+
+        let stream = read_workbook_stream(&bytes).unwrap();
+        assert_eq!(stream.bytes, [9u8; 512]);
+        assert_eq!(
+            stream.container_mode,
+            crate::ContainerParseMode::TolerantCfbDirectoryWalk
+        );
+    }
+
+    #[test]
+    fn encrypted_package_hidden_by_an_invalid_directory_link_is_still_reported() {
+        use std::io::{Cursor, Write};
+        let mut comp =
+            cfb::CompoundFile::create_with_version(cfb::Version::V3, Cursor::new(Vec::new()))
+                .unwrap();
+        for name in ["/EncryptedPackage", "/EncryptionInfo"] {
+            comp.create_stream(name).unwrap().write_all(b"x").unwrap();
+        }
+        comp.flush().unwrap();
+        let mut bytes = comp.into_inner().into_inner();
+        // Replace the root's child link, hiding both streams.
+        let child = directory_entry(&bytes, "Root Entry") + 76;
+        bytes[child..child + 4].copy_from_slice(&0xFFFF_FFFEu32.to_le_bytes());
+        let opened = cfb::CompoundFile::open(Cursor::new(&bytes[..])).unwrap();
+        assert!(!opened.exists("/EncryptedPackage"));
+
+        assert!(matches!(
+            read_workbook_stream(&bytes),
+            Err(Error::EncryptedPackage)
+        ));
     }
 
     #[test]

@@ -153,6 +153,31 @@ def _safe_member_name(name: str) -> PurePosixPath | None:
     return path
 
 
+def _dependency_change(actual: set[str]) -> str:
+    added = ", ".join(sorted(actual - ALLOWED_DEPENDENCIES)) or "none"
+    removed = ", ".join(sorted(ALLOWED_DEPENDENCIES - actual)) or "none"
+    return (
+        f"core dependency profile changed: added {added}; removed {removed}. "
+        "Restore [dependencies] in Cargo.toml, or justify the change in the PR and "
+        "update ALLOWED_DEPENDENCIES in scripts/check_core_package.py"
+    )
+
+
+def _feature_change(actual: dict[str, list[str]]) -> str:
+    changes = "; ".join(
+        f"{name} is {json.dumps(actual.get(name))}, "
+        f"expected {json.dumps(EXPECTED_FEATURES.get(name))}"
+        for name in sorted(actual.keys() | EXPECTED_FEATURES.keys())
+        if actual.get(name) != EXPECTED_FEATURES.get(name)
+    )
+    return (
+        f"core feature semantics changed: {changes} (null means absent). "
+        "Restore [features] in Cargo.toml, or review the public feature change and "
+        "update EXPECTED_FEATURES in scripts/check_core_package.py and FEATURES in "
+        "scripts/test_check_core_package.py"
+    )
+
+
 def validate(
     crate: Path, manifest: Path = ROOT / "Cargo.toml"
 ) -> tuple[list[str], dict[str, object]]:
@@ -310,7 +335,7 @@ def validate(
                                 errors.append("packaged core MSRV is not 1.88")
                             dependencies = sorted(manifest.get("dependencies", {}))
                             if set(dependencies) != ALLOWED_DEPENDENCIES:
-                                errors.append("core dependency profile changed")
+                                errors.append(_dependency_change(set(dependencies)))
                             for dependency in manifest.get("dependencies", {}).values():
                                 if isinstance(dependency, dict) and any(
                                     key in dependency for key in ("git", "path")
@@ -338,7 +363,7 @@ def validate(
                                 if isinstance(values, list)
                             }
                             if features != EXPECTED_FEATURES:
-                                errors.append("core feature semantics changed")
+                                errors.append(_feature_change(features))
         except (tarfile.TarError, OSError):
             errors.append("crate archive is not a readable gzip tar package")
 

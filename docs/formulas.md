@@ -9,11 +9,11 @@ is not a complete Excel calculation engine.
 
 ## Version scope
 
-The native core `rxls` **0.2.0** provides
+The native core `rxls` **0.2.1** provides
 `Workbook::evaluate_cell`, `Workbook::evaluate_cells`,
 `Spreadsheet::set_formula_cached_values`, and
 `FormulaUnsupportedReason::TextLimitExceeded`, including the shared UTF-8 text
-budgets described below. Use `rxls = "=0.2.0"` for the examples. Release
+budgets described below. Use `rxls = "=0.2.1"` for the examples. Release
 0.1.4 introduced the batch APIs and the text-limit variant. Core 0.1.3
 supports single-cell evaluation.
 
@@ -213,7 +213,7 @@ adapter addition is available in the source checkout.
 ## Typed fallback reasons
 
 `FormulaUnsupportedReason::code()` provides a stable machine-readable code.
-This table covers 0.2.0. Core 0.1.4 introduced `TextLimitExceeded`.
+This table covers 0.2.1. Core 0.1.4 introduced `TextLimitExceeded`.
 Both enums are `#[non_exhaustive]`, so consumers
 should retain a catch-all arm when matching them.
 

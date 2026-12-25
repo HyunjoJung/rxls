@@ -21,7 +21,7 @@ XLS, XLSX, XLSB, ODS를 하나의 타입 모델로 읽습니다. XLSX를 새로 
 panic 대신 처리 범위가 제한된 타입 오류로 반환합니다.
 
 ```sh
-cargo add rxls@0.2.0 --features full
+cargo add rxls@0.2.1 --features full
 ```
 
 기여하고 싶다면 [첫 기여용 이슈](https://github.com/HyunjoJung/rxls/issues?q=is%3Aissue%20is%3Aopen%20label%3A%22good%20first%20issue%22)와
@@ -287,7 +287,7 @@ XLSX/XLSM 복사본은 호스트 애플리케이션에서 저장합니다.
   보존합니다. 워크북 바이트는 프로토콜 메시지나 네트워크로 나가지 않습니다.
 
 ```sh
-cargo install rxls --version =0.2.0 --locked
+cargo install rxls --version =0.2.1 --locked
 rxls info book.xlsx
 rxls diagnose book.xlsx
 rxls csv book.xlsx --sheet 0 --max-output-bytes 1048576
@@ -303,11 +303,11 @@ bindings/mcp/target/release/rxls-mcp --root /path/to/spreadsheets
 9개 도구, 클라이언트 설정, 파일시스템 경계, 자원 제한은
 [MCP 서버 가이드(English)](bindings/mcp/README.md)에 정리되어 있습니다.
 
-[0.2.0](https://crates.io/crates/rxls/0.2.0) 라이브러리와 CLI는 Rust 1.88 이상에서
+[0.2.1](https://crates.io/crates/rxls/0.2.1) 라이브러리와 CLI는 Rust 1.88 이상에서
 사용할 수 있습니다. Rust 1.85를 유지한다면
 [`rxls = "=0.1.4"`](https://crates.io/crates/rxls/0.1.4)로 고정하세요.
 시연 영상과 기존 코퍼스 결과는 0.1.3 기준입니다.
-[0.2.0 변경 기록](CHANGELOG.md#020---2026-12-13)과
+[0.2.1 변경 기록](CHANGELOG.md#021---2026-12-25)과
 [버전별 지원 범위](docs/compatibility.md#release-and-source-boundaries)를 참고하세요.
 렌더러, `@rxls/render-worker`, 로컬 MCP 서버, VS Code 미리보기는 코어와 별도로
 검증하고 배포합니다.

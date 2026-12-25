@@ -1363,7 +1363,9 @@ fn rewrite_sheet_qualifiers_impl(formula: &str, old_name: &str, new_name: Option
             }
         }
 
-        let ch = formula[i..].chars().next().expect("i is in bounds");
+        let Some(ch) = formula[i..].chars().next() else {
+            break;
+        };
         let previous = formula[..i].chars().next_back();
         if formula_sheet_token_char(ch)
             && !previous.is_some_and(|ch| formula_sheet_token_char(ch) || ch == ']')

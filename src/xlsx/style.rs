@@ -377,19 +377,25 @@ fn parse_differential_styles(
                         border = (!e.is_empty()).then(Border::default);
                     }
                     b"name" if font.is_some() => {
-                        font.as_mut().expect("dxf font").name = attr(&e, b"val");
+                        if let Some(font) = font.as_mut() {
+                            font.name = attr(&e, b"val");
+                        }
                     }
                     b"sz" if font.is_some() => {
-                        font.as_mut().expect("dxf font").size_pt = attr(&e, b"val")
-                            .and_then(|value| value.parse::<f32>().ok())
-                            .map(|value| value.round().clamp(1.0, f32::from(u16::MAX)) as u16);
+                        if let Some(font) = font.as_mut() {
+                            font.size_pt = attr(&e, b"val")
+                                .and_then(|value| value.parse::<f32>().ok())
+                                .map(|value| value.round().clamp(1.0, f32::from(u16::MAX)) as u16);
+                        }
                     }
                     b"color" if font.is_some() => {
                         let color = color_attr(&e, theme, indexed);
                         if color.is_none() {
                             add_differential_loss(&mut losses, StyleLossKind::UnresolvedColor, 1);
                         }
-                        font.as_mut().expect("dxf font").color = color;
+                        if let Some(font) = font.as_mut() {
+                            font.color = color;
+                        }
                     }
                     b"b" if font.is_some() => {
                         let enabled = attr(&e, b"val").as_deref().is_none_or(attr_true);
@@ -400,7 +406,9 @@ fn parse_differential_styles(
                                 1,
                             );
                         }
-                        font.as_mut().expect("dxf font").bold = enabled;
+                        if let Some(font) = font.as_mut() {
+                            font.bold = enabled;
+                        }
                     }
                     b"i" if font.is_some() => {
                         let enabled = attr(&e, b"val").as_deref().is_none_or(attr_true);
@@ -411,7 +419,9 @@ fn parse_differential_styles(
                                 1,
                             );
                         }
-                        font.as_mut().expect("dxf font").italic = enabled;
+                        if let Some(font) = font.as_mut() {
+                            font.italic = enabled;
+                        }
                     }
                     b"u" if font.is_some() => {
                         let enabled = attr(&e, b"val").as_deref().is_none_or(attr_true);
@@ -422,7 +432,9 @@ fn parse_differential_styles(
                                 1,
                             );
                         }
-                        font.as_mut().expect("dxf font").underline = enabled;
+                        if let Some(font) = font.as_mut() {
+                            font.underline = enabled;
+                        }
                     }
                     b"strike" if font.is_some() => {
                         let enabled = attr(&e, b"val").as_deref().is_none_or(attr_true);
@@ -433,15 +445,18 @@ fn parse_differential_styles(
                                 1,
                             );
                         }
-                        font.as_mut().expect("dxf font").strikethrough = enabled;
+                        if let Some(font) = font.as_mut() {
+                            font.strikethrough = enabled;
+                        }
                     }
                     b"vertAlign" if font.is_some() => {
-                        font.as_mut().expect("dxf font").script = match attr(&e, b"val").as_deref()
-                        {
-                            Some("superscript") => FormatScript::Superscript,
-                            Some("subscript") => FormatScript::Subscript,
-                            _ => FormatScript::None,
-                        };
+                        if let Some(font) = font.as_mut() {
+                            font.script = match attr(&e, b"val").as_deref() {
+                                Some("superscript") => FormatScript::Superscript,
+                                Some("subscript") => FormatScript::Subscript,
+                                _ => FormatScript::None,
+                            };
+                        }
                     }
                     b"patternFill" if fill.is_some() => {
                         let source_pattern = attr(&e, b"patternType");
@@ -457,14 +472,18 @@ fn parse_differential_styles(
                                 1,
                             );
                         }
-                        fill.as_mut().expect("dxf fill").pattern = pattern;
+                        if let Some(fill) = fill.as_mut() {
+                            fill.pattern = pattern;
+                        }
                     }
                     b"fgColor" if fill.is_some() => {
                         let color = color_attr(&e, theme, indexed);
                         if color.is_none() {
                             add_differential_loss(&mut losses, StyleLossKind::UnresolvedColor, 1);
                         }
-                        fill.as_mut().expect("dxf fill").foreground = color;
+                        if let Some(fill) = fill.as_mut() {
+                            fill.foreground = color;
+                        }
                     }
                     b"bgColor" if fill.is_some() => {
                         let color = color_attr(&e, theme, indexed);
@@ -472,7 +491,9 @@ fn parse_differential_styles(
                             unresolved_fill_backgrounds =
                                 unresolved_fill_backgrounds.saturating_add(1);
                         }
-                        fill.as_mut().expect("dxf fill").background = color;
+                        if let Some(fill) = fill.as_mut() {
+                            fill.background = color;
+                        }
                     }
                     b"left" | b"right" | b"top" | b"bottom" if border.is_some() => {
                         let edge = match name {
@@ -492,16 +513,16 @@ fn parse_differential_styles(
                                 1,
                             );
                         }
-                        set_border_edge(border.as_mut().expect("dxf border"), edge, parsed_style);
+                        if let Some(border) = border.as_mut() {
+                            set_border_edge(border, edge, parsed_style);
+                        }
                         border_edge = (!e.is_empty()).then_some(edge);
                     }
                     b"color" if border.is_some() && border_edge.is_some() => {
-                        if let Some(color) = color_attr(&e, theme, indexed) {
-                            set_border_color(
-                                border.as_mut().expect("dxf border"),
-                                border_edge.expect("dxf border edge"),
-                                color,
-                            );
+                        if let (Some(border), Some(edge), Some(color)) =
+                            (border.as_mut(), border_edge, color_attr(&e, theme, indexed))
+                        {
+                            set_border_color(border, edge, color);
                         } else {
                             add_differential_loss(&mut losses, StyleLossKind::UnresolvedColor, 1);
                         }
@@ -515,8 +536,8 @@ fn parse_differential_styles(
                         add_differential_loss(&mut losses, StyleLossKind::UnsupportedProperty, 1);
                     }
                     b"numFmt" if current.is_some() => {
-                        current.as_mut().expect("dxf").num_fmt =
-                            attr(&e, b"formatCode").or_else(|| {
+                        if let Some(style) = current.as_mut() {
+                            style.num_fmt = attr(&e, b"formatCode").or_else(|| {
                                 attr(&e, b"numFmtId")
                                     .and_then(|value| value.parse::<u16>().ok())
                                     .and_then(|id| {
@@ -526,9 +547,12 @@ fn parse_differential_styles(
                                             .or_else(|| built_in_num_fmt(id).map(str::to_string))
                                     })
                             });
+                        }
                     }
                     b"alignment" if current.is_some() => {
-                        current.as_mut().expect("dxf").align = Some(parse_alignment(&e));
+                        if let Some(style) = current.as_mut() {
+                            style.align = Some(parse_alignment(&e));
+                        }
                         if differential_alignment_is_lossy(&e) {
                             add_differential_loss(
                                 &mut losses,
@@ -538,10 +562,12 @@ fn parse_differential_styles(
                         }
                     }
                     b"protection" if current.is_some() => {
-                        current.as_mut().expect("dxf").protection = Some(CellProtection {
-                            locked: attr(&e, b"locked").as_deref().and_then(parse_bool_attr),
-                            hidden: attr(&e, b"hidden").as_deref().is_some_and(attr_true),
-                        });
+                        if let Some(style) = current.as_mut() {
+                            style.protection = Some(CellProtection {
+                                locked: attr(&e, b"locked").as_deref().and_then(parse_bool_attr),
+                                hidden: attr(&e, b"hidden").as_deref().is_some_and(attr_true),
+                            });
+                        }
                     }
                     _ if font.is_some() || fill.is_some() || border.is_some() => {
                         add_differential_loss(&mut losses, StyleLossKind::UnsupportedProperty, 1);
@@ -556,7 +582,9 @@ fn parse_differential_styles(
                 b"font" if current.is_some() => {
                     let value = font.take().unwrap_or_default();
                     if value != Font::default() {
-                        current.as_mut().expect("dxf").font = Some(value);
+                        if let Some(style) = current.as_mut() {
+                            style.font = Some(value);
+                        }
                     }
                 }
                 b"fill" if current.is_some() => {
@@ -574,17 +602,22 @@ fn parse_differential_styles(
                     }
                     if value != Fill::default() {
                         if value.pattern == FormatPattern::Solid {
-                            current.as_mut().expect("dxf").fill =
-                                value.foreground.or(value.background);
+                            if let Some(style) = current.as_mut() {
+                                style.fill = value.foreground.or(value.background);
+                            }
                         }
-                        current.as_mut().expect("dxf").pattern_fill = Some(value);
+                        if let Some(style) = current.as_mut() {
+                            style.pattern_fill = Some(value);
+                        }
                     }
                 }
                 b"left" | b"right" | b"top" | b"bottom" => border_edge = None,
                 b"border" if current.is_some() => {
                     let value = border.take().unwrap_or_default();
                     if value != Border::default() {
-                        current.as_mut().expect("dxf").border = Some(value);
+                        if let Some(style) = current.as_mut() {
+                            style.border = Some(value);
+                        }
                     }
                 }
                 b"dxf" if current.is_some() => {
@@ -686,9 +719,10 @@ pub(super) fn parse_table_styles(
                 }
                 b"tableStyleElement" if current_name.is_some() => {
                     current_elements = current_elements.saturating_add(1);
-                    let parsed = styles
-                        .get_mut(current_name.as_ref().expect("table style name"))
-                        .expect("current table style");
+                    let Some(parsed) = current_name.as_ref().and_then(|name| styles.get_mut(name))
+                    else {
+                        continue;
+                    };
                     if current_elements > MAX_ELEMENTS_PER_TABLE_STYLE {
                         add_differential_loss(&mut parsed.losses, StyleLossKind::LimitExceeded, 1);
                         continue;
@@ -811,13 +845,13 @@ pub(super) fn built_in_table_style(name: &str, theme: &ThemeColors) -> Option<Pa
     };
     let accent = theme.colors[4 + accent_index].unwrap_or(OFFICE_ACCENTS[accent_index]);
     let white = Color::rgb(0xFF, 0xFF, 0xFF);
-    let mut header = CellStyle {
-        font: Some(Font::default().bold()),
-        ..CellStyle::default()
-    };
+    let mut header = CellStyle::default();
     match family {
         "TableStyleLight" => {
-            header.font.as_mut().expect("table font").color = Some(accent);
+            header.font = Some(Font {
+                color: Some(accent),
+                ..Font::default().bold()
+            });
             header.border = Some(
                 Border::default()
                     .with_bottom(BorderStyle::Medium)
@@ -825,11 +859,14 @@ pub(super) fn built_in_table_style(name: &str, theme: &ThemeColors) -> Option<Pa
             );
         }
         "TableStyleMedium" | "TableStyleDark" => {
-            header.font.as_mut().expect("table font").color = Some(white);
+            header.font = Some(Font {
+                color: Some(white),
+                ..Font::default().bold()
+            });
             header.fill = Some(accent);
             header.pattern_fill = Some(Fill::solid(accent));
         }
-        _ => unreachable!("validated table style family"),
+        _ => return None,
     }
     let mut definition = TableStyleDefinition::default();
     definition.insert(TableStyleRegion::HeaderRow, header, 1);
@@ -857,7 +894,7 @@ pub(super) fn built_in_table_style(name: &str, theme: &ThemeColors) -> Option<Pa
         "TableStyleLight" => apply_tint(accent, 0.90),
         "TableStyleMedium" => apply_tint(accent, 0.80),
         "TableStyleDark" => apply_tint(accent, -0.15),
-        _ => unreachable!("validated table style family"),
+        _ => return None,
     };
     let stripe_style = CellStyle {
         fill: Some(stripe),
@@ -970,7 +1007,7 @@ pub(super) fn parse_font_table(
                 let (e, is_empty) = match event {
                     Event::Start(e) => (e, false),
                     Event::Empty(e) => (e, true),
-                    _ => unreachable!(),
+                    _ => continue,
                 };
                 let qualified_name = e.name();
                 let name = local(qualified_name.as_ref());
@@ -1058,7 +1095,9 @@ pub(super) fn parse_font_table(
                                 attr(&e, b"val")
                             }
                         };
-                        current.as_mut().expect("font").name = source;
+                        if let Some(font) = current.as_mut() {
+                            font.name = source;
+                        }
                     }
                     b"sz" if current.is_some() => {
                         if current_font_depth.is_none_or(|font| element_depth != font + 1) {
@@ -1075,12 +1114,16 @@ pub(super) fn parse_font_table(
                             current_exact_size = current_exact_size
                                 .observe(source.as_deref().and_then(exact_integral_xlsx_font_size));
                         }
-                        current.as_mut().expect("font").size_pt = source
-                            .and_then(|value| value.parse::<f32>().ok())
-                            .map(|value| value.round().clamp(1.0, f32::from(u16::MAX)) as u16);
+                        if let Some(font) = current.as_mut() {
+                            font.size_pt = source
+                                .and_then(|value| value.parse::<f32>().ok())
+                                .map(|value| value.round().clamp(1.0, f32::from(u16::MAX)) as u16);
+                        }
                     }
                     b"color" if current.is_some() => {
-                        current.as_mut().expect("font").color = color_attr(&e, theme, indexed);
+                        if let Some(font) = current.as_mut() {
+                            font.color = color_attr(&e, theme, indexed);
+                        }
                     }
                     b"b" if current.is_some() => {
                         if current_font_depth.is_none_or(|font| element_depth != font + 1)
@@ -1097,7 +1140,9 @@ pub(super) fn parse_font_table(
                         if !enabled {
                             current_exact_size = current_exact_size.invalidate();
                         }
-                        current.as_mut().expect("font").bold = true;
+                        if let Some(font) = current.as_mut() {
+                            font.bold = true;
+                        }
                     }
                     b"i" if current.is_some() => {
                         if current_font_depth.is_none_or(|font| element_depth != font + 1)
@@ -1114,11 +1159,19 @@ pub(super) fn parse_font_table(
                         if !enabled {
                             current_exact_size = current_exact_size.invalidate();
                         }
-                        current.as_mut().expect("font").italic = true;
+                        if let Some(font) = current.as_mut() {
+                            font.italic = true;
+                        }
                     }
-                    b"u" if current.is_some() => current.as_mut().expect("font").underline = true,
+                    b"u" if current.is_some() => {
+                        if let Some(font) = current.as_mut() {
+                            font.underline = true;
+                        }
+                    }
                     b"strike" if current.is_some() => {
-                        current.as_mut().expect("font").strikethrough = true;
+                        if let Some(font) = current.as_mut() {
+                            font.strikethrough = true;
+                        }
                     }
                     b"vertAlign" if current.is_some() => {
                         if current_font_depth.is_none_or(|font| element_depth != font + 1)
@@ -1134,15 +1187,17 @@ pub(super) fn parse_font_table(
                                 attr(&e, b"val")
                             }
                         };
-                        current.as_mut().expect("font").script = match source.as_deref() {
-                            Some("superscript") => FormatScript::Superscript,
-                            Some("subscript") => FormatScript::Subscript,
-                            Some("baseline") => FormatScript::None,
-                            _ => {
-                                current_exact_size = current_exact_size.invalidate();
-                                FormatScript::None
-                            }
-                        };
+                        if let Some(font) = current.as_mut() {
+                            font.script = match source.as_deref() {
+                                Some("superscript") => FormatScript::Superscript,
+                                Some("subscript") => FormatScript::Subscript,
+                                Some("baseline") => FormatScript::None,
+                                _ => {
+                                    current_exact_size = current_exact_size.invalidate();
+                                    FormatScript::None
+                                }
+                            };
+                        }
                     }
                     _ => {}
                 }
@@ -1307,7 +1362,7 @@ pub(super) fn verified_xlsx_normal_font_size(
                 let (e, is_empty) = match event {
                     Event::Start(e) => (e, false),
                     Event::Empty(e) => (e, true),
-                    _ => unreachable!(),
+                    _ => continue,
                 };
                 let element_depth = depth;
                 match local(e.name().as_ref()) {
@@ -1548,7 +1603,7 @@ fn verified_xlsx_cell_xf_font_sizes(
                 let (e, is_empty) = match event {
                     Event::Start(e) => (e, false),
                     Event::Empty(e) => (e, true),
-                    _ => unreachable!(),
+                    _ => continue,
                 };
                 let element_depth = depth;
                 match local(e.name().as_ref()) {
@@ -1730,14 +1785,19 @@ fn parse_fill_table(
                     }
                 }
                 b"patternFill" if current.is_some() => {
-                    current.as_mut().expect("fill").pattern =
-                        format_pattern(attr(&e, b"patternType").as_deref());
+                    if let Some(fill) = current.as_mut() {
+                        fill.pattern = format_pattern(attr(&e, b"patternType").as_deref());
+                    }
                 }
                 b"fgColor" if current.is_some() => {
-                    current.as_mut().expect("fill").foreground = color_attr(&e, theme, indexed);
+                    if let Some(fill) = current.as_mut() {
+                        fill.foreground = color_attr(&e, theme, indexed);
+                    }
                 }
                 b"bgColor" if current.is_some() => {
-                    current.as_mut().expect("fill").background = color_attr(&e, theme, indexed);
+                    if let Some(fill) = current.as_mut() {
+                        fill.background = color_attr(&e, theme, indexed);
+                    }
                 }
                 _ => {}
             },
@@ -1828,20 +1888,20 @@ fn parse_border_table(
                         b"top" => BorderEdge::Top,
                         _ => BorderEdge::Bottom,
                     };
-                    set_border_edge(
-                        current.as_mut().expect("border"),
-                        selected,
-                        border_style(attr(&e, b"style").as_deref()),
-                    );
+                    if let Some(border) = current.as_mut() {
+                        set_border_edge(
+                            border,
+                            selected,
+                            border_style(attr(&e, b"style").as_deref()),
+                        );
+                    }
                     edge = (!e.is_empty()).then_some(selected);
                 }
                 b"color" if current.is_some() && edge.is_some() => {
-                    if let Some(color) = color_attr(&e, theme, indexed) {
-                        set_border_color(
-                            current.as_mut().expect("border"),
-                            edge.expect("edge"),
-                            color,
-                        );
+                    if let (Some(border), Some(edge), Some(color)) =
+                        (current.as_mut(), edge, color_attr(&e, theme, indexed))
+                    {
+                        set_border_color(border, edge, color);
                     }
                 }
                 _ => {}
@@ -2024,7 +2084,9 @@ fn parse_cell_styles(
                 }
                 b"alignment" if current.is_some() => {
                     let alignment = parse_alignment(&e);
-                    let (resolved, overlay, apply_alignment, _) = current.as_mut().expect("xf");
+                    let Some((resolved, overlay, apply_alignment, _)) = current.as_mut() else {
+                        continue;
+                    };
                     resolved.align = Some(alignment.clone());
                     if *apply_alignment != Some(false) {
                         overlay.style.align = Some(alignment);
@@ -2036,7 +2098,9 @@ fn parse_cell_styles(
                         locked: attr(&e, b"locked").as_deref().and_then(parse_bool_attr),
                         hidden: attr(&e, b"hidden").as_deref().is_some_and(attr_true),
                     };
-                    let (resolved, overlay, _, apply_protection) = current.as_mut().expect("xf");
+                    let Some((resolved, overlay, _, apply_protection)) = current.as_mut() else {
+                        continue;
+                    };
                     resolved.protection = Some(protection.clone());
                     if *apply_protection != Some(false) {
                         overlay.style.protection = Some(protection);
@@ -2057,7 +2121,9 @@ fn parse_cell_styles(
                 }
                 b"alignment" if current.is_some() => {
                     let alignment = parse_alignment(&e);
-                    let (resolved, overlay, apply_alignment, _) = current.as_mut().expect("xf");
+                    let Some((resolved, overlay, apply_alignment, _)) = current.as_mut() else {
+                        continue;
+                    };
                     resolved.align = Some(alignment.clone());
                     if *apply_alignment != Some(false) {
                         overlay.style.align = Some(alignment);
@@ -2069,7 +2135,9 @@ fn parse_cell_styles(
                         locked: attr(&e, b"locked").as_deref().and_then(parse_bool_attr),
                         hidden: attr(&e, b"hidden").as_deref().is_some_and(attr_true),
                     };
-                    let (resolved, overlay, _, apply_protection) = current.as_mut().expect("xf");
+                    let Some((resolved, overlay, _, apply_protection)) = current.as_mut() else {
+                        continue;
+                    };
                     resolved.protection = Some(protection.clone());
                     if *apply_protection != Some(false) {
                         overlay.style.protection = Some(protection);
@@ -2079,7 +2147,9 @@ fn parse_cell_styles(
                 _ => {}
             },
             Ok(Event::End(e)) if local(e.name().as_ref()) == b"xf" && current.is_some() => {
-                let (style, overlay, _, _) = current.take().expect("xf");
+                let Some((style, overlay, _, _)) = current.take() else {
+                    continue;
+                };
                 retain_cell_xf_style(&mut styles, &mut overlays, style, overlay, losses);
             }
             Ok(Event::End(e)) if local(e.name().as_ref()) == b"cellXfs" => in_cell_xfs = false,

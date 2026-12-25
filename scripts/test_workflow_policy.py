@@ -2114,6 +2114,78 @@ steps:
                         errors,
                     )
 
+    def test_reviewed_digest_errors_explain_the_fix(self) -> None:
+        guidance = (
+            "git diff origin/main -- {path}\n",
+            "put the found value in {constant} in scripts/check_workflow_policy.py",
+        )
+        workflows = (
+            ("RENDER_ORACLE_WORKFLOW", "ORACLE_RENDER_WORKFLOW_SHA256", "render_oracle"),
+            (
+                "RENDER_HARDENING_WORKFLOW",
+                "ORACLE_HARDENING_WORKFLOW_SHA256",
+                "render_hardening",
+            ),
+            (
+                "RENDER_PACKAGE_RELEASE_WORKFLOW",
+                "RENDER_PACKAGE_RELEASE_WORKFLOW_SHA256",
+                "render_package_release",
+            ),
+            (
+                "WASM_PACKAGE_RELEASE_WORKFLOW",
+                "WASM_PACKAGE_RELEASE_WORKFLOW_SHA256",
+                "wasm_package_release",
+            ),
+        )
+        for source, constant, name in workflows:
+            workflow = globals()[source]
+            path = workflow.relative_to(ROOT)
+            changed = workflow.read_text(encoding="utf-8") + "# changed\n"
+            errors = getattr(self.policy, f"audit_{name}_workflow")(path, changed)
+            with self.subTest(constant=constant):
+                self.assertEqual(len(errors), 1, errors)
+                found = hashlib.sha256(changed.encode("utf-8")).hexdigest()
+                self.assertIn(f"found    {found}\n", errors[0])
+                self.assertIn(f"expected {getattr(self.policy, constant)}\n", errors[0])
+                for part in guidance:
+                    self.assertIn(
+                        part.format(path=path.as_posix(), constant=constant), errors[0]
+                    )
+
+        helper = Path("scripts/core_release_handoff.py")
+        changed = (ROOT / helper).read_text(encoding="utf-8") + "# changed\n"
+        (error,) = self.policy.audit_core_handoff_helper(helper, changed)
+        for part in guidance:
+            self.assertIn(
+                part.format(path=helper.as_posix(), constant="CORE_HANDOFF_HELPER_SHA256"),
+                error,
+            )
+
+    def test_edited_storage_run_script_names_its_constant(self) -> None:
+        path = RENDER_ORACLE_WORKFLOW.relative_to(ROOT)
+        original = RENDER_ORACLE_WORKFLOW.read_text(encoding="utf-8")
+        self.assertEqual(self.policy._storage_run_sha256_changes(path, original), "")
+        changed = original.replace(
+            self.policy.ORACLE_BUILD_STORAGE_HELPER_SHA256, "a" * 64
+        )
+        message = self.policy._storage_run_sha256_changes(path, changed)
+        self.assertEqual(message.count("found edited storage run script"), 2)
+        for digest in self.policy.ORACLE_BUILD_STORAGE_RUN_SHA256:
+            self.assertIn(f"expected storage run script     {digest}", message)
+        self.assertIn("in ORACLE_BUILD_STORAGE_RUN_SHA256", message)
+
+    def test_step_digest_changes_list_only_changed_steps(self) -> None:
+        changes = self.policy._step_sha256_changes(["a", "x", "c", "d"], ("a", "b", "c"))
+        self.assertEqual(
+            changes.splitlines()[1:],
+            [
+                "  found 4 steps, expected 3",
+                "  expected step 2: b",
+                "  found step 2:    x",
+                "  found step 4:    d",
+            ],
+        )
+
     def test_render_oracle_rejects_weakened_full_campaign_contract(self) -> None:
         original = RENDER_ORACLE_WORKFLOW.read_text(encoding="utf-8")
         mutations = {
@@ -4993,6 +5065,42 @@ steps:
             with self.subTest(change=changed):
                 self.assertNotEqual(changed, workflow)
                 self.assertTrue(self.policy.audit_ci_package_versions(Path("ci.yml"), changed))
+
+    def test_public_corpus_gate_is_shared_and_fails_closed(self) -> None:
+        gate = "        run: python3 scripts/run_public_corpus_gate.py\n"
+        condition = "        if: ${{ steps.corpus_scope.outputs.run != 'false' }}\n"
+        header = "      - name: Run full pinned public-corpus gate\n"
+        token = "        env:\n          GITHUB_TOKEN: ${{ github.token }}\n"
+        mutations = {
+            CI_WORKFLOW: (
+                (condition, "        if: ${{ steps.corpus_scope.outputs.run == 'true' }}\n"),
+                (condition, "        if: false\n"),
+                (gate, "        continue-on-error: true\n" + gate),
+                (token, ""),
+                (gate, gate.replace(".py\n", ".py || true\n")),
+                ("BASE_SHA: ${{ github.event.pull_request.base.sha }}", "BASE_SHA: HEAD"),
+                ('--changed-since "$BASE_SHA" |', "--changed-since HEAD |"),
+                ("  public-parity:\n", "  public-parity:\n    if: false\n"),
+                (header, "      - run: python3 scripts/fetch-public-corpus.py\n" + header),
+            ),
+            RELEASE_WORKFLOW: (
+                (header + token + gate, ""),
+                (token, ""),
+                (token, token.replace("github.token", "secrets.CARGO_REGISTRY_TOKEN")),
+                (gate, "        if: false\n" + gate),
+                (gate, gate.replace(".py\n", '.py --changed-since ""\n')),
+                (header, "      - run: rxls corpus-report local/x.json\n" + header),
+            ),
+        }
+        for source, changes in mutations.items():
+            name = Path(source.name)
+            workflow = source.read_text(encoding="utf-8")
+            self.assertEqual(self.policy.audit_public_corpus_gate(name, workflow), [])
+            for old, new in changes:
+                with self.subTest(workflow=name, mutation=new):
+                    changed = workflow.replace(old, new, 1)
+                    self.assertNotEqual(changed, workflow)
+                    self.assertTrue(self.policy.audit_public_corpus_gate(name, changed))
 
     def test_ci_package_lanes_use_the_source_release_identity(self) -> None:
         workflow = CI_WORKFLOW.read_text(encoding="utf-8")

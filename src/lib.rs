@@ -46,6 +46,28 @@
 #![forbid(unsafe_code)]
 #![deny(missing_docs)]
 #![warn(missing_debug_implementations, rust_2018_idioms)]
+// Reading a malformed file must return an error or recover, never panic. Unit
+// tests are exempt; integration tests, examples and benches are other crates.
+// When one of these lints fires, use:
+// - `?` with an `Error` for input that cannot be read: `Error::Biff`,
+//   `Error::InvalidCfb`, `Error::Zip` and `Error::Xml` take a `&'static str`;
+// - `let ... else` or `if let` to skip a damaged optional item, recording a
+//   `StyleLoss` where the parser already collects losses;
+// - `#[expect(clippy::..., reason = "...")]` on the one statement, only when
+//   the reason can state why no file or caller input reaches the panic, or
+//   when the panic is a documented `# Panics` contract of a public function.
+#![cfg_attr(
+    not(test),
+    deny(
+        clippy::unwrap_used,
+        clippy::expect_used,
+        clippy::panic,
+        clippy::unreachable,
+        clippy::todo,
+        clippy::unimplemented,
+        reason = "malformed input must not panic: return an `Error` with `?`, or skip the damaged item with `let ... else`; see the comment above this attribute in src/lib.rs"
+    )
+)]
 
 mod error;
 mod eval;

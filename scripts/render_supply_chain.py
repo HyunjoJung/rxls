@@ -97,6 +97,27 @@ def sha256_bytes(payload: bytes) -> str:
     return hashlib.sha256(payload).hexdigest()
 
 
+def _cargo_failure(manifest_path: Path, stderr: str) -> str:
+    """Report Cargo's own cause, plus the fix when a lockfile is out of date."""
+
+    lines = stderr.strip().splitlines()
+    first = next(
+        (index for index, line in enumerate(lines) if line.startswith("error")), 0
+    )
+    cause = "\n".join(f"  {line}" for line in lines[first:]) or "  (no output)"
+    message = f"cargo metadata failed for {manifest_path.as_posix()}:\n{cause}"
+    if "--locked was passed" in stderr:
+        command = shlex.join(
+            ["cargo", "update", "--workspace", "--manifest-path", manifest_path.as_posix()]
+        )
+        message += (
+            "\nCargo.lock is out of date. If the Cargo.toml change is intended, run "
+            "this from the repository root, review the lockfile diff, and rerun the "
+            f"check:\n  {command}"
+        )
+    return message
+
+
 def _cargo_metadata_one(manifest_path: Path, target: str | None) -> dict[str, object]:
     command = [
         "cargo",
@@ -109,13 +130,18 @@ def _cargo_metadata_one(manifest_path: Path, target: str | None) -> dict[str, ob
     ]
     if target is not None:
         command[4:4] = ["--filter-platform", target]
-    completed = subprocess.run(
-        command,
-        check=True,
-        capture_output=True,
-        text=True,
-        encoding="utf-8",
-    )
+    try:
+        completed = subprocess.run(
+            command,
+            check=True,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+        )
+    except subprocess.CalledProcessError as error:
+        raise SupplyChainError(
+            _cargo_failure(manifest_path, error.stderr or "")
+        ) from error
     document = json.loads(completed.stdout)
     if not isinstance(document, dict):
         raise SupplyChainError("cargo metadata must contain an object")
@@ -292,7 +318,7 @@ def _registry_archive_candidates(package: dict[str, object]) -> list[Path]:
 
 
 def _verified_registry_archive(
-    package: dict[str, object], expected_checksum: str
+    package: dict[str, object], expected_checksum: str, manifest_path: Path
 ) -> bytes:
     identity = _package_identity(package)
     source = package.get("source")
@@ -320,7 +346,14 @@ def _verified_registry_archive(
         raise SupplyChainError(
             f"{identity} registry archive checksum differs from Cargo.lock"
         )
-    raise SupplyChainError(f"{identity} registry archive is missing")
+    command = shlex.join(
+        ["cargo", "fetch", "--locked", "--manifest-path", manifest_path.as_posix()]
+    )
+    raise SupplyChainError(
+        f"{identity} registry archive is missing\n"
+        "Download the locked archives from the repository root, then rerun the check:\n"
+        f"  {command}"
+    )
 
 
 def _declared_license_path(package: dict[str, object]) -> str | None:
@@ -368,9 +401,9 @@ def _legal_url_override(package: dict[str, object]) -> tuple[str, bytes] | None:
 
 
 def _legal_files(
-    package: dict[str, object], expected_checksum: str
+    package: dict[str, object], expected_checksum: str, manifest_path: Path
 ) -> list[tuple[str, bytes]]:
-    payload = _verified_registry_archive(package, expected_checksum)
+    payload = _verified_registry_archive(package, expected_checksum, manifest_path)
     identity = _package_identity(package)
     archive_root = f"{package['name']}-{package['version']}"
     declared = _declared_license_path(package)
@@ -460,6 +493,7 @@ def render_notice(
     manifest_label: Path = DEFAULT_MANIFEST,
     notice_title: str = NOTICE_TITLE,
     target_label: str = TARGET,
+    manifest_path: Path | None = None,
 ) -> tuple[str, dict[str, int]]:
     _, closure, _ = production_closure(metadata, crate_name=crate_name)
     third_party = sorted(
@@ -482,7 +516,9 @@ def render_notice(
                 f"{package['name']} {package['version']} lacks a locked registry checksum"
             )
         records: list[tuple[str, str]] = []
-        for filename, payload in _legal_files(package, checksum):
+        for filename, payload in _legal_files(
+            package, checksum, manifest_path or manifest_label
+        ):
             digest = sha256_bytes(payload)
             legal_payloads.setdefault(digest, payload)
             reference = f"{identity[0]} {identity[1]}/{filename}"
@@ -796,6 +832,7 @@ def main(argv: list[str] | None = None) -> int:
                 lock_sha256,
                 crate_name=str(profile["crate_name"]),
                 manifest_label=default_manifest,
+                manifest_path=manifest_path,
                 notice_title=str(profile["notice_title"]),
                 target_label=str(profile["target_label"]),
             )

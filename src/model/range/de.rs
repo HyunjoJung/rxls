@@ -594,22 +594,18 @@ where
             None
         };
         let header_row_in_range = header_row.is_some_and(|row| start_row <= row && row <= end_row);
-        let source_headers = if use_header_row && header_row_in_range && width > 0 {
-            let header_row = header_row.expect("checked header row");
-            Some(
-                (0..width)
-                    .map(|idx| {
-                        let col = start_col + idx as u16;
-                        range
-                            .formatted_abs(header_row, col)
-                            .map(str::to_string)
-                            .unwrap_or_default()
-                    })
-                    .collect::<Vec<_>>(),
-            )
-        } else {
-            None
-        };
+        let source_header_row = header_row.filter(|_| header_row_in_range && width > 0);
+        let source_headers = source_header_row.map(|header_row| {
+            (0..width)
+                .map(|idx| {
+                    let col = start_col + idx as u16;
+                    range
+                        .formatted_abs(header_row, col)
+                        .map(str::to_string)
+                        .unwrap_or_default()
+                })
+                .collect::<Vec<_>>()
+        });
         let has_source_headers = source_headers.is_some();
         let columns: Vec<DeserColumn> = match selected_headers {
             Some(headers) => {

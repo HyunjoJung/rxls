@@ -496,12 +496,11 @@ impl RenderStyleRangeIndex {
 
         let mut row_events = Vec::<RenderStyleRowEvent>::with_capacity(raw_events.len());
         for (row, first_col, after_last_col, delta) in raw_events {
-            let first_col_index = column_boundaries
-                .binary_search(&first_col)
-                .expect("style range start is indexed");
-            let after_last_col_index = column_boundaries
-                .binary_search(&after_last_col)
-                .expect("style range end is indexed");
+            // Both boundaries were added above, so each partition point is the
+            // exact index of its value in the sorted, deduplicated list.
+            let first_col_index = column_boundaries.partition_point(|&col| col < first_col);
+            let after_last_col_index =
+                column_boundaries.partition_point(|&col| col < after_last_col);
             if let Some(previous) = row_events.last_mut() {
                 if previous.row == row
                     && previous.first_col_index == first_col_index
