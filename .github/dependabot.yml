@@ -21,6 +21,16 @@ updates:
       # Keep that migration explicit even after the Rust 1.88 compiler update.
       - dependency-name: "zip"
         update-types: ["version-update:semver-major"]
+      # The supported compiler is Rust 1.88. These releases declare Rust 1.89,
+      # so their pull requests cannot pass the MSRV checks. Compatible patches
+      # (uuid 1.26.x and zip 9.7.x) stay eligible. A `versions` rule also filters
+      # Dependabot security updates: if an advisory is fixed only in a blocked
+      # release, handle its alert manually. Remove these when the MSRV reaches
+      # 1.89 or upstream restores Rust 1.88 support.
+      - dependency-name: "uuid"
+        versions: [">=1.27.0, <2.0.0"]
+      - dependency-name: "zip"
+        versions: [">=9.8.0, <10.0.0"]
 
   - package-ecosystem: "github-actions"
     directory: "/"

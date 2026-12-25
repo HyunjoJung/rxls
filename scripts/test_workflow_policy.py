@@ -184,8 +184,8 @@ class WorkflowPolicyTests(unittest.TestCase):
 
     def test_codeql_rejects_updating_only_one_action(self) -> None:
         original = CODEQL_WORKFLOW.read_text(encoding="utf-8")
-        updated = "33d7b85da1a04171e211befe2c739303b9a4c066 # v4.39.3"
-        previous = "24c54180a607b1449ed407dd24f251e4e9147c8d # v4.38.3"
+        updated = "536ab0cf61cdc964bbc218ac93b5274e7c297b2c # v4.39.7"
+        previous = "33d7b85da1a04171e211befe2c739303b9a4c066 # v4.39.3"
         for action in ("init", "analyze"):
             modified = original.replace(
                 f"github/codeql-action/{action}@{updated}",

@@ -80,12 +80,12 @@ REVIEWED_ACTION_ALLOWLIST = {
         "v2.9.3",
     ),
     "github/codeql-action/init": (
-        "33d7b85da1a04171e211befe2c739303b9a4c066",
-        "v4.39.3",
+        "536ab0cf61cdc964bbc218ac93b5274e7c297b2c",
+        "v4.39.7",
     ),
     "github/codeql-action/analyze": (
-        "33d7b85da1a04171e211befe2c739303b9a4c066",
-        "v4.39.3",
+        "536ab0cf61cdc964bbc218ac93b5274e7c297b2c",
+        "v4.39.7",
     ),
     "actions/deploy-pages": (
         "368f82528645a54fb793d4d04e342629a3f51346",

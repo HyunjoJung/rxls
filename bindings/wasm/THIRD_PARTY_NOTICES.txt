@@ -5,7 +5,7 @@ Scope:
 - Manifest: bindings/wasm/Cargo.toml
 - Target: wasm32-unknown-unknown
 - Dependency edges: Cargo normal edges for the production target
-- Cargo lock SHA-256: f6c9c28222a2a5fe8c36a08f6ffb50769e5a788c71384b135f9647a03fba073e
+- Cargo lock SHA-256: 7e1741ecd040b8b7c690dd74f55f1a804316746a45f35880699112828d0e5177
 - Third-party packages: 50
 - Unique legal texts: 44
 
@@ -26,10 +26,10 @@ Legal files:
 - LICENSE-MIT: 65f94e99ddaf4f5d1782a6dae23f35d4293a9a01444a13135a6887017d353cee
 
 ===============================================================================
-PACKAGE: cfb 0.15.0
+PACKAGE: cfb 0.17.0
 Cargo source: registry+https://github.com/rust-lang/crates.io-index
 Declared license expression: MIT
-Registry archive SHA-256: 0f13298d9178622b7916ec5d01d470425c04273c8ed07e87b1c38b34c4f4612b
+Registry archive SHA-256: e248fafff4fe4ec504973c4f6789f29f1b5d5131f2999949abba8e661275d197
 Legal files:
 - LICENSE: ebaac853b53fec0ed475796f533ce676912a4df9ad9d8a621fa76d5060591e10
 
@@ -43,10 +43,10 @@ Legal files:
 - LICENSE-MIT: 378f5840b258e2779c39418f3f2d7b2ba96f1c7917dd6be0713f88305dbda397
 
 ===============================================================================
-PACKAGE: chrono 0.4.45
+PACKAGE: chrono 0.4.46
 Cargo source: registry+https://github.com/rust-lang/crates.io-index
 Declared license expression: MIT OR Apache-2.0
-Registry archive SHA-256: 1aa79e62e7697b8e29b513a68abacf485adcd1fe8284a4316c5ae868e6633327
+Registry archive SHA-256: 5431821880927e54cba8ee9780c01a498b96e7ae3e8fc9916bdd85c073c1e8cb
 Legal files:
 - LICENSE.txt: 946c9835d8034d24404f8cfec5f4654cee5dad17e944afc3d06d742cf2882831
 
@@ -70,10 +70,10 @@ Legal files:
 - LICENSE-MIT: 61d383b05b87d78f94d2937e2580cce47226d17823c0430fbcad09596537efcf
 
 ===============================================================================
-PACKAGE: encoding_rs 0.8.42
+PACKAGE: encoding_rs 0.8.44
 Cargo source: registry+https://github.com/rust-lang/crates.io-index
 Declared license expression: (Apache-2.0 OR MIT) AND BSD-3-Clause
-Registry archive SHA-256: 8e985e0451871ad22fb8d2b6b076e2028a502a0d3950998c2c5c0a4f9b5d9679
+Registry archive SHA-256: 89253175e704ab869b04f9db224d38630e0211a53841a79181deae0889e169f5
 Legal files:
 - COPYRIGHT: 11789f45bb180841cd362a5eee6789c68ddb573a11105e30768c308a6add0190
 - LICENSE-APACHE: cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30
@@ -931,7 +931,7 @@ THE SOFTWARE.
 ===============================================================================
 LEGAL TEXT SHA-256: 11789f45bb180841cd362a5eee6789c68ddb573a11105e30768c308a6add0190
 Referenced by:
-- encoding_rs 0.8.42/COPYRIGHT
+- encoding_rs 0.8.44/COPYRIGHT
 ----- BEGIN LEGAL TEXT -----
 encoding_rs is copyright Mozilla Foundation.
 
@@ -1245,7 +1245,7 @@ DEALINGS IN THE SOFTWARE.
 ===============================================================================
 LEGAL TEXT SHA-256: 3fa4ca83dcc9237839b1bdeb2e6d16bdfb5ec0c5ce42b24694d8bbf0dcbef72c
 Referenced by:
-- encoding_rs 0.8.42/LICENSE-MIT
+- encoding_rs 0.8.44/LICENSE-MIT
 - multiversion_no_op 1.0.0/LICENSE-MIT
 ----- BEGIN LEGAL TEXT -----
 Copyright Mozilla Foundation
@@ -2055,7 +2055,7 @@ For more information, please refer to <http://unlicense.org/>
 ===============================================================================
 LEGAL TEXT SHA-256: 838118388fe5c2e7f1dbbaeed13e1c7f3ebf88be91319c7c1d77c18e987d1a50
 Referenced by:
-- encoding_rs 0.8.42/LICENSE-WHATWG
+- encoding_rs 0.8.44/LICENSE-WHATWG
 ----- BEGIN LEGAL TEXT -----
 Copyright © WHATWG (Apple, Google, Mozilla, Microsoft).
 
@@ -2152,7 +2152,7 @@ DEALINGS IN THE SOFTWARE.
 ===============================================================================
 LEGAL TEXT SHA-256: 946c9835d8034d24404f8cfec5f4654cee5dad17e944afc3d06d742cf2882831
 Referenced by:
-- chrono 0.4.45/LICENSE.txt
+- chrono 0.4.46/LICENSE.txt
 ----- BEGIN LEGAL TEXT -----
 Rust-chrono is dual-licensed under The MIT License [1] and
 Apache 2.0 License [2]. Copyright (c) 2014--2026, Kang Seonghoon and
@@ -3219,7 +3219,7 @@ Referenced by:
 ===============================================================================
 LEGAL TEXT SHA-256: cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30
 Referenced by:
-- encoding_rs 0.8.42/LICENSE-APACHE
+- encoding_rs 0.8.44/LICENSE-APACHE
 - multiversion_no_op 1.0.0/LICENSE-APACHE
 - zeroize 1.9.2/LICENSE-APACHE
 - zeroize_derive 1.5.0/LICENSE-APACHE
@@ -3479,7 +3479,7 @@ freely, subject to the following restrictions:
 ===============================================================================
 LEGAL TEXT SHA-256: ebaac853b53fec0ed475796f533ce676912a4df9ad9d8a621fa76d5060591e10
 Referenced by:
-- cfb 0.15.0/LICENSE
+- cfb 0.17.0/LICENSE
 ----- BEGIN LEGAL TEXT -----
 MIT License
 
