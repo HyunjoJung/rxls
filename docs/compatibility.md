@@ -2,20 +2,20 @@
 
 [Back to README](../README.md)
 
-This guide covers the `rxls` **0.2.0** core and CLI, source checkouts and
+This guide covers the `rxls` **0.2.1** core and CLI, source checkouts and
 separately versioned adapters. Reading, authoring and preservation editing
 have different format requirements.
 
 ## Release and source boundaries
 
-Core 0.2.0 requires Rust 1.88. For a Rust 1.85 project, pin
+Core 0.2.1 requires Rust 1.88. For a Rust 1.85 project, pin
 [`rxls = "=0.1.4"`](https://crates.io/crates/rxls/0.1.4). Use
 `cargo install rxls --version =0.1.4 --locked` for that CLI.
 Adapter versions below refer to the 2026-10-13 registry snapshot.
 
 | Surface | Version | Installation boundary |
 |---|---|---|
-| Native core and CLI | [0.2.0](https://crates.io/crates/rxls/0.2.0) | `cargo install rxls --version =0.2.0 --locked` with Rust 1.88+ |
+| Native core and CLI | [0.2.1](https://crates.io/crates/rxls/0.2.1) | `cargo install rxls --version =0.2.1 --locked` with Rust 1.88+ |
 | General WASM adapter | [0.1.4](https://www.npmjs.com/package/rxls-wasm/v/0.1.4) | `npm install rxls-wasm@0.1.4`; read-only synchronous Node/browser API |
 | Render worker | [0.3.0](https://www.npmjs.com/package/@rxls/render-worker/v/0.3.0) | `npm install @rxls/render-worker@0.3.0`; protocol `rxls.render-worker.v2` |
 | Local MCP server | Unpublished | Build `bindings/mcp` from a reviewed source revision; see the [walkthrough](../bindings/mcp/README.md#open-read-edit-and-save-a-copy) |
@@ -30,7 +30,7 @@ original version and Rust 1.85 baseline.
 
 Installing registry `rxls = "=0.1.3"` does not select the APIs added in 0.1.4.
 The batch examples in [Formula support](formulas.md) and
-[Preservation and editing](preservation.md) work with 0.1.4 and 0.2.0.
+[Preservation and editing](preservation.md) work with 0.1.4 and later.
 Their evaluator budgets and edit limits
 are separate contracts; successful evaluation is not proof that a cache value
 can be written to XLSX.
@@ -295,7 +295,7 @@ build or `features = ["full"]` for every reader and typed-data helper. The
 minimum supported Rust version for this checkout is 1.88. The previously
 published Rust 1.85 artifacts retain their original compiler requirement.
 
-For the API and semantics in this guide, select core 0.2.0. CI and release
+For the API and semantics in this guide, select core 0.2.1. CI and release
 verification compare all, default, and no-default feature APIs against
 the published 0.1.3 baseline.
 Compatible updates may add APIs and `#[non_exhaustive]` variants under the

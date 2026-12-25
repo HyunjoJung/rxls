@@ -39,8 +39,8 @@ pinned manifest and a valid SHA-256.
 
 Every core release is accepted only when the crate, tagged source, GitHub
 Release bundle, SBOM, checksums, and provenance are bound by the release
-manifest to one revision. The [0.2.0 release](https://github.com/HyunjoJung/rxls/releases/tag/v0.2.0)
-and [version-specific API documentation](https://docs.rs/rxls/0.2.0/rxls/) cover
+manifest to one revision. The [0.2.1 release](https://github.com/HyunjoJung/rxls/releases/tag/v0.2.1)
+and [version-specific API documentation](https://docs.rs/rxls/0.2.1/rxls/) cover
 the Rust 1.88 core and CLI. Subsequent changes require fresh evidence for
 their exact candidate revision.
 

@@ -9,7 +9,7 @@ remains maintainer controlled; this workflow has read-only repository access
 and does not create releases or publish packages.
 
 Names include both source versions, the full source revision and platform:
-`rxls-0.2.0-mcp-0.1.0-candidate-<40-character-sha>-windows-x64.zip`.
+`rxls-0.2.1-mcp-0.1.0-candidate-<40-character-sha>-windows-x64.zip`.
 The candidate is distinct from the published `v0.1.4` artifact. Its internal
 `candidate.json` records a prepared archive. A separate verification receipt
 records successful local or hosted execution, with the archive SHA-256 and
