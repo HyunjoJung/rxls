@@ -2250,6 +2250,77 @@ def audit_ci_package_versions(path: Path, text: str) -> list[str]:
     return errors
 
 
+PUBLIC_CORPUS_GATE = "python3 scripts/run_public_corpus_gate.py"
+# Stages owned by the shared script. The three CI checks of the small calamine
+# subset use --corpus, not the full manifest.
+PUBLIC_CORPUS_STAGE = re.compile(
+    r"fetch-public-corpus\.py|verify_public_baseline\.py|(?<![-\w])corpus-report\s|"
+    r"-parity\.py .*--manifest"
+)
+
+
+def audit_public_corpus_gate(path: Path, text: str) -> list[str]:
+    """Run the full public corpus through one script in both CI and the release."""
+
+    errors: list[str] = []
+    active = _without_commented_lines(text)
+    ci = path.name == "ci.yml"
+    job_name = "public-parity" if ci else "verify"
+    jobs = _single_yaml_block(path, active, "jobs:", 0, "workflow jobs", errors)
+    job = _single_yaml_block(path, jobs, f"{job_name}:", 2, f"{job_name} job", errors)
+    gate = _single_yaml_block(
+        path, job, "- name: Run full pinned public-corpus gate", 6,
+        f"public-corpus gate in {job_name}", errors,
+    )
+    expected = [("env", ""), ("run", PUBLIC_CORPUS_GATE)]
+    if _yaml_mapping_entries_at_indent(gate, 10) != [
+        ("GITHUB_TOKEN", "${{ github.token }}")
+    ]:
+        errors.append(
+            f"{path}: public-corpus gate must list files with only the read-only "
+            "workflow token, not the shared anonymous API limit"
+        )
+    if ci:
+        # An empty scope result must run the gate, so compare with 'false'.
+        expected.insert(0, ("if", "${{ steps.corpus_scope.outputs.run != 'false' }}"))
+        if {"if", "continue-on-error"} & {
+            key for key, _ in _yaml_mapping_entries_at_indent(job, 4)
+        }:
+            errors.append(f"{path}: {job_name} must run for every change and fail closed")
+        scope = _single_yaml_block(
+            path, job, "- name: Check whether the full public corpus is affected", 6,
+            "public-corpus scope step", errors,
+        )
+        if (
+            [key for key, _ in _yaml_mapping_entries_at_indent(scope, 8)]
+            != ["id", "shell", "env", "run"]
+            or _yaml_mapping_entries_at_indent(scope, 10)[:1]
+            != [("BASE_SHA", "${{ github.event.pull_request.base.sha }}")]
+            or _normalized_active_commands(scope)[-5:] != [
+                "set -euo pipefail",
+                'if [ -n "$BASE_SHA" ]; then',
+                'git fetch --no-tags --depth=1 origin "$BASE_SHA" || true',
+                "fi",
+                f'{PUBLIC_CORPUS_GATE} --changed-since "$BASE_SHA" | tee -a "$GITHUB_OUTPUT"',
+            ]
+        ):
+            errors.append(
+                f"{path}: public-corpus scope must compare the exact pull request base"
+            )
+    if _yaml_mapping_entries_at_indent(gate, 8) != expected:
+        errors.append(
+            f"{path}: public-corpus gate must be exactly {PUBLIC_CORPUS_GATE!r}"
+            + (" with the reviewed scope condition" if ci else " without conditions")
+        )
+    for command in _normalized_active_commands(active):
+        if PUBLIC_CORPUS_STAGE.search(command):
+            errors.append(
+                f"{path}: run public-corpus stages only through "
+                f"scripts/run_public_corpus_gate.py, found {command!r}"
+            )
+    return errors
+
+
 def audit_core_release_evidence(path: Path, text: str) -> list[str]:
     """Require dry-run and immutable provenance evidence in the public bundle."""
 
@@ -7032,6 +7103,7 @@ def audit_repository(root: Path) -> list[str]:
             errors.extend(audit_tool_commands(relative, text))
         if path.name in {"ci.yml", "release.yml"}:
             errors.extend(audit_semver_gate(relative, text))
+            errors.extend(audit_public_corpus_gate(relative, text))
         if path.name == "ci.yml":
             errors.extend(audit_ci_feature_matrix(relative, text))
             errors.extend(audit_ci_package_versions(relative, text))
