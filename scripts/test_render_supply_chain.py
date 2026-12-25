@@ -524,7 +524,7 @@ class RenderSupplyChainTests(unittest.TestCase):
         self._assert_checked_notice(
             "core-wasm", Path("bindings/wasm/THIRD_PARTY_NOTICES.txt"), rendered
         )
-        self._assert_notice_contains("PACKAGE: wasm-bindgen 0.2.129", rendered)
+        self._assert_notice_contains("PACKAGE: wasm-bindgen 0.2.131", rendered)
         self.assertGreater(summary["packages"], 0)
         self.assertGreater(summary["legal_texts"], 0)
 

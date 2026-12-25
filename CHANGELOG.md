@@ -6,6 +6,14 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Changed
+
+- Updated `wasm-bindgen` to 0.2.131 and `js-sys` to 0.3.108 for the WASM
+  packages, with the matching CLI pins and regenerated notices. Generated
+  TypeScript now also accepts `number[]` for byte arguments, which the generated
+  JavaScript already did. The render worker package now requires WebAssembly
+  reference types, as the core package already does.
+
 ## [0.2.1] - 2026-12-25
 
 This release covers the native Rust library and CLI. The public API and the
