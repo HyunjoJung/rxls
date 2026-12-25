@@ -9,9 +9,12 @@ import io
 import subprocess
 import sys
 import tempfile
+import threading
 import unittest
+from email.message import Message
 from pathlib import Path
 from unittest import mock
+from urllib.error import HTTPError
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -152,14 +155,69 @@ class StageTests(unittest.TestCase):
             self.assertIn("cannot run rxls-program-that-does-not-exist", output)
 
 
-class FetchTokenTests(unittest.TestCase):
-    def test_token_is_sent_only_to_the_github_api_and_not_after_redirects(self) -> None:
-        spec = importlib.util.spec_from_file_location(
-            "fetch_public_corpus", ROOT / "scripts" / "fetch-public-corpus.py"
+def _load_fetch():
+    spec = importlib.util.spec_from_file_location(
+        "fetch_public_corpus", ROOT / "scripts" / "fetch-public-corpus.py"
+    )
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def _http_error(code: int) -> HTTPError:
+    return HTTPError("https://example.invalid/", code, "error", Message(), None)
+
+
+class FetchTests(unittest.TestCase):
+    def test_transient_errors_are_retried_and_permanent_ones_are_not(self) -> None:
+        fetch = _load_fetch()
+        payload = b"workbook"
+        file = {
+            "source": "poi", "path": "a.xls", "url": "https://example.invalid/a.xls",
+            "size": len(payload), "git_blob_sha": None,
+        }
+        good = mock.MagicMock()
+        good.__enter__.return_value.read.return_value = payload
+        cases = (
+            ([_http_error(503), TimeoutError("slow"), good], "downloaded", 3),
+            ([_http_error(404), good], "failed", 1),
+            ([_http_error(503)] * 6, "failed", 6),
         )
-        assert spec is not None and spec.loader is not None
-        fetch = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(fetch)
+        for responses, status, calls in cases:
+            with self.subTest(status=status, calls=calls):
+                outage = mock.Mock()
+                outage.wait.return_value = False
+                with tempfile.TemporaryDirectory() as directory:
+                    with mock.patch.object(fetch, "urlopen", side_effect=responses) as urlopen:
+                        result = fetch.download_one(file, Path(directory), False, outage)
+                self.assertEqual(result["status"], status)
+                self.assertEqual(urlopen.call_count, calls)
+                self.assertEqual(outage.set.called, calls == 6)
+
+        # Another file already ran out of attempts, so this one does not wait.
+        outage = threading.Event()
+        outage.set()
+        with tempfile.TemporaryDirectory() as directory:
+            with mock.patch.object(fetch, "urlopen", side_effect=_http_error(503)) as urlopen:
+                fetch.download_one(file, Path(directory), False, outage)
+        self.assertEqual(urlopen.call_count, 1)
+
+    def test_corpus_listing_retries_only_transient_errors(self) -> None:
+        fetch = _load_fetch()
+        url = "https://api.github.com/repos/a/b"
+        good = mock.MagicMock()
+        good.__enter__.return_value = io.StringIO("{}")
+        with mock.patch.object(fetch.time, "sleep"), contextlib.redirect_stderr(io.StringIO()):
+            with mock.patch.object(fetch, "urlopen", side_effect=[_http_error(503), good]):
+                self.assertEqual(fetch.request_json(url), {})
+            with mock.patch.object(fetch, "urlopen", side_effect=_http_error(403)) as urlopen:
+                with self.assertRaises(HTTPError):
+                    fetch.request_json(url)
+        self.assertEqual(urlopen.call_count, 1)
+
+    def test_token_is_sent_only_to_the_github_api_and_not_after_redirects(self) -> None:
+        fetch = _load_fetch()
 
         def sent(url: str, environment: dict[str, str]):
             with mock.patch.dict(fetch.os.environ, environment, clear=True):

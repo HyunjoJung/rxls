@@ -11,12 +11,14 @@ from __future__ import annotations
 import argparse
 import concurrent.futures
 import hashlib
+from http.client import HTTPException
 import json
 import os
 from pathlib import Path
 import sys
+import threading
 import time
-from urllib.error import HTTPError, URLError
+from urllib.error import HTTPError
 from urllib.parse import quote
 from urllib.request import Request, urlopen
 
@@ -25,6 +27,8 @@ ROOT = Path(__file__).resolve().parents[1]
 DEFAULT_DEST = ROOT / "local" / "public-corpus"
 DEFAULT_EXPECTATIONS = ROOT / "tests" / "oracles" / "public-corpus-expectations.json"
 USER_AGENT = "rxls-public-corpus-fetcher"
+# Seconds to wait between attempts, enough for a short outage of the file host.
+RETRY_DELAYS = (1, 2, 4, 8, 16)
 SUPPORTED_EXTS = (".xls", ".xlsx", ".xlsm", ".xlsb", ".ods")
 
 SOURCES = {
@@ -48,6 +52,12 @@ SOURCES = {
 }
 
 
+def is_permanent(error: Exception) -> bool:
+    """Return whether another attempt would get the same HTTP answer."""
+
+    return isinstance(error, HTTPError) and error.code < 500 and error.code not in {408, 429}
+
+
 def request_json(url: str) -> object:
     req = Request(url, headers={"User-Agent": USER_AGENT})
     # Hosted runners share the anonymous API limit. Never forward the token to
@@ -55,8 +65,16 @@ def request_json(url: str) -> object:
     token = os.environ.get("GITHUB_TOKEN")
     if token and url.startswith("https://api.github.com/"):
         req.add_unredirected_header("Authorization", f"Bearer {token}")
-    with urlopen(req, timeout=60) as resp:
-        return json.load(resp)
+    for delay in (*RETRY_DELAYS, None):
+        try:
+            with urlopen(req, timeout=60) as resp:
+                return json.load(resp)
+        except (OSError, HTTPException) as exc:
+            if delay is None or is_permanent(exc):
+                raise
+            print(f"retrying {url} in {delay}s: {exc}", file=sys.stderr)
+            time.sleep(delay)
+    raise AssertionError("unreachable")
 
 
 def source_tree(repo: str, ref: str) -> list[dict]:
@@ -180,7 +198,12 @@ def manifest_local_path(path: Path) -> str:
         return str(path).replace(os.sep, "/")
 
 
-def download_one(file: dict, dest: Path, force: bool) -> dict:
+def download_one(
+    file: dict, dest: Path, force: bool, outage: threading.Event | None = None
+) -> dict:
+    """Fetch one file; after one file runs out of attempts, others stop waiting."""
+
+    outage = outage or threading.Event()
     dest = resolve_dest(dest)
     rel = Path(file["source"]) / file["path"]
     out = dest / rel
@@ -193,7 +216,7 @@ def download_one(file: dict, dest: Path, force: bool) -> dict:
         return file
 
     last_error: str | None = None
-    for attempt in range(1, 4):
+    for delay in (*RETRY_DELAYS, None):
         try:
             req = Request(file["url"], headers={"User-Agent": USER_AGENT})
             with urlopen(req, timeout=90) as resp:
@@ -212,9 +235,14 @@ def download_one(file: dict, dest: Path, force: bool) -> dict:
             file["sha256"] = sha256(out)
             file["status"] = "downloaded"
             return file
-        except (HTTPError, URLError, RuntimeError) as exc:
+        except (OSError, HTTPException, RuntimeError) as exc:
             last_error = str(exc)
-            time.sleep(0.5 * attempt)
+            if is_permanent(exc):
+                break
+            if delay is None:
+                outage.set()
+            elif outage.wait(delay):
+                break
     file = dict(file)
     file["status"] = "failed"
     file["error"] = last_error or "unknown error"
@@ -287,7 +315,10 @@ def main(argv: list[str]) -> int:
 
     dest = resolve_dest(args.dest)
     with concurrent.futures.ThreadPoolExecutor(max_workers=max(1, args.jobs)) as pool:
-        fetched = list(pool.map(lambda f: download_one(f, dest, args.force), files))
+        outage = threading.Event()
+        fetched = list(
+            pool.map(lambda f: download_one(f, dest, args.force, outage), files)
+        )
     write_manifest(dest, fetched)
 
     failed = [f for f in fetched if f.get("status") == "failed"]
