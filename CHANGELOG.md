@@ -19,6 +19,8 @@ packages, VS Code extension and MCP server are not published with it.
   open through the regular container reader. For those files, diagnostics
   report the `Primary` container mode instead of `TolerantCfbDirectoryWalk`.
   Recovery still applies when the regular reader cannot return the workbook.
+- Some damaged `.xls` files that cannot be read report a more specific error,
+  such as `Error::InvalidCfb` or `Error::Biff` instead of `Error::Cfb`.
 
 ## [0.2.0] - 2026-12-13
 
