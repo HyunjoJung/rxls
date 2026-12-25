@@ -656,9 +656,15 @@ impl Workbook {
     pub fn add_sheet(&mut self, name: impl AsRef<str>) -> &mut Sheet {
         let sheet = Sheet::new_with_display_epoch(name, self.date1904);
         self.sheets.push(sheet);
-        self.sheets
+        #[expect(
+            clippy::expect_used,
+            reason = "the push above makes the sheet list non-empty, so last_mut is always Some"
+        )]
+        let sheet = self
+            .sheets
             .last_mut()
-            .expect("just pushed a sheet, so last_mut is Some")
+            .expect("just pushed a sheet, so last_mut is Some");
+        sheet
     }
     /// Define a workbook-global name pointing at `refers_to` (e.g.
     /// `define_name("TaxRate", "Sheet1!$B$1")`), emitted as a `<definedName>`

@@ -1,6 +1,20 @@
+// Same rule as src/lib.rs: a malformed file or bad argument must not panic the
+// CLI. Print the error to stderr and return an `ExitCode`.
+#![cfg_attr(
+    not(test),
+    deny(
+        clippy::unwrap_used,
+        clippy::expect_used,
+        clippy::panic,
+        clippy::unreachable,
+        clippy::todo,
+        clippy::unimplemented,
+        reason = "the CLI must not panic on malformed files or arguments: print the error and return an `ExitCode`; see the comment in src/lib.rs"
+    )
+)]
+
 use std::collections::{BTreeMap, BTreeSet};
 use std::env;
-use std::fmt::Write as _;
 use std::fs;
 #[cfg(any(feature = "xlsx", feature = "ods"))]
 use std::io::Read;
@@ -3401,7 +3415,7 @@ fn sha256_hex(bytes: &[u8]) -> String {
 
     let mut digest = String::with_capacity(64);
     for word in hash {
-        write!(&mut digest, "{word:08x}").expect("write SHA-256 digest");
+        digest.push_str(&format!("{word:08x}"));
     }
     digest
 }

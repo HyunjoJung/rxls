@@ -555,34 +555,50 @@ pub(super) fn parse_sheet(
                     inline_run = Some(crate::TextRun::default());
                 }
                 b"rFont" if inline_run.is_some() => {
-                    inline_run.as_mut().expect("run").font.name = attr(&e, b"val");
+                    if let Some(run) = inline_run.as_mut() {
+                        run.font.name = attr(&e, b"val");
+                    }
                 }
                 b"sz" if inline_run.is_some() => {
-                    inline_run.as_mut().expect("run").font.size_pt = attr(&e, b"val")
-                        .and_then(|value| value.parse::<f32>().ok())
-                        .map(|value| value.round().clamp(1.0, f32::from(u16::MAX)) as u16);
+                    if let Some(run) = inline_run.as_mut() {
+                        run.font.size_pt = attr(&e, b"val")
+                            .and_then(|value| value.parse::<f32>().ok())
+                            .map(|value| value.round().clamp(1.0, f32::from(u16::MAX)) as u16);
+                    }
                 }
                 b"color" if inline_run.is_some() => {
-                    inline_run.as_mut().expect("run").font.color =
-                        color_attr(&e, theme, &styles.indexed_colors);
+                    if let Some(run) = inline_run.as_mut() {
+                        run.font.color = color_attr(&e, theme, &styles.indexed_colors);
+                    }
                 }
-                b"b" if inline_run.is_some() => inline_run.as_mut().expect("run").font.bold = true,
+                b"b" if inline_run.is_some() => {
+                    if let Some(run) = inline_run.as_mut() {
+                        run.font.bold = true;
+                    }
+                }
                 b"i" if inline_run.is_some() => {
-                    inline_run.as_mut().expect("run").font.italic = true;
+                    if let Some(run) = inline_run.as_mut() {
+                        run.font.italic = true;
+                    }
                 }
                 b"u" if inline_run.is_some() => {
-                    inline_run.as_mut().expect("run").font.underline = true;
+                    if let Some(run) = inline_run.as_mut() {
+                        run.font.underline = true;
+                    }
                 }
                 b"strike" if inline_run.is_some() => {
-                    inline_run.as_mut().expect("run").font.strikethrough = true;
+                    if let Some(run) = inline_run.as_mut() {
+                        run.font.strikethrough = true;
+                    }
                 }
                 b"vertAlign" if inline_run.is_some() => {
-                    inline_run.as_mut().expect("run").font.script =
-                        match attr(&e, b"val").as_deref() {
+                    if let Some(run) = inline_run.as_mut() {
+                        run.font.script = match attr(&e, b"val").as_deref() {
                             Some("superscript") => FormatScript::Superscript,
                             Some("subscript") => FormatScript::Subscript,
                             _ => FormatScript::None,
                         };
+                    }
                 }
                 b"t" => {
                     in_is_t = true; // inline-string text (within <is>)
@@ -940,7 +956,9 @@ pub(super) fn parse_sheet(
                     in_is_t = false;
                 }
                 b"r" if inline_run.is_some() => {
-                    let completed = inline_run.take().expect("run");
+                    let Some(completed) = inline_run.take() else {
+                        continue;
+                    };
                     if !completed.text.is_empty() {
                         inline_runs.push(completed);
                     }
