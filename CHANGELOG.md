@@ -6,6 +6,13 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Changed
+
+- Updated `cfb` to 0.17.0, `encoding_rs` to 0.8.44, `chrono` to 0.4.46, `serde`
+  to 1.0.230 and `sha2` to 0.11.3 across the affected dependency locks, with
+  regenerated notices for the WASM and MCP distributions. Rust 1.88 remains the
+  minimum supported version.
+
 ## [0.2.0] - 2026-12-13
 
 This release covers the native Rust library and CLI. It requires Rust 1.88.
