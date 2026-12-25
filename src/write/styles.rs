@@ -110,38 +110,6 @@ fn protection_xml(protection: &CellProtection) -> String {
     format!("<protection{attrs}/>")
 }
 
-#[cfg(test)]
-mod tests {
-    use super::{protection_xml, text_rotation_value};
-    use crate::CellProtection;
-
-    #[test]
-    fn negative_text_rotation_uses_ooxml_encoding() {
-        assert_eq!(text_rotation_value(45), 45);
-        assert_eq!(text_rotation_value(-45), 135);
-        assert_eq!(text_rotation_value(-90), 180);
-        assert_eq!(text_rotation_value(-120), 180);
-    }
-
-    #[test]
-    fn protection_xml_emits_only_explicit_flags() {
-        assert_eq!(
-            protection_xml(&CellProtection {
-                locked: Some(false),
-                hidden: true,
-            }),
-            r#"<protection locked="0" hidden="1"/>"#
-        );
-        assert_eq!(
-            protection_xml(&CellProtection {
-                locked: None,
-                hidden: true,
-            }),
-            r#"<protection hidden="1"/>"#
-        );
-    }
-}
-
 /// The OOXML `cellXfs` key: a deduped tuple of resource indices + alignment.
 #[derive(Clone, PartialEq, Eq, Hash, Default)]
 pub(super) struct XfKey {
@@ -477,4 +445,36 @@ fn consume_budget(budget: &mut usize, cost: usize) -> bool {
     }
     *budget -= cost;
     true
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{protection_xml, text_rotation_value};
+    use crate::CellProtection;
+
+    #[test]
+    fn negative_text_rotation_uses_ooxml_encoding() {
+        assert_eq!(text_rotation_value(45), 45);
+        assert_eq!(text_rotation_value(-45), 135);
+        assert_eq!(text_rotation_value(-90), 180);
+        assert_eq!(text_rotation_value(-120), 180);
+    }
+
+    #[test]
+    fn protection_xml_emits_only_explicit_flags() {
+        assert_eq!(
+            protection_xml(&CellProtection {
+                locked: Some(false),
+                hidden: true,
+            }),
+            r#"<protection locked="0" hidden="1"/>"#
+        );
+        assert_eq!(
+            protection_xml(&CellProtection {
+                locked: None,
+                hidden: true,
+            }),
+            r#"<protection hidden="1"/>"#
+        );
+    }
 }

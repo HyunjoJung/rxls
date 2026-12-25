@@ -154,6 +154,9 @@ impl std::fmt::Display for HAlign {
     }
 }
 
+// Keep the published conversion; adding `FromStr` would grow the public API.
+// The lint is newer than the supported Rust 1.88 Clippy.
+#[allow(unknown_lints, clippy::try_from_instead_of_from_str)]
 impl TryFrom<&str> for HAlign {
     type Error = String;
 
@@ -207,6 +210,9 @@ impl std::fmt::Display for VAlign {
     }
 }
 
+// Keep the published conversion; adding `FromStr` would grow the public API.
+// The lint is newer than the supported Rust 1.88 Clippy.
+#[allow(unknown_lints, clippy::try_from_instead_of_from_str)]
 impl TryFrom<&str> for VAlign {
     type Error = String;
 
