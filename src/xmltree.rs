@@ -29,7 +29,7 @@
 //! the rest of the crate.
 
 // This byte-event parser intentionally retains uninterpreted Raw payloads.
-// The strict string readers use quick_xml 0.42 in their own modules.
+// The strict string readers use quick_xml 0.43 in their own modules.
 use quick_xml_raw::events::{BytesRef, Event};
 use quick_xml_raw::{Reader, XmlVersion};
 

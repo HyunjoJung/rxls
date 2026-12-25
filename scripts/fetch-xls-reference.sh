@@ -7,6 +7,7 @@ BASE="https://raw.githubusercontent.com/tafia/calamine/${REF}/tests"
 
 echo "source_ref: calamine@${REF}"
 
+# Five retries wait up to 31 seconds, enough for a short outage of the file host.
 mkdir -p local/xls-poc/cal local/xlsb local/ods
 
 for file in \
@@ -24,11 +25,11 @@ for file in \
   optional_records.xls \
   xls_formula.xls
 do
-  curl --retry 3 --retry-all-errors -fsSL "$BASE/$file" -o "local/xls-poc/cal/$file"
+  curl --retry 5 --retry-all-errors -fsSL "$BASE/$file" -o "local/xls-poc/cal/$file"
 done
 
-curl --retry 3 --retry-all-errors -fsSL "$BASE/issues.xlsb" -o local/xlsb/issues.xlsb
-curl --retry 3 --retry-all-errors -fsSL "$BASE/issues.ods" -o local/ods/issues.ods
+curl --retry 5 --retry-all-errors -fsSL "$BASE/issues.xlsb" -o local/xlsb/issues.xlsb
+curl --retry 5 --retry-all-errors -fsSL "$BASE/issues.ods" -o local/ods/issues.ods
 
 python3 - <<'PY'
 from hashlib import sha256

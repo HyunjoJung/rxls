@@ -42,6 +42,33 @@ class RenderSupplyChainTests(unittest.TestCase):
         self.assertEqual(run.call_args.kwargs["encoding"], "utf-8")
         self.assertTrue(run.call_args.kwargs["text"])
 
+    def test_cargo_failures_show_the_cause_and_lockfile_fix(self) -> None:
+        manifest = Path("bindings/wasm/Cargo.toml")
+        stale = (
+            "    Updating crates.io index\n"
+            "error: cannot update the lock file bindings/wasm/Cargo.lock because "
+            "--locked was passed to prevent this\n"
+        )
+        fix = "cargo update --workspace --manifest-path bindings/wasm/Cargo.toml"
+        for stderr, cause, has_fix in (
+            (stale, "cannot update the lock file", True),
+            ("error: failed to parse manifest\n", "failed to parse manifest", False),
+            ("", "(no output)", False),
+        ):
+            failure = self.supply.subprocess.CalledProcessError(
+                101, ["cargo"], stderr=stderr
+            )
+            with (
+                self.subTest(cause=cause),
+                mock.patch.object(self.supply.subprocess, "run", side_effect=failure),
+                self.assertRaises(self.supply.SupplyChainError) as caught,
+            ):
+                self.supply.cargo_metadata(manifest)
+            message = str(caught.exception)
+            self.assertIn(cause, message)
+            self.assertNotIn("Updating crates.io", message)
+            self.assertEqual(fix in message, has_fix)
+
     def test_mcp_profile_covers_supported_native_targets(self) -> None:
         profile = self.supply.PROFILE_CONFIGS["mcp"]
         self.assertEqual(profile["crate_name"], "rxls-mcp")
@@ -363,9 +390,15 @@ class RenderSupplyChainTests(unittest.TestCase):
             ):
                 with self.assertRaisesRegex(
                     self.supply.SupplyChainError,
-                    "dep-a 1.0.0 registry archive is missing",
+                    "dep-a 1.0.0 registry archive is missing\n(?s:.*)"
+                    "cargo fetch --locked --manifest-path other/Cargo.toml$",
                 ):
-                    self.supply.render_notice(metadata, lock, "a" * 64)
+                    self.supply.render_notice(
+                        metadata,
+                        lock,
+                        "a" * 64,
+                        manifest_path=Path("other/Cargo.toml"),
+                    )
 
     def test_notice_rejects_registry_archive_checksum_mismatch(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:

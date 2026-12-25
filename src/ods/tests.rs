@@ -2576,3 +2576,12 @@ fn ods_unsupported_shape_retains_cell_anchor_sidecar() {
     assert_eq!(metadata.to_cell, Some((2, 3)));
     assert_eq!(metadata.absolute_size_emu, Some((720_000, 360_000)));
 }
+
+#[test]
+fn unresolvable_references_in_a_table_name_stay_as_written() {
+    let bytes = ods_bytes(
+        r#"<office:document-content><office:body><office:spreadsheet><table:table table:name="A&#xFFFF;"><table:table-row><table:table-cell office:value-type="float" office:value="1"/></table:table-row></table:table><table:table table:name="B&nbsp;&amp;"><table:table-row><table:table-cell office:value-type="float" office:value="2"/></table:table-row></table:table></office:spreadsheet></office:body></office:document-content>"#,
+    );
+    let workbook = Workbook::open(&bytes).unwrap();
+    assert_eq!(workbook.sheet_names(), ["A&#xFFFF;", "B&nbsp;&"]);
+}

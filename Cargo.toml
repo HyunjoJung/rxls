@@ -142,8 +142,8 @@ thiserror = "2.0"
 # .xls-only build (`default-features = false`).
 # Stay on the reviewed ZIP patch line for fresh Rust 1.88 consumers.
 zip = { version = "~9.7.3", default-features = false, features = ["deflate"], optional = true }
-quick-xml = { version = "0.42", optional = true }
-# Raw package preservation requires byte events; quick-xml 0.42 decodes every
+quick-xml = { version = "0.43", optional = true }
+# Raw package preservation requires byte events; quick-xml 0.43 decodes every
 # event as UTF-8. Keep this exact compatibility dependency isolated to XmlTree
 # and [Content_Types].xml while string-based readers use the current release.
 quick-xml-raw = { package = "quick-xml", version = "=0.41.0", optional = true }

@@ -5,9 +5,9 @@ Scope:
 - Manifest: bindings/render-wasm/Cargo.toml
 - Target: wasm32-unknown-unknown
 - Dependency edges: Cargo normal edges for the production target
-- Cargo lock SHA-256: a8c51d789ddeb24c162d84704860eee095ee2cf3cfb9a110358f3e7faab21b43
+- Cargo lock SHA-256: 5e444b8a867dac46c90e2f47c30e53bc5cbec8f1f33dcba7458232ae4019c0b0
 - Third-party packages: 92
-- Unique legal texts: 88
+- Unique legal texts: 87
 
 The npm package has no npm runtime dependencies. This notice conservatively
 covers every third-party crate reachable through normal Cargo edges used to
@@ -436,12 +436,12 @@ Legal files:
 - LICENSE-MIT.md: 5b2c207dcf571267ebe0bbdd5bf321f561ddc22ff597e7b363e96f4539507a29
 
 ===============================================================================
-PACKAGE: quick-xml 0.42.0
+PACKAGE: quick-xml 0.43.0
 Cargo source: registry+https://github.com/rust-lang/crates.io-index
 Declared license expression: MIT
-Registry archive SHA-256: 41b1177fdf999d2321d3fb46ff47159d9c1fb9ad66a4879f8c50a0b504615e9b
+Registry archive SHA-256: d2163a4eb88ec81db00536d33b0a98bc395555c95c6df9da1e5e12b9733b40d7
 Legal files:
-- LICENSE-MIT.md: f0cf9b1c62bbe3bd3a69f5f79c7158f513f612b4940a0a812d1db39d605318bc
+- LICENSE-MIT.md: 5b2c207dcf571267ebe0bbdd5bf321f561ddc22ff597e7b363e96f4539507a29
 
 ===============================================================================
 PACKAGE: quote 1.0.46
@@ -2872,6 +2872,7 @@ SOFTWARE.
 LEGAL TEXT SHA-256: 5b2c207dcf571267ebe0bbdd5bf321f561ddc22ff597e7b363e96f4539507a29
 Referenced by:
 - quick-xml 0.41.0/LICENSE-MIT.md
+- quick-xml 0.43.0/LICENSE-MIT.md
 ----- BEGIN LEGAL TEXT -----
 The MIT License (MIT)
 
@@ -7006,36 +7007,6 @@ http://www.apache.org/licenses/LICENSE-2.0> or the MIT license <LICENSE-MIT or
 http://opensource.org/licenses/MIT>, at your option. All files in the project
 carrying such notice may not be copied, modified, or distributed except
 according to those terms.
------ END LEGAL TEXT -----
-
-===============================================================================
-LEGAL TEXT SHA-256: f0cf9b1c62bbe3bd3a69f5f79c7158f513f612b4940a0a812d1db39d605318bc
-Referenced by:
-- quick-xml 0.42.0/LICENSE-MIT.md
------ BEGIN LEGAL TEXT -----
-The MIT License (MIT)
-
-Copyright (c) 2016 Johann Tuffe
-
-Permission is hereby granted, free of charge, to any person obtaining a copy
-of this software and associated documentation files (the "Software"), to deal
-in the Software without restriction, including without limitation the rights
-to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
-copies of the Software, and to permit persons to whom the Software is
-furnished to do so, subject to the following conditions:
-
-
-The above copyright notice and this permission notice shall be included in
-all copies or substantial portions of the Software.
-
-
-THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
-IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
-FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT.  IN NO EVENT SHALL THE
-AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
-LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
-OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
-THE SOFTWARE.
 ----- END LEGAL TEXT -----
 
 ===============================================================================
