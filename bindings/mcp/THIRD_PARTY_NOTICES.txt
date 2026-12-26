@@ -5,7 +5,7 @@ Scope:
 - Manifest: bindings/mcp/Cargo.toml
 - Target: Linux, macOS, and Windows (x86_64/aarch64)
 - Dependency edges: Cargo normal edges for the production target
-- Cargo lock SHA-256: ecfb91896024cf709e9007b69f9d05794064bdcabcf511c85278e7a05e927fb6
+- Cargo lock SHA-256: f14f25aa36e6a9fc193ebfec5cdc286a8746b8468131c2252eb2b07821ba3cc3
 - Third-party packages: 97
 - Unique legal texts: 76
 
