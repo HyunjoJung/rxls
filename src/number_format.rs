@@ -901,23 +901,58 @@ fn render_fraction(atoms: &[Atom], value: f64, automatic_minus: bool) -> Option<
 }
 
 fn best_fraction(value: f64, max_denominator: u64) -> (u64, u64) {
-    let mut best_numerator = 0;
-    let mut best_denominator = 1;
-    let mut best_error = f64::INFINITY;
-    for denominator in 1..=max_denominator {
-        let numerator = (value * denominator as f64).round().max(0.0) as u64;
-        let error = (value - numerator as f64 / denominator as f64).abs();
-        if error < best_error {
-            best_error = error;
-            best_numerator = numerator;
-            best_denominator = denominator;
-            if error == 0.0 {
-                break;
-            }
-        }
+    if !value.is_finite() || value <= 0.0 || max_denominator == 0 {
+        return (0, 1);
     }
-    let gcd = gcd(best_numerator, best_denominator).max(1);
-    (best_numerator / gcd, best_denominator / gcd)
+    let max_d = u128::from(max_denominator);
+    let mut p0: u128 = 0;
+    let mut q0: u128 = 1;
+    let mut p1: u128 = 1;
+    let mut q1: u128 = 0;
+    let mut x = value;
+
+    for _ in 0..64 {
+        let a_f = x.floor();
+        if !a_f.is_finite() || a_f < 0.0 || a_f > u64::MAX as f64 {
+            break;
+        }
+        let a = a_f as u128;
+        let p2 = a.saturating_mul(p1).saturating_add(p0);
+        let q2 = a.saturating_mul(q1).saturating_add(q0);
+        if q2 > max_d {
+            if q1 > 0 && q0 <= max_d {
+                let k = (max_d - q0) / q1;
+                let sp = k.saturating_mul(p1).saturating_add(p0);
+                let sq = k.saturating_mul(q1).saturating_add(q0);
+                if sq > 0 && sq <= max_d {
+                    let err_conv = (value - p1 as f64 / q1 as f64).abs();
+                    let err_semi = (value - sp as f64 / sq as f64).abs();
+                    if err_semi < err_conv || (err_semi == err_conv && sq < q1) {
+                        p1 = sp;
+                        q1 = sq;
+                    }
+                }
+            }
+            break;
+        }
+        p0 = p1;
+        q0 = q1;
+        p1 = p2;
+        q1 = q2;
+        let frac = x - a_f;
+        if frac <= 1e-12 {
+            break;
+        }
+        x = 1.0 / frac;
+    }
+
+    if q1 == 0 {
+        return (value.round().clamp(0.0, u64::MAX as f64) as u64, 1);
+    }
+    let num = p1.min(u128::from(u64::MAX)) as u64;
+    let den = q1.min(u128::from(u64::MAX)) as u64;
+    let g = gcd(num, den).max(1);
+    (num / g, den / g)
 }
 
 fn gcd(mut left: u64, mut right: u64) -> u64 {
@@ -963,21 +998,17 @@ fn render_datetime(section: &Section<'_>, value: f64, date1904: bool) -> Option<
     let mut index = 0;
     let mut previous_was_seconds = false;
     while index < section.atoms.len() {
-        if let Some(start) = find_ascii_sequence(&section.atoms, index, "am/pm") {
-            if start == index {
-                out.push_str(am_pm(parts.h, section.locale, false));
-                index += 5;
-                previous_was_seconds = false;
-                continue;
-            }
+        if starts_with_ascii_sequence(&section.atoms[index..], "am/pm") {
+            out.push_str(am_pm(parts.h, section.locale, false));
+            index += 5;
+            previous_was_seconds = false;
+            continue;
         }
-        if let Some(start) = find_ascii_sequence(&section.atoms, index, "a/p") {
-            if start == index {
-                out.push_str(am_pm(parts.h, section.locale, true));
-                index += 3;
-                previous_was_seconds = false;
-                continue;
-            }
+        if starts_with_ascii_sequence(&section.atoms[index..], "a/p") {
+            out.push_str(am_pm(parts.h, section.locale, true));
+            index += 3;
+            previous_was_seconds = false;
+            continue;
         }
         match &section.atoms[index] {
             Atom::Literal(literal) => {
@@ -1281,23 +1312,25 @@ fn push_padded(out: &mut String, value: u64, width: usize) {
     }
 }
 
+fn starts_with_ascii_sequence(atoms: &[Atom], needle: &str) -> bool {
+    let bytes = needle.as_bytes();
+    if atoms.len() < bytes.len() {
+        return false;
+    }
+    bytes.iter().enumerate().all(|(offset, &expected)| {
+        matches!(
+            atoms.get(offset),
+            Some(Atom::Char(actual)) if actual.is_ascii() && (actual.to_ascii_lowercase() as u8) == expected
+        )
+    })
+}
+
 fn find_ascii_sequence(atoms: &[Atom], start: usize, needle: &str) -> Option<usize> {
-    let needle: Vec<char> = needle.chars().collect();
-    if needle.is_empty() || atoms.len() < needle.len() {
+    let len = needle.len();
+    if len == 0 || atoms.len() < len {
         return None;
     }
-    for index in start..=atoms.len() - needle.len() {
-        let matches = needle.iter().enumerate().all(|(offset, expected)| {
-            matches!(
-                atoms.get(index + offset),
-                Some(Atom::Char(actual)) if actual.eq_ignore_ascii_case(expected)
-            )
-        });
-        if matches {
-            return Some(index);
-        }
-    }
-    None
+    (start..=atoms.len() - len).find(|&index| starts_with_ascii_sequence(&atoms[index..], needle))
 }
 
 #[cfg(test)]

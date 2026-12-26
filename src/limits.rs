@@ -6,7 +6,9 @@
 
 #![allow(dead_code)]
 
-use crate::model::{Cell, CellEntry, CellStyle, Comment, CondFormat, DataValidation, TextRun};
+#[cfg(feature = "xlsx")]
+use crate::model::CondFormat;
+use crate::model::{Cell, CellEntry, CellStyle, Comment, DataValidation, TextRun};
 
 /// Maximum sheets accepted in one workbook across all container formats.
 pub(crate) const MAX_SHEETS: usize = 4_096;
