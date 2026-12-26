@@ -17,7 +17,7 @@
     "test:browser": "node tests/browser.mjs"
   },
   "dependencies": {
-    "lucide": "1.94.0"
+    "lucide": "1.95.0"
   },
   "devDependencies": {
     "playwright-core": "1.66.1",
