@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 
 use crate::{format, rk_to_f64, Cell, CellEntry};
 
@@ -97,14 +97,19 @@ fn decompile_brt_formula_source(
     (!formula.is_empty()).then_some(formula)
 }
 
-pub(super) fn apply_brt_formula_definition(
+pub(super) fn apply_brt_formula_definition_indexed(
     definition: &BrtFormulaDefinition,
     cells: &mut [CellEntry],
+    formula_cell_indices: &HashMap<(u32, u16), usize>,
+    wb_budget: &mut crate::limits::WorkbookBudget,
     sheet_names: &[String],
     extern_sheets: &[crate::ptg::ExternSheet],
     external_names: &[Vec<String>],
     defined_names: &[String],
 ) {
+    if wb_budget.formula_work_remaining == 0 {
+        return;
+    }
     let context = crate::ptg::Context {
         biff12: true,
         biff5: false,
@@ -121,28 +126,47 @@ pub(super) fn apply_brt_formula_definition(
         &definition.rgb_extra,
         &context,
     );
-    if formula.is_empty() {
+    let work_cost = formula.len().max(definition.rgce.len()).max(16);
+    if !wb_budget.charge_formula_work(work_cost) || formula.is_empty() {
         return;
     }
-    if let Some(cell) = cells
-        .iter_mut()
-        .rev()
-        .find(|cell| (cell.row, cell.col) == definition.anchor)
+    let target_cell = if let Some(last) = cells
+        .last_mut()
+        .filter(|cell| (cell.row, cell.col) == definition.anchor)
     {
+        Some(last)
+    } else {
+        formula_cell_indices
+            .get(&definition.anchor)
+            .copied()
+            .and_then(|idx| cells.get_mut(idx))
+            .filter(|cell| (cell.row, cell.col) == definition.anchor)
+    };
+    if let Some(cell) = target_cell {
         match &mut cell.value {
             Cell::Formula {
                 formula: source, ..
-            } => *source = formula,
+            } => {
+                let growth = formula.len().saturating_sub(source.len());
+                if wb_budget.charge_cell(growth) {
+                    *source = formula;
+                }
+            }
             cached => {
-                cell.value = Cell::Formula {
-                    formula,
-                    cached: Box::new(cached.clone()),
-                };
+                let growth = formula.len().saturating_add(std::mem::size_of::<Cell>());
+                if wb_budget.charge_cell(growth) {
+                    let prev = std::mem::replace(cached, Cell::Bool(false));
+                    cell.value = Cell::Formula {
+                        formula,
+                        cached: Box::new(prev),
+                    };
+                }
             }
         }
     }
 }
 
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 pub(super) fn decode_cell(
     rt: u32,
@@ -163,6 +187,53 @@ pub(super) fn decode_cell(
     defined_names: &[String],
     formula_definitions: &BrtFormulaDefinitions,
 ) {
+    let mut wb_budget = crate::limits::WorkbookBudget::new();
+    wb_budget.text_remaining = *budget;
+    let mut indices = HashMap::new();
+    decode_cell_bounded(
+        rt,
+        p,
+        col,
+        style_idx,
+        row,
+        shared,
+        styles,
+        date1904,
+        cells,
+        &mut indices,
+        xlsb_cell_font_sizes_pt,
+        rich,
+        &mut wb_budget,
+        sheet_names,
+        extern_sheets,
+        external_names,
+        defined_names,
+        formula_definitions,
+    );
+    *budget = wb_budget.text_remaining;
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn decode_cell_bounded(
+    rt: u32,
+    p: &[u8],
+    col: u16,
+    style_idx: usize,
+    row: u32,
+    shared: &[SharedString],
+    styles: &Styles,
+    date1904: bool,
+    cells: &mut Vec<CellEntry>,
+    formula_cell_indices: &mut HashMap<(u32, u16), usize>,
+    xlsb_cell_font_sizes_pt: &mut Vec<Option<u16>>,
+    rich: &mut BTreeMap<(u32, u16), Vec<crate::TextRun>>,
+    wb_budget: &mut crate::limits::WorkbookBudget,
+    sheet_names: &[String],
+    extern_sheets: &[crate::ptg::ExternSheet],
+    external_names: &[Vec<String>],
+    defined_names: &[String],
+    formula_definitions: &BrtFormulaDefinitions,
+) {
     let formula_context = crate::ptg::Context {
         biff12: true,
         biff5: false,
@@ -174,26 +245,45 @@ pub(super) fn decode_cell(
         external_names,
         defined_names,
     };
-    let mut push = |cells: &mut Vec<CellEntry>, budget: &mut usize, value: Cell, text: String| {
-        if text.len() > *budget {
-            *budget = 0;
-            return;
-        }
-        *budget -= text.len();
-        cells.push(CellEntry {
+    let is_formula = matches!(
+        rt,
+        BRT_FMLA_NUM | BRT_FMLA_STRING | BRT_FMLA_BOOL | BRT_FMLA_ERROR
+    );
+    let mut push = |cells: &mut Vec<CellEntry>,
+                    wb_budget: &mut crate::limits::WorkbookBudget,
+                    value: Cell,
+                    text: String|
+     -> bool {
+        let style = (style_idx != 0)
+            .then(|| styles.cell_style(style_idx))
+            .flatten()
+            .and_then(|st| {
+                let cost = crate::limits::retained_style_cost(st);
+                wb_budget.charge_style(cost).then(|| st.clone())
+            });
+        let entry = CellEntry {
             row,
             col,
             value,
             text,
-            style: (style_idx != 0)
-                .then(|| styles.cell_style(style_idx).cloned())
-                .flatten(),
+            style,
             xlsx_font_size_pt: None,
             hyperlink: None,
-        });
+        };
+        let cost = crate::limits::retained_cell_cost(&entry);
+        if !wb_budget.charge_cell(cost) {
+            return false;
+        }
+        cells.push(entry);
+        if is_formula {
+            formula_cell_indices.insert((row, col), cells.len() - 1);
+        }
         xlsb_cell_font_sizes_pt.push(styles.xlsb_cell_font_size_pt(style_idx));
+        true
     };
-    let mut number = |f: f64, cells: &mut Vec<CellEntry>, budget: &mut usize| {
+    let mut number = |f: f64,
+                      cells: &mut Vec<CellEntry>,
+                      wb_budget: &mut crate::limits::WorkbookBudget| {
         let kind = styles.kind(style_idx);
         let display = styles.custom_format(style_idx).map_or_else(
             || format::render_indexed(f, styles.format_id(style_idx), date1904),
@@ -204,7 +294,7 @@ pub(super) fn decode_cell(
         } else {
             Cell::Number(f)
         };
-        push(cells, budget, cell, display);
+        let _ = push(cells, wb_budget, cell, display);
     };
     match rt {
         BRT_CELL_REAL => {
@@ -212,7 +302,7 @@ pub(super) fn decode_cell(
                 number(
                     f64::from_le_bytes(s.try_into().unwrap_or([0; 8])),
                     cells,
-                    budget,
+                    wb_budget,
                 );
             }
         }
@@ -229,26 +319,33 @@ pub(super) fn decode_cell(
                 } else {
                     Cell::Number(f)
                 };
-                push(
-                    cells,
-                    budget,
-                    wrap_fmla(p, 16, cached, &formula_context, formula_definitions),
-                    display,
+                let val = wrap_fmla(
+                    p,
+                    16,
+                    cached,
+                    &formula_context,
+                    formula_definitions,
+                    wb_budget,
                 );
+                let _ = push(cells, wb_budget, val, display);
             }
         }
         BRT_CELL_RK => {
             if let Some(rk) = u32le(p, 8) {
-                number(rk_to_f64(rk), cells, budget);
+                number(rk_to_f64(rk), cells, wb_budget);
             }
         }
         BRT_CELL_ISST => {
             if let Some(isst) = u32le(p, 8) {
                 if let Some(s) = shared.get(isst as usize) {
                     let display = styles.render_text(style_idx, &s.text);
-                    push(cells, budget, Cell::Text(s.text.clone()), display);
-                    if !s.runs.is_empty() {
-                        rich.insert((row, col), s.runs.clone());
+                    if push(cells, wb_budget, Cell::Text(s.text.clone()), display)
+                        && !s.runs.is_empty()
+                    {
+                        let run_cost = crate::limits::retained_runs_cost(&s.runs);
+                        if wb_budget.charge_metadata(run_cost) {
+                            rich.insert((row, col), s.runs.clone());
+                        }
                     }
                 }
             }
@@ -256,31 +353,28 @@ pub(super) fn decode_cell(
         BRT_CELL_ST => {
             if let Some((s, _)) = wide_string(p, 8) {
                 let display = styles.render_text(style_idx, &s);
-                push(cells, budget, Cell::Text(s), display);
+                let _ = push(cells, wb_budget, Cell::Text(s), display);
             }
         }
         BRT_FMLA_STRING => {
             if let Some((s, used)) = wide_string(p, 8) {
                 let display = styles.render_text(style_idx, &s);
-                push(
-                    cells,
-                    budget,
-                    wrap_fmla(
-                        p,
-                        8 + used,
-                        Cell::Text(s.clone()),
-                        &formula_context,
-                        formula_definitions,
-                    ),
-                    display,
+                let val = wrap_fmla(
+                    p,
+                    8 + used,
+                    Cell::Text(s.clone()),
+                    &formula_context,
+                    formula_definitions,
+                    wb_budget,
                 );
+                let _ = push(cells, wb_budget, val, display);
             }
         }
         BRT_CELL_BOOL => {
             let b = p.get(8).copied().unwrap_or(0) != 0;
-            push(
+            let _ = push(
                 cells,
-                budget,
+                wb_budget,
                 Cell::Bool(b),
                 if b { "TRUE" } else { "FALSE" }.to_string(),
             );
@@ -288,31 +382,31 @@ pub(super) fn decode_cell(
         BRT_FMLA_BOOL => {
             let b = p.get(8).copied().unwrap_or(0) != 0;
             let text = if b { "TRUE" } else { "FALSE" }.to_string();
-            push(
-                cells,
-                budget,
-                wrap_fmla(p, 9, Cell::Bool(b), &formula_context, formula_definitions),
-                text,
+            let val = wrap_fmla(
+                p,
+                9,
+                Cell::Bool(b),
+                &formula_context,
+                formula_definitions,
+                wb_budget,
             );
+            let _ = push(cells, wb_budget, val, text);
         }
         BRT_CELL_ERROR => {
             let code = crate::error_code(p.get(8).copied().unwrap_or(0)).to_string();
-            push(cells, budget, Cell::Error(code.clone()), code);
+            let _ = push(cells, wb_budget, Cell::Error(code.clone()), code);
         }
         BRT_FMLA_ERROR => {
             let code = crate::error_code(p.get(8).copied().unwrap_or(0)).to_string();
-            push(
-                cells,
-                budget,
-                wrap_fmla(
-                    p,
-                    9,
-                    Cell::Error(code.clone()),
-                    &formula_context,
-                    formula_definitions,
-                ),
-                code,
+            let val = wrap_fmla(
+                p,
+                9,
+                Cell::Error(code.clone()),
+                &formula_context,
+                formula_definitions,
+                wb_budget,
             );
+            let _ = push(cells, wb_budget, val, code);
         }
         _ => {}
     }
@@ -329,7 +423,11 @@ fn wrap_fmla(
     cached: Cell,
     context: &crate::ptg::Context<'_>,
     formula_definitions: &BrtFormulaDefinitions,
+    wb_budget: &mut crate::limits::WorkbookBudget,
 ) -> Cell {
+    if wb_budget.formula_work_remaining == 0 {
+        return cached;
+    }
     let Some((rgce, rgb_extra)) = parse_brt_parsed_formula(p, value_end.saturating_add(2)) else {
         return cached;
     };
@@ -337,7 +435,8 @@ fn wrap_fmla(
     else {
         return cached;
     };
-    if f.is_empty() {
+    let work_cost = f.len().max(rgce.len()).max(16);
+    if !wb_budget.charge_formula_work(work_cost) || f.is_empty() {
         cached
     } else {
         Cell::Formula {

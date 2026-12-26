@@ -1127,13 +1127,15 @@ fn parse_shared_strings(xml: &str, theme: &ThemeColors, indexed: &[Color]) -> Ve
     out
 }
 
-/// Read a ZIP entry to a UTF-8 string (shared with the `.xlsb` reader).
+/// Read a ZIP entry to a UTF-8 string bounded by the workbook inflation budget
+/// (shared with the `.xlsb` reader).
 #[cfg(feature = "xlsb")]
-pub(crate) fn part_str(
+pub(crate) fn part_str_with_budget(
     zip: &mut zip::ZipArchive<std::io::Cursor<&[u8]>>,
     name: &str,
+    inflate_budget: &mut crate::ziputil::ZipInflateBudget,
 ) -> Option<String> {
-    part(zip, name)
+    part_with_budget(zip, name, inflate_budget)
 }
 
 /// `xl/_rels/workbook.xml.rels`: `<Relationship Id Target/>`. Shared with `.xlsb`.

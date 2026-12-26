@@ -1009,9 +1009,10 @@ pub(super) fn parse_styles(b: &[u8], theme: &XlsbTheme) -> Styles {
             _ => {}
         }
     }
+    let mut style_table_budget = crate::limits::MAX_RETAINED_STYLE_BYTES;
     let mut resolved_style_xfs = Vec::with_capacity(raw_style_xfs.len());
     for xf in &raw_style_xfs {
-        let style = raw_xf_style(
+        let mut style = raw_xf_style(
             xf,
             &s.custom,
             &s.fonts,
@@ -1021,6 +1022,16 @@ pub(super) fn parse_styles(b: &[u8], theme: &XlsbTheme) -> Styles {
             true,
             &mut s.losses,
         );
+        let cost = crate::limits::retained_style_heap_bytes(Some(&style));
+        if cost > style_table_budget {
+            style.num_fmt = None;
+            if let Some(font) = style.font.as_mut() {
+                font.name = None;
+            }
+            add_style_loss(&mut s.losses, StyleLossKind::LimitExceeded, 1);
+        } else {
+            style_table_budget -= cost;
+        }
         resolved_style_xfs.push(style);
     }
     for xf in &raw_cell_xfs {
@@ -1028,7 +1039,7 @@ pub(super) fn parse_styles(b: &[u8], theme: &XlsbTheme) -> Styles {
         if xf.parent.is_some() && parent.is_none() {
             add_style_loss(&mut s.losses, StyleLossKind::MissingReference, 1);
         }
-        let style = raw_xf_style(
+        let mut style = raw_xf_style(
             xf,
             &s.custom,
             &s.fonts,
@@ -1038,6 +1049,16 @@ pub(super) fn parse_styles(b: &[u8], theme: &XlsbTheme) -> Styles {
             false,
             &mut s.losses,
         );
+        let cost = crate::limits::retained_style_heap_bytes(Some(&style));
+        if cost > style_table_budget {
+            style.num_fmt = None;
+            if let Some(font) = style.font.as_mut() {
+                font.name = None;
+            }
+            add_style_loss(&mut s.losses, StyleLossKind::LimitExceeded, 1);
+        } else {
+            style_table_budget -= cost;
+        }
         s.cell_styles.push(style);
     }
     let provenance = verified_xlsb_style_provenance(b, &s.fonts);
