@@ -105,8 +105,10 @@ pub(super) fn parse_table(xml: &str) -> Option<ParsedTable> {
             Ok(Event::Start(e)) | Ok(Event::Empty(e)) => match local(e.name().as_ref()) {
                 b"table" => {
                     range = attr(&e, b"ref").as_deref().and_then(parse_range);
-                    display_name = attr(&e, b"displayName");
-                    name = attr(&e, b"name");
+                    display_name = attr(&e, b"displayName")
+                        .map(|v| crate::limits::truncate_utf8(v, crate::limits::MAX_NAME_BYTES));
+                    name = attr(&e, b"name")
+                        .map(|v| crate::limits::truncate_utf8(v, crate::limits::MAX_NAME_BYTES));
                     application.header_row =
                         table_single_row_attr(&e, b"headerRowCount", true, &mut losses);
                     let totals_count =
@@ -117,7 +119,10 @@ pub(super) fn parse_table(xml: &str) -> Option<ParsedTable> {
                 b"tableColumn" => {
                     if let Some(n) = attr(&e, b"name") {
                         if columns.len() < MAX_TABLE_COLUMNS {
-                            columns.push(n);
+                            columns.push(crate::limits::truncate_utf8(
+                                n,
+                                crate::limits::MAX_NAME_BYTES,
+                            ));
                         } else {
                             add_differential_loss(&mut losses, StyleLossKind::LimitExceeded, 1);
                         }

@@ -2,8 +2,178 @@ use std::io::{Read, Seek};
 
 use crate::{Error, Result};
 
+pub(crate) const MAX_ZIP_ENTRIES: usize = 65_536;
+
+/// Pre-flight check on the ZIP End-Of-Central-Directory declared entry count
+/// before `ZipArchive::new` allocates central-directory state.
+pub(crate) fn check_zip_entry_budget(bytes: &[u8], max_entries: usize) -> Result<()> {
+    if let Some(count) = eocd_entry_count(bytes) {
+        if count > max_entries as u64 {
+            return Err(Error::Zip("ZIP package has too many entries"));
+        }
+    }
+    Ok(())
+}
+
+/// Hand-parse the ZIP EOCD (and ZIP64 EOCD when classic count is `0xFFFF`) to
+/// read the declared total entry count without allocating central-directory
+/// structures.
+pub(crate) fn eocd_entry_count(bytes: &[u8]) -> Option<u64> {
+    const EOCD_SIG: [u8; 4] = [0x50, 0x4B, 0x05, 0x06];
+    const EOCD_MIN: usize = 22;
+    if bytes.len() < EOCD_MIN {
+        return None;
+    }
+    let max_comment = 65_535usize;
+    let search_start = bytes.len().saturating_sub(EOCD_MIN + max_comment);
+    let window = &bytes[search_start..];
+    let sig_pos = window.windows(4).rposition(|w| w == EOCD_SIG)?;
+    let eocd_off = search_start + sig_pos;
+    if eocd_off + EOCD_MIN > bytes.len() {
+        return None;
+    }
+    let entries16 = u16::from_le_bytes([bytes[eocd_off + 10], bytes[eocd_off + 11]]) as u64;
+    if entries16 != 0xFFFF {
+        return Some(entries16);
+    }
+
+    const ZIP64_LOC_SIG: [u8; 4] = [0x50, 0x4B, 0x06, 0x07];
+    const ZIP64_LOC_LEN: usize = 20;
+    if eocd_off < ZIP64_LOC_LEN {
+        return None;
+    }
+    let loc_off = eocd_off - ZIP64_LOC_LEN;
+    if bytes.get(loc_off..loc_off + 4)? != ZIP64_LOC_SIG {
+        return None;
+    }
+    let zip64_eocd_off = u64::from_le_bytes(bytes.get(loc_off + 8..loc_off + 16)?.try_into().ok()?);
+    let zip64_eocd_off = usize::try_from(zip64_eocd_off).ok()?;
+
+    const ZIP64_EOCD_SIG: [u8; 4] = [0x50, 0x4B, 0x06, 0x06];
+    if zip64_eocd_off.checked_add(56)? > bytes.len() {
+        return None;
+    }
+    if bytes.get(zip64_eocd_off..zip64_eocd_off + 4)? != ZIP64_EOCD_SIG {
+        return None;
+    }
+    let entries64 = u64::from_le_bytes(
+        bytes
+            .get(zip64_eocd_off + 32..zip64_eocd_off + 40)?
+            .try_into()
+            .ok()?,
+    );
+    Some(entries64)
+}
+
+/// Result of a bounded ZIP part read against [`ZipInflateBudget`].
+pub(crate) enum PartRead {
+    Missing,
+    LimitExceeded,
+    Data(Vec<u8>),
+}
+
+/// Workbook-wide cumulative inflated-byte budget across all ZIP part reads.
+pub(crate) struct ZipInflateBudget {
+    remaining: u64,
+    failed_parts: Vec<usize>,
+}
+
+impl Default for ZipInflateBudget {
+    fn default() -> Self {
+        Self {
+            remaining: crate::limits::MAX_WORKBOOK_INFLATED_BYTES,
+            failed_parts: Vec::new(),
+        }
+    }
+}
+
+impl ZipInflateBudget {
+    fn is_failed(&self, idx: usize) -> bool {
+        self.failed_parts.binary_search(&idx).is_ok()
+    }
+
+    fn mark_failed(&mut self, idx: usize) {
+        if let Err(pos) = self.failed_parts.binary_search(&idx) {
+            self.failed_parts.insert(pos, idx);
+        }
+    }
+
+    pub(crate) fn read_bytes_raw<R: Read + Seek>(
+        &mut self,
+        zip: &mut zip::ZipArchive<R>,
+        idx: usize,
+        max_part: u64,
+    ) -> PartRead {
+        if self.is_failed(idx) {
+            return PartRead::Missing;
+        }
+        let cap = max_part.min(self.remaining);
+        if cap == 0 {
+            return PartRead::LimitExceeded;
+        }
+        let Ok(file) = zip.by_index(idx) else {
+            self.mark_failed(idx);
+            return PartRead::Missing;
+        };
+        if file.size() > cap {
+            return PartRead::LimitExceeded;
+        }
+        let mut out = Vec::new();
+        let res = file.take(cap.saturating_add(1)).read_to_end(&mut out);
+        // Always charge the bytes actually inflated, even if the read failed
+        // midway (e.g. CRC mismatch, truncated deflate stream, or oversize).
+        self.remaining = self.remaining.saturating_sub(out.len() as u64);
+        if res.is_err() {
+            self.mark_failed(idx);
+            return PartRead::Missing;
+        }
+        if (out.len() as u64) > cap {
+            self.mark_failed(idx);
+            return PartRead::LimitExceeded;
+        }
+        PartRead::Data(out)
+    }
+
+    #[cfg(any(feature = "xlsb", feature = "ods"))]
+    pub(crate) fn read_bytes<R: Read + Seek>(
+        &mut self,
+        zip: &mut zip::ZipArchive<R>,
+        idx: usize,
+        max_part: u64,
+    ) -> Option<Vec<u8>> {
+        match self.read_bytes_raw(zip, idx, max_part) {
+            PartRead::Data(data) => Some(data),
+            PartRead::Missing | PartRead::LimitExceeded => None,
+        }
+    }
+
+    pub(crate) fn read_string<R: Read + Seek>(
+        &mut self,
+        zip: &mut zip::ZipArchive<R>,
+        idx: usize,
+        max_part: u64,
+    ) -> Option<String> {
+        let bytes = match self.read_bytes_raw(zip, idx, max_part) {
+            PartRead::Data(data) => data,
+            PartRead::Missing | PartRead::LimitExceeded => return None,
+        };
+        match String::from_utf8(bytes) {
+            Ok(s) => Some(s),
+            Err(_) => {
+                self.mark_failed(idx);
+                None
+            }
+        }
+    }
+}
+
 pub(crate) fn validate_compression<R: Read + Seek>(zip: &mut zip::ZipArchive<R>) -> Result<()> {
-    validate_limits(zip, 256 << 20, 512 << 20, 65_536)?;
+    validate_limits(
+        zip,
+        256 << 20,
+        crate::limits::MAX_WORKBOOK_INFLATED_BYTES,
+        MAX_ZIP_ENTRIES,
+    )?;
     validate_methods(zip)
 }
 

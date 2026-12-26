@@ -21,14 +21,17 @@ use workbook::{
     read_short_string, read_xl_string, ParsedLbl, SheetBuiltinName,
 };
 use worksheet::{
-    apply_col_outline, apply_formula_definition, apply_row_outline, apply_sheet_page_setups,
-    apply_wsbool_outline, decode_cell, decode_string_cell, formula_context, parse_dv,
-    parse_formula_definition, parse_hlink, parse_mergecells, parse_note_obj_id, parse_note_sh,
-    parse_pane_freeze, parse_sheet_ext_tab_color, parse_txo_text, parse_window2,
-    retain_blank_cell_styles, FormulaDefinitions, PendingFormula, XlsPageSetup, XlsSheetDefaults,
+    apply_col_outline, apply_formula_definition_indexed, apply_row_outline,
+    apply_sheet_page_setups, apply_wsbool_outline, decode_cell_indexed, decode_string_cell,
+    formula_context, parse_dv, parse_formula_definition, parse_hlink, parse_mergecells,
+    parse_note_obj_id, parse_note_sh, parse_pane_freeze, parse_sheet_ext_tab_color, parse_txo_text,
+    parse_window2, retain_blank_cell_styles, FormulaDefinitions, PendingFormula,
+    StaticFormulaCache, XlsPageSetup, XlsSheetDefaults,
 };
 #[cfg(test)]
-use worksheet::{push_cell, retained_cell_cost, FormulaDefinition};
+use worksheet::{
+    apply_formula_definition, decode_cell, push_cell, retained_cell_cost, FormulaDefinition,
+};
 
 use crate::format::Formats;
 #[cfg(test)]
@@ -39,7 +42,9 @@ use crate::model::{
 use crate::model::{Comment, Sheet, SheetType, StyleFidelity};
 #[cfg(test)]
 use crate::rk_to_f64;
-use crate::{Error, Result, Workbook, MAX_TEXT_BYTES};
+#[cfg(test)]
+use crate::MAX_TEXT_BYTES;
+use crate::{Error, Result, Workbook};
 
 use encoding_rs::{
     Encoding, BIG5, EUC_KR, GBK, SHIFT_JIS, UTF_8, WINDOWS_1251, WINDOWS_1252, WINDOWS_1253,
@@ -122,6 +127,7 @@ const DEFAULT_XOR_PASSWORD: &[u8] = b"VelvetSweatshop";
 const MAX_HLINK_ANCHORS: usize = 4096;
 const MAX_DV_RANGES: usize = 8192;
 const MAX_XLS_STYLE_RECORDS: usize = 4096;
+#[cfg(test)]
 const MAX_XLS_RETAINED_STYLE_BYTES: usize = 64 << 20;
 // Valid BIFF8 FONT records are at most 78 bytes (31 UTF-16 code units); XF is
 // fixed at 20 bytes. Retain no hostile tail that the style decoder cannot use.
@@ -366,6 +372,7 @@ impl Workbook {
         let mut sheet_explicit_hidden_cols: Vec<BTreeSet<u16>> = Vec::new();
         let mut sheet_note_texts: Vec<HashMap<u16, String>> = Vec::new();
         let mut sheet_unkeyed_note_texts: Vec<VecDeque<String>> = Vec::new();
+        let mut sheet_formula_indices: Vec<HashMap<(u32, u16), usize>> = Vec::new();
         let mut pending_note_obj: Option<(usize, u16)> = None;
         let mut pending_sst: Option<Vec<&[u8]>> = None;
         let mut active_sheet = None;
@@ -377,16 +384,13 @@ impl Workbook {
         let mut cur_sheet: Option<usize> = None;
         let mut last_formula: Option<PendingFormula> = None;
         let mut formula_definitions = FormulaDefinitions::new();
+        let mut static_formula_cache = StaticFormulaCache::new();
         let mut formats = Formats::default();
         let mut xls_styles = XlsStyles::default();
         let mut palette = BIFF_DEFAULT_PALETTE;
-        // Per-workbook retained-cell budget (shared across sheets). The
-        // MAX_TEXT_BYTES ceiling also accounts for entry/Box storage so empty
-        // display formats cannot bypass the shared-string amplification bound.
-        let mut budget = MAX_TEXT_BYTES;
-        // Style cloning is independently bounded because repeated XF references
-        // can amplify font/format strings across many materialized cells.
-        let mut style_budget = MAX_XLS_RETAINED_STYLE_BYTES;
+        // Per-workbook retained-allocation and metadata budget shared across sheets.
+        let mut wb_budget = crate::limits::WorkbookBudget::new();
+        let mut total_external_names = 0usize;
 
         // Decode context: assume BIFF8 until the first global BOF says otherwise;
         // codepage defaults to cp1252 and is refined by the CODEPAGE record (or
@@ -396,21 +400,20 @@ impl Workbook {
             enc: force_codepage.map(resolve_encoding).unwrap_or(WINDOWS_1252),
         };
 
+        // Precompute the offset past the final non-zero byte once so trailing
+        // zero-padding checks after top-level substreams remain O(1).
+        let last_nonzero_end = wb
+            .iter()
+            .rposition(|&byte| byte != 0)
+            .map_or(0, |index| index + 1);
         let mut pos = 0usize;
         let mut saw_global_header = false;
         while pos < wb.len() {
             // Some producers declare the Workbook stream at the containing CFB
             // allocation size and leave an all-zero tail after the final EOF.
-            // A zero-length BIFF record is valid, so parsing that tail as records
-            // eventually leaves one to three bytes and incorrectly reports a
-            // truncated header.  Only accept padding after a balanced top-level
-            // substream; non-zero trailing bytes remain a hard error below.
-            if saw_global_header
-                && depth == 0
-                && wb
-                    .get(pos..)
-                    .is_some_and(|tail| tail.iter().all(|byte| *byte == 0))
-            {
+            // Only accept padding after a balanced top-level substream;
+            // non-zero trailing bytes remain a hard error below.
+            if saw_global_header && depth == 0 && pos >= last_nonzero_end {
                 pos = wb.len();
                 break;
             }
@@ -520,59 +523,92 @@ impl Workbook {
                     }
                 }
                 LBL => {
-                    if cur_sheet.is_none() {
+                    if cur_sheet.is_none()
+                        && formula_names.len() < crate::limits::MAX_WORKBOOK_DEFINED_NAMES
+                    {
                         if let Some(name) = parse_lbl_formula_name(data, ctx) {
-                            formula_names.push(name);
+                            formula_names.push(crate::limits::truncate_utf8(
+                                name,
+                                crate::limits::MAX_NAME_BYTES,
+                            ));
                         }
                         match parse_lbl(data, ctx) {
-                            Some(ParsedLbl::GlobalUser(name)) => raw_defined_names.push(name),
-                            Some(ParsedLbl::LocalUser { sheet_index, name }) => {
+                            Some(ParsedLbl::GlobalUser(name))
+                                if wb_budget.try_push_defined_name(name.name.len()) =>
+                            {
+                                raw_defined_names.push(name);
+                            }
+                            Some(ParsedLbl::LocalUser { sheet_index, name })
+                                if wb_budget.try_push_defined_name(name.name.len()) =>
+                            {
                                 raw_local_defined_names.push((sheet_index, name));
                             }
-                            Some(ParsedLbl::SheetBuiltin(name)) => sheet_builtin_names.push(name),
-                            None => {}
+                            Some(ParsedLbl::SheetBuiltin(name))
+                                if sheet_builtin_names.len()
+                                    < crate::limits::MAX_WORKBOOK_DEFINED_NAMES =>
+                            {
+                                sheet_builtin_names.push(name);
+                            }
+                            _ => {}
                         }
                     }
                 }
                 EXTERNSHEET => {
-                    if cur_sheet.is_none() {
-                        extern_sheets.extend(parse_extern_sheets(data));
+                    if cur_sheet.is_none() && extern_sheets.len() < 65_536 {
+                        let remaining = 65_536 - extern_sheets.len();
+                        extern_sheets.extend(parse_extern_sheets(data).into_iter().take(remaining));
                     }
                 }
                 SUPBOOK => {
-                    if cur_sheet.is_none() {
+                    if cur_sheet.is_none() && external_names.len() < 4_096 {
                         external_names.push(Vec::new());
                         current_supbook = Some(external_names.len() - 1);
+                    } else if cur_sheet.is_none() {
+                        current_supbook = None;
                     }
                 }
                 EXTERNNAME => {
-                    if cur_sheet.is_none() {
+                    if cur_sheet.is_none() && total_external_names < 65_536 {
                         if let (Some(supbook), Some(name)) =
                             (current_supbook, parse_extern_name(data, ctx))
                         {
-                            external_names[supbook].push(name);
+                            external_names[supbook].push(crate::limits::truncate_utf8(
+                                name,
+                                crate::limits::MAX_NAME_BYTES,
+                            ));
+                            total_external_names += 1;
                         }
                     }
                 }
                 BOUNDSHEET => {
-                    let (name, sheet_type, hidden, very_hidden) = parse_boundsheet(data, ctx);
-                    formula_sheet_names.push(name.clone());
-                    sheets.push(Sheet {
-                        name,
-                        is_worksheet: sheet_type == SheetType::WorkSheet,
-                        sheet_type: Some(sheet_type),
-                        style_fidelity: StyleFidelity::Partial,
-                        cells: Vec::new(),
-                        hidden,
-                        very_hidden,
-                        ..Default::default()
-                    });
-                    frozen_views.push(false);
-                    sheet_page_setups.push(XlsPageSetup::default());
-                    sheet_defaults.push(XlsSheetDefaults::default());
-                    sheet_explicit_hidden_cols.push(BTreeSet::new());
-                    sheet_note_texts.push(HashMap::new());
-                    sheet_unkeyed_note_texts.push(VecDeque::new());
+                    // [MS-XLS] 2.4.28 BoundSheet8 lives in the workbook globals
+                    // substream and requires lbPlyPos(4)+hsState(1)+dt(1)+cch(1).
+                    if cur_sheet.is_none() && depth == 1 && data.len() >= 7 {
+                        if sheets.len() >= crate::limits::MAX_SHEETS {
+                            return Err(Error::Biff("workbook has too many sheets"));
+                        }
+                        let (name, sheet_type, hidden, very_hidden) = parse_boundsheet(data, ctx);
+                        let name =
+                            crate::limits::truncate_utf8(name, crate::limits::MAX_NAME_BYTES);
+                        formula_sheet_names.push(name.clone());
+                        sheets.push(Sheet {
+                            name,
+                            is_worksheet: sheet_type == SheetType::WorkSheet,
+                            sheet_type: Some(sheet_type),
+                            style_fidelity: StyleFidelity::Partial,
+                            cells: Vec::new(),
+                            hidden,
+                            very_hidden,
+                            ..Default::default()
+                        });
+                        frozen_views.push(false);
+                        sheet_page_setups.push(XlsPageSetup::default());
+                        sheet_defaults.push(XlsSheetDefaults::default());
+                        sheet_explicit_hidden_cols.push(BTreeSet::new());
+                        sheet_note_texts.push(HashMap::new());
+                        sheet_unkeyed_note_texts.push(VecDeque::new());
+                        sheet_formula_indices.push(HashMap::new());
+                    }
                 }
                 SST => pending_sst = Some(vec![data]),
                 CONTINUE => {
@@ -588,7 +624,8 @@ impl Workbook {
                     if depth == 0 && cur_sheet.is_none() {
                         xls_styles.compile(ctx, &formats, &palette);
                         for sheet in &mut sheets {
-                            sheet.default_format = xls_styles.default_style(&mut style_budget);
+                            sheet.default_format =
+                                xls_styles.default_style(&mut wb_budget.style_remaining);
                         }
                     }
                 }
@@ -599,7 +636,12 @@ impl Workbook {
                     if depth == 1 {
                         if let Some(si) = cur_sheet {
                             if si < sheets.len() {
-                                sheets[si].read_merges.extend(parse_mergecells(data));
+                                for range in parse_mergecells(data) {
+                                    if !wb_budget.try_push_merge(sheets[si].read_merges.len()) {
+                                        break;
+                                    }
+                                    sheets[si].read_merges.push(range);
+                                }
                             }
                         }
                     }
@@ -608,7 +650,9 @@ impl Workbook {
                     if depth == 1 {
                         if let Some(si) = cur_sheet {
                             if si < sheets.len() {
-                                sheets[si].read_hyperlinks.extend(parse_hlink(data));
+                                sheets[si]
+                                    .read_hyperlinks
+                                    .extend(parse_hlink(data, &mut wb_budget));
                             }
                         }
                     }
@@ -617,7 +661,11 @@ impl Workbook {
                     if depth == 1 {
                         if let Some(si) = cur_sheet {
                             if si < sheets.len() {
-                                sheets[si].data_validations.extend(parse_dv(data, ctx));
+                                sheets[si].data_validations.extend(parse_dv(
+                                    data,
+                                    ctx,
+                                    &mut wb_budget,
+                                ));
                             }
                         }
                     }
@@ -646,7 +694,10 @@ impl Workbook {
                     }
                     if depth == 1 {
                         if let Some(si) = cur_sheet {
-                            if si < sheets.len() {
+                            if si < sheets.len()
+                                && sheet_note_texts[si].len() + sheet_unkeyed_note_texts[si].len()
+                                    < crate::limits::MAX_WORKBOOK_COMMENTS
+                            {
                                 let keyed_note_id = match pending_note_obj.take() {
                                     Some((obj_si, id)) if obj_si == si => Some(id),
                                     stale => {
@@ -654,8 +705,9 @@ impl Workbook {
                                         None
                                     }
                                 };
-                                if let Some(text) = parse_txo_text(&chunks, &mut budget)
-                                    .filter(|text| !text.is_empty())
+                                if let Some(text) =
+                                    parse_txo_text(&chunks, &mut wb_budget.text_remaining)
+                                        .filter(|text| !text.is_empty())
                                 {
                                     match keyed_note_id {
                                         Some(id) => {
@@ -679,12 +731,16 @@ impl Workbook {
                                         .remove(&note.id_obj)
                                         .or_else(|| sheet_unkeyed_note_texts[si].pop_front());
                                     if let Some(text) = text.filter(|text| !text.is_empty()) {
-                                        sheets[si].comments.push(Comment {
+                                        let comment = Comment {
                                             row: note.row,
                                             col: note.col,
                                             text,
                                             author: note.author,
-                                        });
+                                        };
+                                        let cost = crate::limits::comment_cost(&comment);
+                                        if wb_budget.try_push_comment(cost) {
+                                            sheets[si].comments.push(comment);
+                                        }
                                     }
                                 }
                             }
@@ -728,7 +784,7 @@ impl Workbook {
                                     &mut sheets[si],
                                     &mut sheet_defaults[si].explicit_visible_rows,
                                     &xls_styles,
-                                    &mut style_budget,
+                                    &mut wb_budget.style_remaining,
                                     ctx.biff8,
                                 );
                             }
@@ -744,7 +800,7 @@ impl Workbook {
                                     &mut sheets[si],
                                     &mut sheet_explicit_hidden_cols[si],
                                     &xls_styles,
-                                    &mut style_budget,
+                                    &mut wb_budget.style_remaining,
                                 );
                             }
                         }
@@ -805,13 +861,18 @@ impl Workbook {
                         if let Some(si) = cur_sheet.filter(|si| *si < sheets.len()) {
                             if let Some(definition) = parse_formula_definition(typ, data) {
                                 let key = (si, definition.anchor.0, definition.anchor.1);
-                                formula_definitions.insert(key, definition.clone());
-                                apply_formula_definition(
+                                if formula_definitions.len() < 65_536 {
+                                    formula_definitions.insert(key, definition.clone());
+                                }
+                                apply_formula_definition_indexed(
                                     si,
                                     &definition,
                                     &mut sheets[si].cells,
+                                    Some(&sheet_formula_indices[si]),
+                                    &mut static_formula_cache,
                                     &mut last_formula,
-                                    &mut budget,
+                                    &mut wb_budget.text_remaining,
+                                    &mut wb_budget.formula_work_remaining,
                                     ctx,
                                     &formula_sheet_names,
                                     &extern_sheets,
@@ -830,7 +891,7 @@ impl Workbook {
                                 data,
                                 &mut sheets[si].blank_styles,
                                 &xls_styles,
-                                &mut style_budget,
+                                &mut wb_budget.style_remaining,
                             );
                         }
                     }
@@ -867,10 +928,10 @@ impl Workbook {
                                     &mut sheet.rich,
                                     &mut last_formula,
                                     ctx,
-                                    &mut budget,
+                                    &mut wb_budget.text_remaining,
                                     &formats,
                                     &xls_styles,
-                                    &mut style_budget,
+                                    &mut wb_budget.style_remaining,
                                 );
                             }
                         }
@@ -885,23 +946,26 @@ impl Workbook {
                     if depth == 1 {
                         if let Some(si) = cur_sheet {
                             if si < sheets.len() {
-                                decode_cell(
+                                decode_cell_indexed(
                                     typ,
                                     data,
                                     &sst_strings,
                                     si,
                                     &mut sheets[si].cells,
+                                    &mut sheet_formula_indices[si],
                                     &mut last_formula,
                                     &formats,
-                                    &mut budget,
+                                    &mut wb_budget.text_remaining,
+                                    &mut wb_budget.formula_work_remaining,
                                     &xls_styles,
-                                    &mut style_budget,
+                                    &mut wb_budget.style_remaining,
                                     &formula_sheet_names,
                                     &extern_sheets,
                                     &external_names,
                                     &formula_names,
                                     ctx,
                                     &formula_definitions,
+                                    &static_formula_cache,
                                 );
                             }
                         }
@@ -923,28 +987,11 @@ impl Workbook {
         }
         apply_sheet_page_setups(&mut sheets, sheet_page_setups);
         apply_sheet_builtin_names(&mut sheets, sheet_builtin_names);
-        defined_names.extend(raw_defined_names.into_iter().map(|name| {
-            let context = formula_context(
-                ctx,
-                0,
-                0,
-                &formula_sheet_names,
-                &extern_sheets,
-                &external_names,
-                &formula_names,
-            );
-            let context = crate::ptg::Context {
-                name_formula: true,
-                ..context
-            };
-            let refers_to =
-                crate::ptg::decompile_parsed_with_context(&name.rgce, &name.rgb_extra, &context);
-            (name.name, refers_to)
-        }));
-        let local_defined_names = raw_local_defined_names
-            .into_iter()
-            .filter_map(|(sheet_index, name)| {
-                let sheet = formula_sheet_names.get(sheet_index)?.clone();
+        if wb_budget.formula_work_remaining == 0 {
+            wb_budget.mark_truncated();
+        }
+        for name in raw_defined_names {
+            let refers_to = if wb_budget.formula_work_remaining > 0 {
                 let context = formula_context(
                     ctx,
                     0,
@@ -958,11 +1005,55 @@ impl Workbook {
                     name_formula: true,
                     ..context
                 };
-                let refers_to = crate::ptg::decompile_parsed_with_context(
-                    &name.rgce,
-                    &name.rgb_extra,
-                    &context,
-                );
+                let (s, _, work_bytes) =
+                    crate::ptg::decompile_parsed_with_meta(&name.rgce, &name.rgb_extra, &context);
+                let work_cost = work_bytes.max(name.rgce.len()).max(16);
+                if wb_budget.charge_formula_work(work_cost) && wb_budget.charge_metadata(s.len()) {
+                    s
+                } else {
+                    wb_budget.mark_truncated();
+                    String::new()
+                }
+            } else {
+                String::new()
+            };
+            defined_names.push((name.name, refers_to));
+        }
+        let local_defined_names = raw_local_defined_names
+            .into_iter()
+            .filter_map(|(sheet_index, name)| {
+                let sheet = formula_sheet_names.get(sheet_index)?.clone();
+                let refers_to = if wb_budget.formula_work_remaining > 0 {
+                    let context = formula_context(
+                        ctx,
+                        0,
+                        0,
+                        &formula_sheet_names,
+                        &extern_sheets,
+                        &external_names,
+                        &formula_names,
+                    );
+                    let context = crate::ptg::Context {
+                        name_formula: true,
+                        ..context
+                    };
+                    let (s, _, work_bytes) = crate::ptg::decompile_parsed_with_meta(
+                        &name.rgce,
+                        &name.rgb_extra,
+                        &context,
+                    );
+                    let work_cost = work_bytes.max(name.rgce.len()).max(16);
+                    if wb_budget.charge_formula_work(work_cost)
+                        && wb_budget.charge_metadata(s.len())
+                    {
+                        s
+                    } else {
+                        wb_budget.mark_truncated();
+                        String::new()
+                    }
+                } else {
+                    String::new()
+                };
                 Some(crate::LocalDefinedName {
                     sheet,
                     name: name.name,
@@ -978,7 +1069,7 @@ impl Workbook {
             date1904: formats.date1904(),
             active_sheet: active_sheet.or(selected_sheet_fallback).unwrap_or_default(),
             protect_structure,
-            text_truncated: budget == 0,
+            text_truncated: wb_budget.is_text_truncated(),
             container_parse_mode,
             ..Default::default()
         })

@@ -1,3 +1,5 @@
+use std::rc::Rc;
+
 use quick_xml::events::BytesStart;
 
 use super::super::refs::{parse_range, SheetRange};
@@ -40,7 +42,7 @@ enum PendingCfKind {
 
 #[derive(Debug)]
 pub(super) struct PendingCfRule {
-    pub(super) ranges: Vec<SheetRange>,
+    pub(super) ranges: Rc<[SheetRange]>,
     kind: PendingCfKind,
     pub(super) formulas: Vec<String>,
     pub(super) colors: Vec<Color>,
@@ -148,7 +150,7 @@ fn conditional_compatibility_fill(metadata: &ConditionalFormatMetadata) -> Color
 
 pub(super) fn parse_conditional_rule(
     e: &quick_xml::events::BytesStart<'_>,
-    ranges: &[SheetRange],
+    ranges: &Rc<[SheetRange]>,
     styles: &Styles,
 ) -> Option<PendingCfRule> {
     if ranges.is_empty() {
@@ -193,7 +195,7 @@ pub(super) fn parse_conditional_rule(
         _ => return None,
     };
     Some(PendingCfRule {
-        ranges: ranges.to_vec(),
+        ranges: Rc::clone(ranges),
         kind,
         formulas: Vec::new(),
         colors: Vec::new(),
@@ -204,6 +206,7 @@ pub(super) fn parse_conditional_rule(
 pub(super) fn push_current_conditional_format(
     parsed: &mut ParsedSheet,
     current: Option<PendingCfRule>,
+    wb_budget: &mut crate::limits::WorkbookBudget,
 ) {
     let Some(current) = current else {
         return;
@@ -211,7 +214,15 @@ pub(super) fn push_current_conditional_format(
     let Some(rule) = current.build_rule() else {
         return;
     };
-    for sqref in current.ranges.into_iter().take(1 << 16) {
+    let probe = CondFormat {
+        sqref: (0, 0, 0, 0),
+        rule: rule.clone(),
+    };
+    let cost = crate::limits::cond_format_cost(&probe);
+    for &sqref in current.ranges.iter().take(1 << 16) {
+        if !wb_budget.try_push_cond_format(cost) {
+            break;
+        }
         parsed.cond_formats.push(CondFormat {
             sqref,
             rule: rule.clone(),
@@ -224,6 +235,7 @@ pub(super) fn parse_data_validation(e: &BytesStart<'_>) -> Option<ParsedDataVali
     let ranges: Vec<_> = attr(e, b"sqref")?
         .split_whitespace()
         .filter_map(parse_range)
+        .take(1 << 16)
         .collect();
     let (&sqref, rest) = ranges.split_first()?;
     let kind = attr(e, b"type").as_deref().and_then(parse_dv_kind)?;
@@ -243,13 +255,20 @@ pub(super) fn parse_data_validation(e: &BytesStart<'_>) -> Option<ParsedDataVali
         .as_deref()
         .map(attr_true)
         .unwrap_or(false);
+    let cap = crate::limits::MAX_DV_STRING_BYTES;
     let prompt = match (attr(e, b"promptTitle"), attr(e, b"prompt")) {
         (None, None) => None,
-        (title, message) => Some((title.unwrap_or_default(), message.unwrap_or_default())),
+        (title, message) => Some((
+            crate::limits::truncate_utf8(title.unwrap_or_default(), cap),
+            crate::limits::truncate_utf8(message.unwrap_or_default(), cap),
+        )),
     };
     let error = match (attr(e, b"errorTitle"), attr(e, b"error")) {
         (None, None) => None,
-        (title, message) => Some((title.unwrap_or_default(), message.unwrap_or_default())),
+        (title, message) => Some((
+            crate::limits::truncate_utf8(title.unwrap_or_default(), cap),
+            crate::limits::truncate_utf8(message.unwrap_or_default(), cap),
+        )),
     };
     Some((
         DataValidation {
@@ -272,6 +291,7 @@ pub(super) fn push_current_data_validation(
     parsed: &mut ParsedSheet,
     current: Option<DataValidation>,
     extra_ranges: &mut Vec<SheetRange>,
+    wb_budget: &mut crate::limits::WorkbookBudget,
 ) {
     let Some(mut dv) = current else {
         extra_ranges.clear();
@@ -281,11 +301,22 @@ pub(super) fn push_current_data_validation(
         extra_ranges.clear();
         return;
     }
-    if dv.formula2.as_deref() == Some("") {
-        dv.formula2 = None;
+    let cap = crate::limits::MAX_DV_STRING_BYTES;
+    dv.formula1 = crate::limits::truncate_utf8(dv.formula1, cap);
+    dv.formula2 = dv
+        .formula2
+        .filter(|s| !s.is_empty())
+        .map(|s| crate::limits::truncate_utf8(s, cap));
+    let cost = crate::limits::data_validation_cost(&dv);
+    if !wb_budget.try_push_data_validation(cost) {
+        extra_ranges.clear();
+        return;
     }
     parsed.data_validations.push(dv.clone());
     for sqref in extra_ranges.drain(..) {
+        if !wb_budget.try_push_data_validation(cost) {
+            break;
+        }
         let mut clone = dv.clone();
         clone.sqref = sqref;
         parsed.data_validations.push(clone);

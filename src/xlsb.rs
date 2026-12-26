@@ -16,18 +16,25 @@ mod drawing;
 mod style;
 mod workbook;
 
-use cell::{apply_brt_formula_definition, decode_cell, parse_brt_formula_definition};
-use drawing::read_sheet_drawings;
 #[cfg(test)]
-use drawing::{drawing_relationship_target, parse_xlsb_drawing_refs, XlsbDrawingKind};
+use cell::decode_cell;
+use cell::{
+    apply_brt_formula_definition_indexed, decode_cell_bounded, parse_brt_formula_definition,
+};
+use drawing::read_sheet_drawings_bounded;
+#[cfg(test)]
+use drawing::{
+    drawing_relationship_target, parse_xlsb_drawing_refs, read_sheet_drawings, XlsbDrawingKind,
+};
 use style::{add_style_loss, parse_styles, parse_xlsb_theme, Styles, XlsbTheme};
 #[cfg(test)]
 use style::{built_in_xlsb_num_fmt, verified_xlsb_collection_count};
+use workbook::{apply_xlsb_sheet_builtin_names, nullable_wide, parse_workbook_bounded};
 #[cfg(test)]
-use workbook::parse_brt_extern_sheets;
-use workbook::{apply_xlsb_sheet_builtin_names, nullable_wide, parse_workbook};
+use workbook::{parse_brt_extern_sheets, parse_workbook};
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+#[cfg(test)]
 use std::io::Read;
 
 use crate::error::{Error, Result};
@@ -128,8 +135,10 @@ const MAX_XLSB_COL_INDEX: u32 = 16_383;
 const MAX_XLSB_ROW_INDEX: u32 = 1_048_575;
 const MAX_XLSB_ROW_HEIGHT_TWIPS: u16 = 8_192;
 const XLSB_APPLICATION_DEFAULT_COL_WIDTH_256: u32 = 8 * 256 + 128;
-const MAX_XLSB_SUPPORTING_LINKS: usize = 1 << 20;
-const MAX_XLSB_EXTERNAL_NAMES: usize = 1 << 20;
+const MAX_XLSB_SUPPORTING_LINKS: usize = 4_096;
+const MAX_XLSB_EXTERNAL_NAMES: usize = 65_536;
+const MAX_XLSB_EXTERNAL_NAME_BYTES: usize = 16 << 20;
+const MAX_XLSB_FORMULA_DEFS: usize = 65_536;
 const MAX_XLSB_STYLE_RECORDS: usize = 65_536;
 // [MS-XLSB] §2.4.89 caps BrtBeginFonts.cfonts at 0xFFD3.
 const MAX_XLSB_FONT_RECORDS: usize = 0xFFD3;
@@ -221,11 +230,15 @@ fn wide_string(b: &[u8], o: usize) -> Option<(String, usize)> {
 
 /// Detect `.xlsb` by the presence of `xl/workbook.bin` in the ZIP.
 pub(crate) fn is_xlsb(bytes: &[u8]) -> bool {
+    if crate::ziputil::check_zip_entry_budget(bytes, crate::ziputil::MAX_ZIP_ENTRIES).is_err() {
+        return false;
+    }
     zip::ZipArchive::new(std::io::Cursor::new(bytes))
         .map(|mut z| part_index(&mut z, "xl/workbook.bin").is_some())
         .unwrap_or(false)
 }
 
+#[cfg(test)]
 fn part(zip: &mut zip::ZipArchive<std::io::Cursor<&[u8]>>, name: &str) -> Option<Vec<u8>> {
     const MAX_PART: u64 = 256 << 20;
     let idx = part_index(zip, name)?;
@@ -233,6 +246,16 @@ fn part(zip: &mut zip::ZipArchive<std::io::Cursor<&[u8]>>, name: &str) -> Option
     let mut v = Vec::new();
     f.take(MAX_PART).read_to_end(&mut v).ok()?;
     Some(v)
+}
+
+fn part_with_budget(
+    zip: &mut zip::ZipArchive<std::io::Cursor<&[u8]>>,
+    name: &str,
+    inflate_budget: &mut crate::ziputil::ZipInflateBudget,
+) -> Option<Vec<u8>> {
+    const MAX_PART: u64 = 256 << 20;
+    let idx = part_index(zip, name)?;
+    inflate_budget.read_bytes(zip, idx, MAX_PART)
 }
 
 fn part_index(zip: &mut zip::ZipArchive<std::io::Cursor<&[u8]>>, name: &str) -> Option<usize> {
@@ -270,43 +293,54 @@ fn canonical_part_name(name: &str) -> String {
 }
 
 pub(crate) fn open(bytes: &[u8]) -> Result<Workbook> {
+    crate::ziputil::check_zip_entry_budget(bytes, crate::ziputil::MAX_ZIP_ENTRIES)?;
     let mut zip = zip::ZipArchive::new(std::io::Cursor::new(bytes))
         .map_err(|_| Error::Zip("not a valid .xlsb ZIP container"))?;
     crate::ziputil::validate_compression(&mut zip)?;
 
-    let shared = part(&mut zip, "xl/sharedStrings.bin")
+    let mut inflate_budget = crate::ziputil::ZipInflateBudget::default();
+    let mut wb_budget = crate::limits::WorkbookBudget::new();
+
+    let shared = part_with_budget(&mut zip, "xl/sharedStrings.bin", &mut inflate_budget)
         .map(|b| parse_shared_strings(&b))
         .unwrap_or_default();
-    let workbook_rels_xml =
-        crate::xlsx::part_str(&mut zip, "xl/_rels/workbook.bin.rels").unwrap_or_default();
+    let workbook_rels_xml = crate::xlsx::part_str_with_budget(
+        &mut zip,
+        "xl/_rels/workbook.bin.rels",
+        &mut inflate_budget,
+    )
+    .unwrap_or_default();
     let workbook_relationships = crate::xlsx::parse_ooxml_relationships(&workbook_rels_xml);
     let theme = match crate::xlsx::unique_internal_relationship_target(&workbook_rels_xml, "theme")
     {
         crate::xlsx::RelationshipTarget::Missing => {
-            crate::xlsx::part_str(&mut zip, "xl/theme/theme1.xml")
+            crate::xlsx::part_str_with_budget(&mut zip, "xl/theme/theme1.xml", &mut inflate_budget)
                 .map(|xml| parse_xlsb_theme(&xml))
                 .unwrap_or_default()
         }
         crate::xlsx::RelationshipTarget::Internal(target) => {
             let path = normalize_part_target("xl/workbook.bin", &target);
-            crate::xlsx::part_str(&mut zip, &path)
+            crate::xlsx::part_str_with_budget(&mut zip, &path, &mut inflate_budget)
                 .map(|xml| parse_xlsb_theme(&xml))
                 .unwrap_or_else(XlsbTheme::invalid)
         }
         crate::xlsx::RelationshipTarget::Invalid => XlsbTheme::invalid(),
     };
-    let styles = part(&mut zip, "xl/styles.bin")
+    let styles = part_with_budget(&mut zip, "xl/styles.bin", &mut inflate_budget)
         .map(|b| parse_styles(&b, &theme))
         .unwrap_or_default();
-    let properties = crate::xlsx::parse_doc_properties(
-        crate::xlsx::part_str(&mut zip, "docProps/core.xml").as_deref(),
-        crate::xlsx::part_str(&mut zip, "docProps/app.xml").as_deref(),
-    );
-    let workbook_bin = part(&mut zip, "xl/workbook.bin").ok_or(Error::MissingWorkbook)?;
+    let core_xml =
+        crate::xlsx::part_str_with_budget(&mut zip, "docProps/core.xml", &mut inflate_budget);
+    let app_xml =
+        crate::xlsx::part_str_with_budget(&mut zip, "docProps/app.xml", &mut inflate_budget);
+    let properties = crate::xlsx::parse_doc_properties(core_xml.as_deref(), app_xml.as_deref());
+    let workbook_bin = part_with_budget(&mut zip, "xl/workbook.bin", &mut inflate_budget)
+        .ok_or(Error::MissingWorkbook)?;
     let external_names = load_external_defined_names(
         &mut zip,
         &workbook_bin,
         workbook_relationships.as_deref().unwrap_or(&[]),
+        &mut inflate_budget,
     );
     let (
         names,
@@ -318,12 +352,15 @@ pub(crate) fn open(bytes: &[u8]) -> Result<Workbook> {
         extern_sheets,
         formula_names,
         local_defined_names,
-    ) = parse_workbook(&workbook_bin, &external_names);
+    ) = parse_workbook_bounded(&workbook_bin, &external_names, &mut wb_budget);
+    if names.len() > crate::limits::MAX_SHEETS {
+        return Err(Error::Zip("workbook has too many sheets"));
+    }
     let formula_sheet_names: Vec<String> = names.iter().map(|(name, _, _)| name.clone()).collect();
 
-    let mut budget = crate::MAX_TEXT_BYTES;
     let mut chart_budget = crate::xlsx::ChartImportBudget::default();
-    let mut sheets = Vec::with_capacity(names.len().min(1 << 16));
+    let mut seen_sheet_parts = HashSet::new();
+    let mut sheets = Vec::with_capacity(names.len().min(crate::limits::MAX_SHEETS));
     let mut selected_sheet_fallback = None;
     for (sheet_index, (name, rid, hs_state)) in names.into_iter().enumerate() {
         let relationship = workbook_relationships.as_deref().and_then(|relationships| {
@@ -353,8 +390,19 @@ pub(crate) fn open(bytes: &[u8]) -> Result<Workbook> {
                 xlsb_sheet_type(&rid, hs_state, relationship.rel_type.as_deref())
             });
         let is_worksheet = sheet_type == SheetType::WorkSheet;
+        if is_worksheet && !path.is_empty() {
+            let canonical = canonical_part_name(&path).to_ascii_lowercase();
+            if !seen_sheet_parts.insert(canonical) {
+                return Err(Error::Zip("duplicate worksheet part reference"));
+            }
+        }
         let sheet_rels_xml = if is_worksheet {
-            crate::xlsx::part_str(&mut zip, &sheet_rels_path(&path)).unwrap_or_default()
+            crate::xlsx::part_str_with_budget(
+                &mut zip,
+                &sheet_rels_path(&path),
+                &mut inflate_budget,
+            )
+            .unwrap_or_default()
         } else {
             String::new()
         };
@@ -364,20 +412,26 @@ pub(crate) fn open(bytes: &[u8]) -> Result<Workbook> {
             Vec::new()
         };
         let comments = if is_worksheet {
-            parse_sheet_comments(&mut zip, &path, &sheet_rels_xml)
+            parse_sheet_comments(
+                &mut zip,
+                &path,
+                &sheet_rels_xml,
+                &mut wb_budget,
+                &mut inflate_budget,
+            )
         } else {
             Vec::new()
         };
         let (cells, merges, read_hyperlinks, mut metadata) = if is_worksheet {
-            part(&mut zip, &path)
+            part_with_budget(&mut zip, &path, &mut inflate_budget)
                 .map(|b| {
-                    parse_sheet(
+                    parse_sheet_bounded(
                         &b,
                         &shared,
                         &styles,
                         date1904,
                         &sheet_rels,
-                        &mut budget,
+                        &mut wb_budget,
                         &formula_sheet_names,
                         &extern_sheets,
                         &external_names,
@@ -397,12 +451,27 @@ pub(crate) fn open(bytes: &[u8]) -> Result<Workbook> {
             selected_sheet_fallback = Some(sheet_index);
         }
         let tables = if is_worksheet {
-            parse_sheet_tables(&mut zip, &path, &sheet_rels_xml, &metadata.table_rel_ids)
+            parse_sheet_tables(
+                &mut zip,
+                &path,
+                &sheet_rels_xml,
+                &metadata.table_rel_ids,
+                &mut wb_budget,
+                &mut inflate_budget,
+            )
         } else {
             Vec::new()
         };
         let (images, charts, drawing_metadata, drawing_losses) = if is_worksheet {
-            read_sheet_drawings(&mut zip, &path, &sheet_rels_xml, &theme, &mut chart_budget)
+            read_sheet_drawings_bounded(
+                &mut zip,
+                &path,
+                &sheet_rels_xml,
+                &theme,
+                &mut chart_budget,
+                &mut wb_budget,
+                &mut inflate_budget,
+            )
         } else {
             (Vec::new(), Vec::new(), Vec::new(), Vec::new())
         };
@@ -528,7 +597,7 @@ pub(crate) fn open(bytes: &[u8]) -> Result<Workbook> {
         local_defined_names,
         date1904,
         active_sheet: active_sheet.or(selected_sheet_fallback).unwrap_or_default(),
-        text_truncated: budget == 0,
+        text_truncated: wb_budget.is_text_truncated(),
         container_parse_mode: crate::ContainerParseMode::Primary,
         protect_structure,
         ..Default::default()
@@ -585,7 +654,11 @@ fn load_external_defined_names(
     zip: &mut zip::ZipArchive<std::io::Cursor<&[u8]>>,
     workbook: &[u8],
     relationships: &[crate::xlsx::OoxmlRelationship],
+    inflate_budget: &mut crate::ziputil::ZipInflateBudget,
 ) -> Vec<Vec<String>> {
+    let mut cache: HashMap<String, Vec<String>> = HashMap::new();
+    let mut total_names = 0usize;
+    let mut total_bytes = 0usize;
     parse_supporting_link_rel_ids(workbook)
         .into_iter()
         .map(|rel_id| {
@@ -606,9 +679,28 @@ fn load_external_defined_names(
             ) else {
                 return Vec::new();
             };
-            part(zip, &path)
-                .map(|bytes| parse_external_defined_names(&bytes))
-                .unwrap_or_default()
+            let key = canonical_part_name(&path).to_ascii_lowercase();
+            let parsed = if let Some(cached) = cache.get(&key) {
+                cached
+            } else {
+                let list = part_with_budget(zip, &path, inflate_budget)
+                    .map(|bytes| parse_external_defined_names(&bytes))
+                    .unwrap_or_default();
+                cache.entry(key).or_insert(list)
+            };
+            let mut out = Vec::new();
+            for name in parsed {
+                let cost = name.len().saturating_add(std::mem::size_of::<String>());
+                if total_names >= MAX_XLSB_EXTERNAL_NAMES
+                    || total_bytes.saturating_add(cost) > MAX_XLSB_EXTERNAL_NAME_BYTES
+                {
+                    break;
+                }
+                total_names += 1;
+                total_bytes += cost;
+                out.push(name.clone());
+            }
+            out
         })
         .collect()
 }
@@ -652,7 +744,9 @@ fn parse_external_defined_names(b: &[u8]) -> Vec<String> {
             BRT_BEGIN_SUP_BOOK => in_supbook = u16le(payload, 0).is_some(),
             BRT_SUP_NAME_START if in_supbook => names.push(
                 wide_string(payload, 0)
-                    .map(|(name, _)| name)
+                    .map(|(name, _)| {
+                        crate::limits::truncate_utf8(name, crate::limits::MAX_NAME_BYTES)
+                    })
                     .unwrap_or_default(),
             ),
             BRT_END_SUP_BOOK => in_supbook = false,
@@ -693,37 +787,46 @@ fn parse_shared_string(p: &[u8]) -> SharedString {
         };
     };
     let available = p.len().saturating_sub(count_offset + 4) / 6;
-    let mut starts = Vec::with_capacity(count.min(available));
-    for index in 0..count.min(available) {
+    let take = count.min(available);
+    let mut starts = Vec::with_capacity(take.min(crate::limits::MAX_RICH_RUNS_PER_CELL));
+    for index in 0..take {
         if let Some(start) = u32le(p, count_offset + 4 + index * 6) {
             starts.push(start as usize);
         }
     }
     starts.sort_unstable();
     starts.dedup();
+    starts.truncate(crate::limits::MAX_RICH_RUNS_PER_CELL);
 
-    let text_units = text.encode_utf16().count();
     let mut runs = Vec::with_capacity(starts.len());
+    let mut chars = text.char_indices().peekable();
+    let mut unit = 0usize;
     for (index, start) in starts.iter().copied().enumerate() {
-        if start >= text_units {
-            continue;
+        while let Some(&(_, ch)) = chars.peek() {
+            if unit >= start {
+                break;
+            }
+            unit += ch.len_utf16();
+            chars.next();
         }
-        let end = starts
-            .get(index + 1)
-            .copied()
-            .unwrap_or(text_units)
-            .min(text_units);
-        if start < end {
-            let mut unit = 0usize;
-            let fragment = text
-                .chars()
-                .filter(|ch| {
-                    let position = unit;
-                    unit += ch.len_utf16();
-                    position >= start && position < end
-                })
-                .collect::<String>();
-            runs.push(crate::TextRun::new(fragment, crate::Font::default()));
+        let Some(&(byte_start, _)) = chars.peek() else {
+            break;
+        };
+        let end = starts.get(index + 1).copied().unwrap_or(usize::MAX);
+        let mut byte_end = byte_start;
+        while let Some(&(pos, ch)) = chars.peek() {
+            if unit >= end {
+                break;
+            }
+            unit += ch.len_utf16();
+            byte_end = pos + ch.len_utf8();
+            chars.next();
+        }
+        if byte_start < byte_end {
+            runs.push(crate::TextRun::new(
+                text[byte_start..byte_end].to_string(),
+                crate::Font::default(),
+            ));
         }
     }
     SharedString { text, runs }
@@ -798,6 +901,8 @@ fn parse_sheet_comments(
     zip: &mut zip::ZipArchive<std::io::Cursor<&[u8]>>,
     sheet_path: &str,
     sheet_rels_xml: &str,
+    wb_budget: &mut crate::limits::WorkbookBudget,
+    inflate_budget: &mut crate::ziputil::ZipInflateBudget,
 ) -> Vec<Comment> {
     if sheet_rels_xml.is_empty() {
         return Vec::new();
@@ -810,12 +915,12 @@ fn parse_sheet_comments(
         }
     };
     let path = normalize_part_target(sheet_path, &target);
-    part(zip, &path)
-        .map(|b| parse_comments(&b))
+    part_with_budget(zip, &path, inflate_budget)
+        .map(|b| parse_comments(&b, wb_budget))
         .unwrap_or_default()
 }
 
-fn parse_comments(b: &[u8]) -> Vec<Comment> {
+fn parse_comments(b: &[u8], wb_budget: &mut crate::limits::WorkbookBudget) -> Vec<Comment> {
     struct PendingComment {
         row: u32,
         col: u16,
@@ -830,8 +935,13 @@ fn parse_comments(b: &[u8]) -> Vec<Comment> {
     while let Some((rt, p)) = r.next() {
         match rt {
             BRT_COMMENT_AUTHOR => {
-                if let Some((author, _)) = wide_string(p, 0) {
-                    authors.push(author);
+                if authors.len() < crate::limits::MAX_WORKBOOK_COMMENTS {
+                    if let Some((author, _)) = wide_string(p, 0) {
+                        authors.push(crate::limits::truncate_utf8(
+                            author,
+                            crate::limits::MAX_COMMENT_AUTHOR_BYTES,
+                        ));
+                    }
                 }
             }
             BRT_BEGIN_COMMENT => {
@@ -851,17 +961,26 @@ fn parse_comments(b: &[u8]) -> Vec<Comment> {
             }
             BRT_COMMENT_TEXT => {
                 if let (Some(comment), Some(text)) = (pending.as_mut(), rich_string_text(p)) {
-                    comment.text.push_str(&text);
+                    let rem =
+                        crate::limits::MAX_COMMENT_TEXT_BYTES.saturating_sub(comment.text.len());
+                    if rem > 0 {
+                        comment
+                            .text
+                            .push_str(&crate::limits::truncate_utf8(text, rem));
+                    }
                 }
             }
             BRT_END_COMMENT => {
                 if let Some(comment) = pending.take() {
-                    out.push(Comment {
+                    let comment = Comment {
                         row: comment.row,
                         col: comment.col,
                         text: comment.text,
                         author: comment.author,
-                    });
+                    };
+                    if wb_budget.try_push_comment(crate::limits::comment_cost(&comment)) {
+                        out.push(comment);
+                    }
                 }
             }
             _ => {}
@@ -887,6 +1006,7 @@ struct BrtFormulaDefinition {
 
 type BrtFormulaDefinitions = HashMap<(u32, u16), BrtFormulaDefinition>;
 
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 fn parse_sheet(
     b: &[u8],
@@ -900,7 +1020,39 @@ fn parse_sheet(
     external_names: &[Vec<String>],
     defined_names: &[String],
 ) -> (Vec<CellEntry>, Merges, Hyperlinks, SheetReadMetadata) {
+    let mut wb_budget = crate::limits::WorkbookBudget::new();
+    wb_budget.text_remaining = *budget;
+    let out = parse_sheet_bounded(
+        b,
+        shared,
+        styles,
+        date1904,
+        sheet_rels,
+        &mut wb_budget,
+        sheet_names,
+        extern_sheets,
+        external_names,
+        defined_names,
+    );
+    *budget = wb_budget.text_remaining;
+    out
+}
+
+#[allow(clippy::too_many_arguments)]
+fn parse_sheet_bounded(
+    b: &[u8],
+    shared: &[SharedString],
+    styles: &Styles,
+    date1904: bool,
+    sheet_rels: &[crate::xlsx::OoxmlRelationship],
+    wb_budget: &mut crate::limits::WorkbookBudget,
+    sheet_names: &[String],
+    extern_sheets: &[crate::ptg::ExternSheet],
+    external_names: &[Vec<String>],
+    defined_names: &[String],
+) -> (Vec<CellEntry>, Merges, Hyperlinks, SheetReadMetadata) {
     let mut cells = Vec::new();
+    let mut formula_cell_indices = HashMap::new();
     let mut merges = Vec::new();
     let mut hyperlinks = Vec::new();
     let mut metadata = SheetReadMetadata::default();
@@ -911,16 +1063,32 @@ fn parse_sheet(
     let mut last_formula_cell: Option<(u32, u16)> = None;
     let mut row: u32 = 0;
     let mut page_break_axis: Option<XlsbPageBreakAxis> = None;
+    let mut col_records = 0usize;
+    let mut col_expand_ops = 0usize;
+    let hyperlink_rels: HashMap<&str, &str> = sheet_rels
+        .iter()
+        .filter(|rel| {
+            rel.rel_type.as_deref().is_some_and(|rel_type| {
+                crate::xlsx::relationship_type_matches(rel_type, "hyperlink")
+            })
+        })
+        .map(|rel| (rel.id.as_str(), rel.target.as_str()))
+        .collect();
     let mut r = RecReader::new(b);
     while let Some((rt, p)) = r.next() {
         match rt {
             BRT_DVAL_LIST => {
-                pending_dval_list = wide_string(p, 0).map(|(formula, _)| formula);
+                pending_dval_list = wide_string(p, 0).map(|(formula, _)| {
+                    crate::limits::truncate_utf8(formula, crate::limits::MAX_DV_STRING_BYTES)
+                });
             }
             BRT_DVAL => {
-                metadata
-                    .data_validations
-                    .extend(parse_dval(p, pending_dval_list.take()));
+                parse_dval_bounded(
+                    p,
+                    pending_dval_list.take(),
+                    wb_budget,
+                    &mut metadata.data_validations,
+                );
             }
             BRT_SHEET_PROTECTION => {
                 apply_sheet_protection(p, &mut metadata);
@@ -981,25 +1149,36 @@ fn parse_sheet(
                 apply_ws_fmt_info(p, &mut metadata);
             }
             BRT_COL_INFO => {
-                apply_col_outline(p, &mut metadata, styles);
+                apply_col_outline_bounded(
+                    p,
+                    &mut metadata,
+                    styles,
+                    &mut col_records,
+                    &mut col_expand_ops,
+                    wb_budget,
+                );
             }
             BRT_ROW_HDR => {
                 if let Some(rr) = u32le(p, 0) {
                     row = rr;
                 }
-                apply_row_outline(p, &mut metadata, styles);
+                apply_row_outline_bounded(p, &mut metadata, styles, wb_budget);
             }
             BRT_ARR_FMLA | BRT_SHR_FMLA => {
                 if let Some(definition) = parse_brt_formula_definition(rt, p, last_formula_cell) {
-                    apply_brt_formula_definition(
+                    apply_brt_formula_definition_indexed(
                         &definition,
                         &mut cells,
+                        &formula_cell_indices,
+                        wb_budget,
                         sheet_names,
                         extern_sheets,
                         external_names,
                         defined_names,
                     );
-                    formula_definitions.insert(definition.anchor, definition);
+                    if formula_definitions.len() < MAX_XLSB_FORMULA_DEFS {
+                        formula_definitions.insert(definition.anchor, definition);
+                    }
                 }
             }
             BRT_MERGE_CELL => {
@@ -1007,16 +1186,18 @@ fn parse_sheet(
                 if let (Some(rf), Some(rl), Some(cf), Some(cl)) =
                     (u32le(p, 0), u32le(p, 4), u32le(p, 8), u32le(p, 12))
                 {
-                    merges.push((
-                        rf,
-                        cf.min(u32::from(u16::MAX)) as u16,
-                        rl,
-                        cl.min(u32::from(u16::MAX)) as u16,
-                    ));
+                    if wb_budget.try_push_merge(merges.len()) {
+                        merges.push((
+                            rf,
+                            cf.min(u32::from(u16::MAX)) as u16,
+                            rl,
+                            cl.min(u32::from(u16::MAX)) as u16,
+                        ));
+                    }
                 }
             }
             BRT_HLINK => {
-                hyperlinks.extend(parse_hlink(p, sheet_rels));
+                parse_hlink_bounded(p, &hyperlink_rels, wb_budget, &mut hyperlinks);
             }
             BRT_LIST_PART => {
                 if let Some(rel_id) = parse_list_part_rel_id(p) {
@@ -1033,7 +1214,15 @@ fn parse_sheet(
                 if metadata.blank_styles.len() < MAX_XLSB_BLANK_STYLES {
                     if let Some(style) = styles.cell_style(style_idx) {
                         if style != &CellStyle::default() {
-                            metadata.blank_styles.insert((row, col), style.clone());
+                            if wb_budget.charge_style(crate::limits::retained_style_cost(style)) {
+                                metadata.blank_styles.insert((row, col), style.clone());
+                            } else {
+                                add_style_loss(
+                                    &mut metadata.style_losses,
+                                    StyleLossKind::LimitExceeded,
+                                    1,
+                                );
+                            }
                         }
                     } else if styles.has_source_styles || style_idx != 0 {
                         add_style_loss(
@@ -1048,7 +1237,7 @@ fn parse_sheet(
             }
             BRT_CELL_RK | BRT_CELL_REAL | BRT_CELL_ISST | BRT_CELL_ST | BRT_CELL_BOOL
             | BRT_CELL_ERROR | BRT_FMLA_NUM | BRT_FMLA_STRING | BRT_FMLA_BOOL | BRT_FMLA_ERROR => {
-                if *budget == 0 {
+                if wb_budget.is_text_truncated() {
                     continue;
                 }
                 // Cell: col:u32 (0..4), iStyleRef:u24 + flags (4..8). Value at 8.
@@ -1073,7 +1262,7 @@ fn parse_sheet(
                         1,
                     );
                 }
-                decode_cell(
+                decode_cell_bounded(
                     rt,
                     p,
                     col,
@@ -1083,9 +1272,11 @@ fn parse_sheet(
                     styles,
                     date1904,
                     &mut cells,
+                    &mut formula_cell_indices,
                     &mut metadata.xlsb_cell_font_sizes_pt,
                     &mut metadata.rich,
-                    budget,
+                    &mut metadata.style_losses,
+                    wb_budget,
                     sheet_names,
                     extern_sheets,
                     external_names,
@@ -1149,7 +1340,18 @@ fn apply_ws_prop_metadata(p: &[u8], metadata: &mut SheetReadMetadata) {
     }
 }
 
+#[cfg(test)]
 fn apply_row_outline(p: &[u8], metadata: &mut SheetReadMetadata, styles: &Styles) {
+    let mut wb_budget = crate::limits::WorkbookBudget::new();
+    apply_row_outline_bounded(p, metadata, styles, &mut wb_budget);
+}
+
+fn apply_row_outline_bounded(
+    p: &[u8],
+    metadata: &mut SheetReadMetadata,
+    styles: &Styles,
+    wb_budget: &mut crate::limits::WorkbookBudget,
+) {
     let (Some(row), Some(height_twips), Some(flags)) = (u32le(p, 0), u16le(p, 8), u16le(p, 10))
     else {
         return;
@@ -1183,11 +1385,15 @@ fn apply_row_outline(p: &[u8], metadata: &mut SheetReadMetadata, styles: &Styles
     if flags & (1 << 14) != 0 {
         if let Some(style_index) = u32le(p, 4).and_then(|value| usize::try_from(value).ok()) {
             if let Some(style) = styles.cell_style(style_index) {
-                metadata.row_formats.insert(row, style.clone());
-                if let Some(points) = styles.xlsb_cell_font_size_pt(style_index) {
-                    metadata.xlsb_row_font_sizes_pt.insert(row, points);
+                if wb_budget.charge_style(crate::limits::retained_style_cost(style)) {
+                    metadata.row_formats.insert(row, style.clone());
+                    if let Some(points) = styles.xlsb_cell_font_size_pt(style_index) {
+                        metadata.xlsb_row_font_sizes_pt.insert(row, points);
+                    } else {
+                        metadata.xlsb_row_font_sizes_pt.remove(&row);
+                    }
                 } else {
-                    metadata.xlsb_row_font_sizes_pt.remove(&row);
+                    add_style_loss(&mut metadata.style_losses, StyleLossKind::LimitExceeded, 1);
                 }
             } else if styles.has_source_styles || style_index != 0 {
                 metadata.xlsb_row_font_sizes_pt.remove(&row);
@@ -1201,7 +1407,34 @@ fn apply_row_outline(p: &[u8], metadata: &mut SheetReadMetadata, styles: &Styles
     }
 }
 
+#[cfg(test)]
 fn apply_col_outline(p: &[u8], metadata: &mut SheetReadMetadata, styles: &Styles) {
+    let mut col_records = 0usize;
+    let mut col_expand_ops = 0usize;
+    let mut wb_budget = crate::limits::WorkbookBudget::new();
+    apply_col_outline_bounded(
+        p,
+        metadata,
+        styles,
+        &mut col_records,
+        &mut col_expand_ops,
+        &mut wb_budget,
+    );
+}
+
+fn apply_col_outline_bounded(
+    p: &[u8],
+    metadata: &mut SheetReadMetadata,
+    styles: &Styles,
+    col_records: &mut usize,
+    col_expand_ops: &mut usize,
+    wb_budget: &mut crate::limits::WorkbookBudget,
+) {
+    if *col_records >= crate::limits::MAX_COL_RECORDS_PER_SHEET
+        || *col_expand_ops >= crate::limits::MAX_COL_EXPAND_OPS_PER_SHEET
+    {
+        return;
+    }
     let (Some(first), Some(last), Some(width_256), Some(style_index), Some(flags)) = (
         u32le(p, 0),
         u32le(p, 4),
@@ -1215,7 +1448,8 @@ fn apply_col_outline(p: &[u8], metadata: &mut SheetReadMetadata, styles: &Styles
     if first > last || first > MAX_XLSB_COL_INDEX {
         return;
     }
-    let column_style = styles.cell_style(style_index).cloned();
+    *col_records += 1;
+    let column_style = styles.cell_style(style_index);
     let column_font_size = styles.xlsb_cell_font_size_pt(style_index);
     if column_style.is_none() && (styles.has_source_styles || style_index != 0) {
         add_style_loss(
@@ -1225,6 +1459,10 @@ fn apply_col_outline(p: &[u8], metadata: &mut SheetReadMetadata, styles: &Styles
         );
     }
     for col in first..=last.min(MAX_XLSB_COL_INDEX) {
+        if *col_expand_ops >= crate::limits::MAX_COL_EXPAND_OPS_PER_SHEET {
+            break;
+        }
+        *col_expand_ops += 1;
         let col = col as u16;
         if (1..=65_535).contains(&width_256) {
             metadata.col_widths.insert(col, width_256 as f32 / 256.0);
@@ -1239,12 +1477,16 @@ fn apply_col_outline(p: &[u8], metadata: &mut SheetReadMetadata, styles: &Styles
         if level > 0 {
             metadata.col_outline.insert(col, level);
         }
-        if let Some(style) = column_style.as_ref() {
-            metadata.col_formats.insert(col, style.clone());
-            if let Some(points) = column_font_size {
-                metadata.xlsb_col_font_sizes_pt.insert(col, points);
+        if let Some(style) = column_style {
+            if wb_budget.charge_style(crate::limits::retained_style_cost(style)) {
+                metadata.col_formats.insert(col, style.clone());
+                if let Some(points) = column_font_size {
+                    metadata.xlsb_col_font_sizes_pt.insert(col, points);
+                } else {
+                    metadata.xlsb_col_font_sizes_pt.remove(&col);
+                }
             } else {
-                metadata.xlsb_col_font_sizes_pt.remove(&col);
+                add_style_loss(&mut metadata.style_losses, StyleLossKind::LimitExceeded, 1);
             }
         }
     }
@@ -1300,6 +1542,8 @@ fn parse_sheet_tables(
     sheet_path: &str,
     sheet_rels_xml: &str,
     table_rel_ids: &[String],
+    wb_budget: &mut crate::limits::WorkbookBudget,
+    inflate_budget: &mut crate::ziputil::ZipInflateBudget,
 ) -> Vec<Table> {
     if sheet_rels_xml.is_empty() {
         return Vec::new();
@@ -1339,20 +1583,37 @@ fn parse_sheet_tables(
                 .map(|relationship| relationship.id.as_str()),
         );
     }
-    let mut seen = HashSet::new();
-    rel_ids
-        .into_iter()
-        .filter(|id| seen.insert(*id))
-        .filter_map(|id| {
-            table_relationships
-                .iter()
-                .find(|relationship| relationship.id == id)
-                .map(|relationship| relationship.target.as_str())
-        })
-        .map(|target| normalize_part_target(sheet_path, target))
-        .filter_map(|path| part(zip, &path))
-        .filter_map(|bytes| parse_table(&bytes))
-        .collect()
+    let mut seen_ids = HashSet::new();
+    let mut seen_paths = HashSet::new();
+    let mut out = Vec::new();
+    for id in rel_ids {
+        if !seen_ids.insert(id) {
+            continue;
+        }
+        let Some(target) = table_relationships
+            .iter()
+            .find(|relationship| relationship.id == id)
+            .map(|relationship| relationship.target.as_str())
+        else {
+            continue;
+        };
+        let path = normalize_part_target(sheet_path, target);
+        if path.is_empty() || !seen_paths.insert(canonical_part_name(&path).to_ascii_lowercase()) {
+            continue;
+        }
+        let Some(bytes) = part_with_budget(zip, &path, inflate_budget) else {
+            continue;
+        };
+        let Some(table) = parse_table(&bytes) else {
+            continue;
+        };
+        let cost = crate::limits::table_cost(&table.name, &table.columns, table.style.as_deref());
+        if !wb_budget.try_push_table(table.columns.len(), cost) {
+            break;
+        }
+        out.push(table);
+    }
+    out
 }
 
 fn parse_table(b: &[u8]) -> Option<Table> {
@@ -1404,8 +1665,11 @@ fn parse_table_begin_list(p: &[u8]) -> Option<XlsbTableHeader> {
     let (display_name, _) = nullable_wide_opt(p, offset)?;
     Some((
         range,
-        name.filter(|s| !s.is_empty()),
-        display_name.filter(|s| !s.is_empty()),
+        name.filter(|s| !s.is_empty())
+            .map(|s| crate::limits::truncate_utf8(s, crate::limits::MAX_NAME_BYTES)),
+        display_name
+            .filter(|s| !s.is_empty())
+            .map(|s| crate::limits::truncate_utf8(s, crate::limits::MAX_NAME_BYTES)),
     ))
 }
 
@@ -1414,12 +1678,18 @@ fn parse_table_column(p: &[u8]) -> Option<String> {
     let (name, used) = nullable_wide_opt(p, offset)?;
     offset = offset.checked_add(used)?;
     let (caption, _) = nullable_wide_opt(p, offset)?;
-    caption.or(name).and_then(|s| (!s.is_empty()).then_some(s))
+    caption
+        .or(name)
+        .and_then(|s| (!s.is_empty()).then_some(s))
+        .map(|s| crate::limits::truncate_utf8(s, crate::limits::MAX_NAME_BYTES))
 }
 
 fn parse_table_style_client(p: &[u8]) -> Option<String> {
     let (style, _) = wide_string(p, 2)?;
-    (!style.is_empty()).then_some(style)
+    (!style.is_empty()).then_some(crate::limits::truncate_utf8(
+        style,
+        crate::limits::MAX_NAME_BYTES,
+    ))
 }
 
 fn page_setup_mut(metadata: &mut SheetReadMetadata) -> &mut PageSetup {
@@ -1606,12 +1876,25 @@ fn parse_xlsb_page_break(p: &[u8], axis: Option<XlsbPageBreakAxis>, metadata: &m
     }
 }
 
+#[cfg(test)]
 fn parse_dval(p: &[u8], list_formula: Option<String>) -> Vec<DataValidation> {
+    let mut wb_budget = crate::limits::WorkbookBudget::new();
+    let mut out = Vec::new();
+    parse_dval_bounded(p, list_formula, &mut wb_budget, &mut out);
+    out
+}
+
+fn parse_dval_bounded(
+    p: &[u8],
+    list_formula: Option<String>,
+    wb_budget: &mut crate::limits::WorkbookBudget,
+    out: &mut Vec<DataValidation>,
+) {
     let Some(flags) = u32le(p, 0) else {
-        return Vec::new();
+        return;
     };
     let Some(kind) = parse_dval_kind(flags & 0x0F) else {
-        return Vec::new();
+        return;
     };
     let operator = parse_dval_op((flags >> 20) & 0x0F).unwrap_or(DvOp::Between);
     let allow_blank = flags & (1 << 8) != 0;
@@ -1619,28 +1902,32 @@ fn parse_dval(p: &[u8], list_formula: Option<String>) -> Vec<DataValidation> {
     let show_error_message = flags & (1 << 19) != 0;
 
     let Some((ranges, ranges_len)) = parse_unchecked_sq_rfx(p, 4) else {
-        return Vec::new();
+        return;
     };
     let strings_offset = 4 + ranges_len;
     let Some((error, prompt, strings_len)) = parse_dval_strings(p, strings_offset) else {
-        return Vec::new();
+        return;
     };
     let formula1_offset = strings_offset + strings_len;
     let Some((parsed_formula1, formula1_len)) = parse_dv_formula(p, formula1_offset) else {
-        return Vec::new();
+        return;
     };
     let formula2_offset = formula1_offset + formula1_len;
     let Some((parsed_formula2, _formula2_len)) = parse_dv_formula(p, formula2_offset) else {
-        return Vec::new();
+        return;
     };
 
-    let formula1 = list_formula.unwrap_or(parsed_formula1);
+    let formula1 = crate::limits::truncate_utf8(
+        list_formula.unwrap_or(parsed_formula1),
+        crate::limits::MAX_DV_STRING_BYTES,
+    );
     if formula1.is_empty() {
-        return Vec::new();
+        return;
     }
-    let formula2 = (!parsed_formula2.is_empty()).then_some(parsed_formula2);
+    let formula2 = (!parsed_formula2.is_empty())
+        .then(|| crate::limits::truncate_utf8(parsed_formula2, crate::limits::MAX_DV_STRING_BYTES));
     let Some((&sqref, rest)) = ranges.split_first() else {
-        return Vec::new();
+        return;
     };
 
     let base = DataValidation {
@@ -1655,14 +1942,23 @@ fn parse_dval(p: &[u8], list_formula: Option<String>) -> Vec<DataValidation> {
         prompt,
         error,
     };
-    let mut out = Vec::with_capacity(ranges.len().min(MAX_DVAL_RANGES));
+    let cost = crate::limits::data_validation_cost(&base);
+    if !wb_budget.try_push_data_validation(cost) {
+        return;
+    }
+    if rest.is_empty() {
+        out.push(base);
+        return;
+    }
     out.push(base.clone());
     for sqref in rest.iter().take(MAX_DVAL_RANGES - 1) {
+        if !wb_budget.try_push_data_validation(cost) {
+            break;
+        }
         let mut clone = base.clone();
         clone.sqref = *sqref;
         out.push(clone);
     }
-    out
 }
 
 fn parse_dval_kind(value: u32) -> Option<DvKind> {
@@ -1720,11 +2016,14 @@ fn parse_dval_strings(p: &[u8], offset: usize) -> Option<DvalStrings> {
     let (error_message, used2) = nullable_wide_opt(p, offset + used1)?;
     let (prompt_title, used3) = nullable_wide_opt(p, offset + used1 + used2)?;
     let (prompt_message, used4) = nullable_wide_opt(p, offset + used1 + used2 + used3)?;
-    let error = match (error_title, error_message) {
+    let clamp = |opt: Option<String>| {
+        opt.map(|s| crate::limits::truncate_utf8(s, crate::limits::MAX_DV_STRING_BYTES))
+    };
+    let error = match (clamp(error_title), clamp(error_message)) {
         (None, None) => None,
         (title, message) => Some((title.unwrap_or_default(), message.unwrap_or_default())),
     };
-    let prompt = match (prompt_title, prompt_message) {
+    let prompt = match (clamp(prompt_title), clamp(prompt_message)) {
         (None, None) => None,
         (title, message) => Some((title.unwrap_or_default(), message.unwrap_or_default())),
     };
@@ -1799,50 +2098,51 @@ fn parse_unchecked_rfx(p: &[u8]) -> AutoFilter {
     ))
 }
 
-fn parse_hlink(p: &[u8], sheet_rels: &[crate::xlsx::OoxmlRelationship]) -> Hyperlinks {
+fn parse_hlink_bounded(
+    p: &[u8],
+    hyperlink_rels: &HashMap<&str, &str>,
+    wb_budget: &mut crate::limits::WorkbookBudget,
+    out: &mut Hyperlinks,
+) {
     const MAX_HYPERLINK_CELLS: usize = 1 << 16;
     let (Some(rf), Some(rl), Some(cf), Some(cl)) =
         (u32le(p, 0), u32le(p, 4), u32le(p, 8), u32le(p, 12))
     else {
-        return Vec::new();
+        return;
     };
     let Some((rel_id, rel_len)) = nullable_wide(p, 16) else {
-        return Vec::new();
+        return;
     };
     let location_offset = 16 + rel_len;
     let Some((location, _location_len)) = wide_string(p, location_offset) else {
-        return Vec::new();
+        return;
     };
 
-    let relationship = sheet_rels.iter().find(|relationship| {
-        relationship.id == rel_id
-            && relationship.rel_type.as_deref().is_some_and(|rel_type| {
-                crate::xlsx::relationship_type_matches(rel_type, "hyperlink")
-            })
-    });
-    let target = match (relationship, location.is_empty()) {
-        (Some(relationship), true) => relationship.target.clone(),
-        (Some(relationship), false) => format!("{}#{location}", relationship.target),
+    let rel_target = hyperlink_rels.get(rel_id.as_str()).copied();
+    let target = match (rel_target, location.is_empty()) {
+        (Some(rel_target), true) => rel_target.to_string(),
+        (Some(rel_target), false) => format!("{rel_target}#{location}"),
         (None, false) if rel_id.is_empty() => format!("#{location}"),
-        _ => return Vec::new(),
+        _ => return,
     };
+    let target = crate::limits::truncate_utf8(target, crate::limits::MAX_HYPERLINK_URL_BYTES);
 
     let c0 = cf.min(u32::from(u16::MAX)) as u16;
     let c1 = cl.min(u32::from(u16::MAX)) as u16;
     if rf > rl || c0 > c1 {
-        return Vec::new();
+        return;
     }
 
-    let mut hyperlinks = Vec::new();
+    let mut emitted = 0usize;
     'links: for row in rf..=rl {
         for col in c0..=c1 {
-            if hyperlinks.len() >= MAX_HYPERLINK_CELLS {
+            if emitted >= MAX_HYPERLINK_CELLS || !wb_budget.try_push_hyperlink(target.len()) {
                 break 'links;
             }
-            hyperlinks.push((row, col, target.clone()));
+            emitted += 1;
+            out.push((row, col, target.clone()));
         }
     }
-    hyperlinks
 }
 
 #[cfg(test)]

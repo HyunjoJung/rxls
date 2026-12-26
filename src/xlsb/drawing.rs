@@ -1,5 +1,3 @@
-use std::io::Read;
-
 use quick_xml::events::{BytesRef, Event};
 use quick_xml::Reader;
 
@@ -429,17 +427,10 @@ fn part_bytes_limited(
     zip: &mut zip::ZipArchive<std::io::Cursor<&[u8]>>,
     name: &str,
     max: u64,
+    inflate_budget: &mut crate::ziputil::ZipInflateBudget,
 ) -> Option<Vec<u8>> {
     let index = part_index(zip, name)?;
-    let file = zip.by_index(index).ok()?;
-    if file.size() > max {
-        return None;
-    }
-    let mut out = Vec::with_capacity(usize::try_from(file.size()).ok()?);
-    file.take(max.saturating_add(1))
-        .read_to_end(&mut out)
-        .ok()?;
-    (u64::try_from(out.len()).ok()? <= max).then_some(out)
+    inflate_budget.read_bytes(zip, index, max)
 }
 
 fn part_declared_size(
@@ -461,6 +452,7 @@ fn retain_xlsb_unrepresented_drawing(
     metadata.push(sidecar);
 }
 
+#[cfg(test)]
 pub(super) fn read_sheet_drawings(
     zip: &mut zip::ZipArchive<std::io::Cursor<&[u8]>>,
     sheet_path: &str,
@@ -468,8 +460,29 @@ pub(super) fn read_sheet_drawings(
     theme: &XlsbTheme,
     chart_budget: &mut crate::xlsx::ChartImportBudget,
 ) -> DrawingReadResult {
+    let mut wb_budget = crate::limits::WorkbookBudget::new();
+    let mut inflate_budget = crate::ziputil::ZipInflateBudget::default();
+    read_sheet_drawings_bounded(
+        zip,
+        sheet_path,
+        sheet_rels_xml,
+        theme,
+        chart_budget,
+        &mut wb_budget,
+        &mut inflate_budget,
+    )
+}
+
+pub(super) fn read_sheet_drawings_bounded(
+    zip: &mut zip::ZipArchive<std::io::Cursor<&[u8]>>,
+    sheet_path: &str,
+    sheet_rels_xml: &str,
+    theme: &XlsbTheme,
+    chart_budget: &mut crate::xlsx::ChartImportBudget,
+    wb_budget: &mut crate::limits::WorkbookBudget,
+    inflate_budget: &mut crate::ziputil::ZipInflateBudget,
+) -> DrawingReadResult {
     const MAX_IMAGE_PART: u64 = 64 << 20;
-    const MAX_IMAGE_TOTAL: usize = 256 << 20;
     let target = match drawing_relationship_target(sheet_rels_xml) {
         crate::xlsx::RelationshipTarget::Internal(target) => target,
         crate::xlsx::RelationshipTarget::Missing => {
@@ -488,7 +501,8 @@ pub(super) fn read_sheet_drawings(
         }
     };
     let drawing_path = normalize_part_target(sheet_path, &target);
-    let Some(drawing_xml) = crate::xlsx::part_str(zip, &drawing_path) else {
+    let Some(drawing_xml) = crate::xlsx::part_str_with_budget(zip, &drawing_path, inflate_budget)
+    else {
         return (
             Vec::new(),
             Vec::new(),
@@ -500,13 +514,14 @@ pub(super) fn read_sheet_drawings(
         );
     };
     let refs = parse_xlsb_drawing_refs(&drawing_xml);
-    let rels_xml = crate::xlsx::part_str(zip, &sheet_rels_path(&drawing_path)).unwrap_or_default();
+    let rels_xml =
+        crate::xlsx::part_str_with_budget(zip, &sheet_rels_path(&drawing_path), inflate_budget)
+            .unwrap_or_default();
     let rels = crate::xlsx::parse_ooxml_relationships(&rels_xml);
     let mut images = Vec::new();
     let mut charts = Vec::new();
     let mut metadata = Vec::new();
     let mut losses = Vec::new();
-    let mut image_bytes = 0usize;
     let chart_theme = crate::xlsx::chart_theme(
         [
             theme.colors[1],
@@ -558,17 +573,27 @@ pub(super) fn read_sheet_drawings(
                     add_style_loss(&mut losses, StyleLossKind::UnsupportedProperty, 1);
                     continue;
                 };
-                let Some(data) = part_bytes_limited(zip, &path, MAX_IMAGE_PART) else {
+                let Some(declared_size) = part_declared_size(zip, &path) else {
                     retain_xlsb_unrepresented_drawing(drawing.metadata, &mut metadata);
-                    add_style_loss(&mut losses, StyleLossKind::LimitExceeded, 1);
+                    add_style_loss(&mut losses, StyleLossKind::DrawingMetadataPartial, 1);
                     continue;
                 };
-                if image_bytes.saturating_add(data.len()) > MAX_IMAGE_TOTAL {
+                let max_read = MAX_IMAGE_PART.min(wb_budget.image_remaining as u64);
+                if declared_size > max_read {
                     retain_xlsb_unrepresented_drawing(drawing.metadata, &mut metadata);
                     add_style_loss(&mut losses, StyleLossKind::LimitExceeded, 1);
                     continue;
                 }
-                image_bytes += data.len();
+                let Some(data) = part_bytes_limited(zip, &path, max_read, inflate_budget) else {
+                    retain_xlsb_unrepresented_drawing(drawing.metadata, &mut metadata);
+                    add_style_loss(&mut losses, StyleLossKind::LimitExceeded, 1);
+                    continue;
+                };
+                if !wb_budget.charge_image(data.len()) {
+                    retain_xlsb_unrepresented_drawing(drawing.metadata, &mut metadata);
+                    add_style_loss(&mut losses, StyleLossKind::LimitExceeded, 1);
+                    continue;
+                }
                 let index = images.len();
                 images.push(Image {
                     data,
@@ -631,9 +656,12 @@ pub(super) fn read_sheet_drawings(
                     add_style_loss(&mut losses, StyleLossKind::LimitExceeded, 1);
                     continue;
                 }
-                let Some(chart_bytes) =
-                    part_bytes_limited(zip, &path, crate::xlsx::MAX_XLSX_CHART_XML_BYTES)
-                else {
+                let Some(chart_bytes) = part_bytes_limited(
+                    zip,
+                    &path,
+                    crate::xlsx::MAX_XLSX_CHART_XML_BYTES,
+                    inflate_budget,
+                ) else {
                     retain_xlsb_unrepresented_drawing(drawing.metadata, &mut metadata);
                     add_style_loss(&mut losses, StyleLossKind::LimitExceeded, 1);
                     continue;

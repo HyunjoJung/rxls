@@ -13,10 +13,31 @@ use super::{
 /// defined names, workbook structure protection from `BrtBookProtection`, and
 /// selected sheet-local built-in names used by sheet metadata facades.
 /// `hsState` is the sheet visibility (0 = visible, 1 = hidden, 2 = veryHidden).
+#[cfg(test)]
 #[allow(clippy::type_complexity)]
 pub(super) fn parse_workbook(
     b: &[u8],
     external_names: &[Vec<String>],
+) -> (
+    WorkbookSheets,
+    bool,
+    Option<usize>,
+    DefinedNames,
+    bool,
+    Vec<SheetBuiltinName>,
+    Vec<crate::ptg::ExternSheet>,
+    Vec<String>,
+    Vec<crate::LocalDefinedName>,
+) {
+    let mut wb_budget = crate::limits::WorkbookBudget::new();
+    parse_workbook_bounded(b, external_names, &mut wb_budget)
+}
+
+#[allow(clippy::type_complexity)]
+pub(super) fn parse_workbook_bounded(
+    b: &[u8],
+    external_names: &[Vec<String>],
+    wb_budget: &mut crate::limits::WorkbookBudget,
 ) -> (
     WorkbookSheets,
     bool,
@@ -42,28 +63,48 @@ pub(super) fn parse_workbook(
     while let Some((rt, p)) = r.next() {
         if rt == BRT_BUNDLE_SH {
             // hsState:u32, iTabID:u32, strRelID: XLNullableWideString, strName: XLWideString.
-            let hs_state = u32le(p, 0).unwrap_or(0);
-            let Some((rid, used)) = nullable_wide(p, 8) else {
-                continue;
-            };
-            if let Some((name, _)) = wide_string(p, 8 + used) {
-                out.push((name, rid, hs_state));
+            if out.len() <= crate::limits::MAX_SHEETS {
+                let hs_state = u32le(p, 0).unwrap_or(0);
+                let Some((rid, used)) = nullable_wide(p, 8) else {
+                    continue;
+                };
+                if let Some((name, _)) = wide_string(p, 8 + used) {
+                    out.push((
+                        crate::limits::truncate_utf8(name, crate::limits::MAX_NAME_BYTES),
+                        rid,
+                        hs_state,
+                    ));
+                }
             }
         } else if rt == BRT_WB_PROP {
             date1904 = p.first().is_some_and(|byte| byte & 0x1 != 0);
         } else if rt == BRT_BOOK_VIEW && active_sheet.is_none() {
             active_sheet = u32le(p, 24).and_then(|index| usize::try_from(index).ok());
         } else if rt == BRT_NAME {
-            if let Some((name, _)) = wide_string(p, 9) {
-                formula_names.push(name);
-            }
-            match parse_brt_name(p) {
-                Some(ParsedBrtName::GlobalUser(name)) => raw_defined_names.push(name),
-                Some(ParsedBrtName::LocalUser { sheet_index, name }) => {
-                    raw_local_defined_names.push((sheet_index, name));
+            if formula_names.len() < crate::limits::MAX_WORKBOOK_DEFINED_NAMES {
+                if let Some((name, _)) = wide_string(p, 9) {
+                    formula_names.push(crate::limits::truncate_utf8(
+                        name,
+                        crate::limits::MAX_NAME_BYTES,
+                    ));
                 }
-                Some(ParsedBrtName::SheetBuiltin(name)) => sheet_builtin_names.push(name),
-                None => {}
+                match parse_brt_name(p) {
+                    Some(ParsedBrtName::GlobalUser(mut name)) => {
+                        name.name =
+                            crate::limits::truncate_utf8(name.name, crate::limits::MAX_NAME_BYTES);
+                        raw_defined_names.push(name);
+                    }
+                    Some(ParsedBrtName::LocalUser {
+                        sheet_index,
+                        mut name,
+                    }) => {
+                        name.name =
+                            crate::limits::truncate_utf8(name.name, crate::limits::MAX_NAME_BYTES);
+                        raw_local_defined_names.push((sheet_index, name));
+                    }
+                    Some(ParsedBrtName::SheetBuiltin(name)) => sheet_builtin_names.push(name),
+                    None => {}
+                }
             }
         } else if rt == BRT_EXTERN_SHEET {
             extern_sheets = parse_brt_extern_sheets(p);
@@ -72,7 +113,7 @@ pub(super) fn parse_workbook(
         }
     }
     let sheet_names: Vec<String> = out.iter().map(|(name, _, _)| name.clone()).collect();
-    defined_names.extend(raw_defined_names.into_iter().map(|name| {
+    for name in raw_defined_names {
         let context = crate::ptg::Context {
             biff12: true,
             biff5: false,
@@ -84,10 +125,21 @@ pub(super) fn parse_workbook(
             external_names,
             defined_names: &formula_names,
         };
-        let refers_to =
-            crate::ptg::decompile_parsed_with_context(&name.rgce, &name.rgb_extra, &context);
-        (name.name, refers_to)
-    }));
+        let refers_to = if wb_budget.formula_work_remaining > 0 {
+            let (s, _, work_bytes) =
+                crate::ptg::decompile_parsed_with_meta(&name.rgce, &name.rgb_extra, &context);
+            let cost = work_bytes.max(s.len()).max(name.rgce.len()).max(16);
+            if wb_budget.charge_formula_work(cost) && wb_budget.charge_metadata(s.len()) {
+                s
+            } else {
+                wb_budget.mark_truncated();
+                String::new()
+            }
+        } else {
+            String::new()
+        };
+        defined_names.push((name.name, refers_to));
+    }
     let local_defined_names = raw_local_defined_names
         .into_iter()
         .filter_map(|(sheet_index, name)| {
@@ -103,8 +155,19 @@ pub(super) fn parse_workbook(
                 external_names,
                 defined_names: &formula_names,
             };
-            let refers_to =
-                crate::ptg::decompile_parsed_with_context(&name.rgce, &name.rgb_extra, &context);
+            let refers_to = if wb_budget.formula_work_remaining > 0 {
+                let (s, _, work_bytes) =
+                    crate::ptg::decompile_parsed_with_meta(&name.rgce, &name.rgb_extra, &context);
+                let cost = work_bytes.max(s.len()).max(name.rgce.len()).max(16);
+                if wb_budget.charge_formula_work(cost) && wb_budget.charge_metadata(s.len()) {
+                    s
+                } else {
+                    wb_budget.mark_truncated();
+                    String::new()
+                }
+            } else {
+                String::new()
+            };
             Some(crate::LocalDefinedName {
                 sheet,
                 name: name.name,
@@ -126,7 +189,9 @@ pub(super) fn parse_workbook(
 }
 
 pub(super) fn parse_brt_extern_sheets(p: &[u8]) -> Vec<crate::ptg::ExternSheet> {
-    let count = usize::try_from(u32le(p, 0).unwrap_or(0)).unwrap_or(0);
+    let count = usize::try_from(u32le(p, 0).unwrap_or(0))
+        .unwrap_or(0)
+        .min(65_536);
     p.get(4..)
         .unwrap_or_default()
         .as_chunks::<12>()

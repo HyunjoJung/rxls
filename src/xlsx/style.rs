@@ -263,9 +263,13 @@ fn retain_cell_xf_style(
     overlays: &mut Vec<CellStyleOverlay>,
     style: CellStyle,
     overlay: CellStyleOverlay,
+    style_budget: &mut usize,
     losses: &mut Vec<StyleLoss>,
 ) {
-    if styles.len() < MAX_XLSX_STYLE_RECORDS {
+    let cost = crate::limits::retained_style_cost(&style)
+        .saturating_add(crate::limits::retained_style_cost(&overlay.style));
+    if styles.len() < MAX_XLSX_STYLE_RECORDS && cost <= *style_budget {
+        *style_budget -= cost;
         styles.push(style);
         overlays.push(overlay);
     } else {
@@ -378,7 +382,16 @@ fn parse_differential_styles(
                     }
                     b"name" if font.is_some() => {
                         if let Some(font) = font.as_mut() {
-                            font.name = attr(&e, b"val");
+                            match attr(&e, b"val") {
+                                Some(value) if value.len() > crate::limits::MAX_FONT_NAME_BYTES => {
+                                    add_differential_loss(
+                                        &mut losses,
+                                        StyleLossKind::LimitExceeded,
+                                        1,
+                                    );
+                                }
+                                value => font.name = value,
+                            }
                         }
                     }
                     b"sz" if font.is_some() => {
@@ -537,16 +550,26 @@ fn parse_differential_styles(
                     }
                     b"numFmt" if current.is_some() => {
                         if let Some(style) = current.as_mut() {
-                            style.num_fmt = attr(&e, b"formatCode").or_else(|| {
-                                attr(&e, b"numFmtId")
+                            let code = match attr(&e, b"formatCode") {
+                                Some(code) if code.len() > MAX_XLSX_FORMAT_CODE_BYTES => {
+                                    add_differential_loss(
+                                        &mut losses,
+                                        StyleLossKind::LimitExceeded,
+                                        1,
+                                    );
+                                    None
+                                }
+                                Some(code) => Some(code),
+                                None => attr(&e, b"numFmtId")
                                     .and_then(|value| value.parse::<u16>().ok())
                                     .and_then(|id| {
                                         custom
                                             .get(&id)
                                             .cloned()
                                             .or_else(|| built_in_num_fmt(id).map(str::to_string))
-                                    })
-                            });
+                                    }),
+                            };
+                            style.num_fmt = code;
                         }
                     }
                     b"alignment" if current.is_some() => {
@@ -1096,7 +1119,15 @@ pub(super) fn parse_font_table(
                             }
                         };
                         if let Some(font) = current.as_mut() {
-                            font.name = source;
+                            if source
+                                .as_ref()
+                                .is_some_and(|name| name.len() > crate::limits::MAX_FONT_NAME_BYTES)
+                            {
+                                current_exact_size = current_exact_size.invalidate();
+                                add_differential_loss(losses, StyleLossKind::LimitExceeded, 1);
+                            } else {
+                                font.name = source;
+                            }
                         }
                     }
                     b"sz" if current.is_some() => {
@@ -2061,12 +2092,13 @@ fn parse_cell_styles(
     let mut current: Option<(CellStyle, CellStyleOverlay, Option<bool>, Option<bool>)> = None;
     let mut styles = Vec::new();
     let mut overlays = Vec::new();
+    let mut style_budget = crate::limits::MAX_RETAINED_STYLE_BYTES;
     loop {
         match reader.read_event() {
             Ok(Event::Start(e)) => match local(e.name().as_ref()) {
                 b"cellXfs" => in_cell_xfs = true,
                 b"xf" if in_cell_xfs => {
-                    if styles.len() >= MAX_XLSX_STYLE_RECORDS {
+                    if styles.len() >= MAX_XLSX_STYLE_RECORDS || style_budget == 0 {
                         add_differential_loss(losses, StyleLossKind::LimitExceeded, 1);
                         current = None;
                         continue;
@@ -2111,11 +2143,16 @@ fn parse_cell_styles(
             },
             Ok(Event::Empty(e)) => match local(e.name().as_ref()) {
                 b"xf" if in_cell_xfs => {
+                    if styles.len() >= MAX_XLSX_STYLE_RECORDS || style_budget == 0 {
+                        add_differential_loss(losses, StyleLossKind::LimitExceeded, 1);
+                        continue;
+                    }
                     retain_cell_xf_style(
                         &mut styles,
                         &mut overlays,
                         cell_style_from_xf(&e, fonts, &fills, &borders, custom),
                         cell_style_overlay_from_xf(&e, fonts, &fills, &borders, custom),
+                        &mut style_budget,
                         losses,
                     );
                 }
@@ -2150,7 +2187,14 @@ fn parse_cell_styles(
                 let Some((style, overlay, _, _)) = current.take() else {
                     continue;
                 };
-                retain_cell_xf_style(&mut styles, &mut overlays, style, overlay, losses);
+                retain_cell_xf_style(
+                    &mut styles,
+                    &mut overlays,
+                    style,
+                    overlay,
+                    &mut style_budget,
+                    losses,
+                );
             }
             Ok(Event::End(e)) if local(e.name().as_ref()) == b"cellXfs" => in_cell_xfs = false,
             Ok(Event::Eof) | Err(_) => break,
