@@ -377,8 +377,13 @@ impl Package {
             parts.insert(name, Part::Raw(data));
         }
 
+        let xml_budget_ok = |bytes: &[u8]| {
+            std::str::from_utf8(bytes)
+                .map(crate::xml_reference_work_within_budget)
+                .unwrap_or(true)
+        };
         let (ctypes, ct_meta_lossy, ct_rels_injected) = match parts.get(CONTENT_TYPES) {
-            Some(Part::Raw(bytes)) => match parse_content_types(bytes) {
+            Some(Part::Raw(bytes)) if xml_budget_ok(bytes) => match parse_content_types(bytes) {
                 Some((ctypes, injected)) => (ctypes, false, injected),
                 None => (ContentTypes::fallback(), true, false),
             },
@@ -391,6 +396,10 @@ impl Package {
             let Some(Part::Raw(bytes)) = parts.get(name) else {
                 continue;
             };
+            if !xml_budget_ok(bytes) {
+                meta_lossy = true;
+                continue;
+            }
             match parse_rels(bytes) {
                 Some(entries) => {
                     rels.insert(canonical_rels_key(name), entries);

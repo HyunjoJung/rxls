@@ -1604,7 +1604,7 @@ fn parse_sheet_tables(
             continue;
         };
         let cost = crate::limits::table_cost(&table.name, &table.columns, table.style.as_deref());
-        if !wb_budget.try_push_table(cost) {
+        if !wb_budget.try_push_table(table.columns.len(), cost) {
             break;
         }
         out.push(table);

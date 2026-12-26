@@ -1,7 +1,5 @@
 //! XLSX drawing anchors, images, shapes, and chart attachments.
 
-use std::io::Read;
-
 use quick_xml::events::{BytesRef, Event};
 use quick_xml::Reader;
 
@@ -589,12 +587,6 @@ fn image_format(path: &str) -> Option<ImageFmt> {
     }
 }
 
-enum DrawingPartRead {
-    Missing,
-    LimitExceeded,
-    Data(Vec<u8>),
-}
-
 fn drawing_part_declared_size(
     zip: &mut zip::ZipArchive<std::io::Cursor<&[u8]>>,
     path: &str,
@@ -607,29 +599,12 @@ fn drawing_part_bytes(
     zip: &mut zip::ZipArchive<std::io::Cursor<&[u8]>>,
     path: &str,
     max: u64,
-) -> DrawingPartRead {
+    inflate_budget: &mut crate::ziputil::ZipInflateBudget,
+) -> crate::ziputil::PartRead {
     let Some(index) = part_index(zip, path) else {
-        return DrawingPartRead::Missing;
+        return crate::ziputil::PartRead::Missing;
     };
-    let Ok(file) = zip.by_index(index) else {
-        return DrawingPartRead::Missing;
-    };
-    if file.size() > max {
-        return DrawingPartRead::LimitExceeded;
-    }
-    let mut data = Vec::new();
-    if file
-        .take(max.saturating_add(1))
-        .read_to_end(&mut data)
-        .is_err()
-    {
-        return DrawingPartRead::Missing;
-    }
-    if data.len() as u64 > max {
-        DrawingPartRead::LimitExceeded
-    } else {
-        DrawingPartRead::Data(data)
-    }
+    inflate_budget.read_bytes_raw(zip, index, max)
 }
 
 fn retain_unrepresented_drawing(mut sidecar: DrawingMetadata, metadata: &mut Vec<DrawingMetadata>) {
@@ -753,14 +728,14 @@ pub(super) fn read_sheet_drawings_bounded(
                     add_drawing_loss(&mut losses, StyleLossKind::LimitExceeded, 1);
                     continue;
                 }
-                let data = match drawing_part_bytes(zip, &media_path, max_read) {
-                    DrawingPartRead::Data(data) => data,
-                    DrawingPartRead::Missing => {
+                let data = match drawing_part_bytes(zip, &media_path, max_read, inflate_budget) {
+                    crate::ziputil::PartRead::Data(data) => data,
+                    crate::ziputil::PartRead::Missing => {
                         retain_unrepresented_drawing(drawing.metadata, &mut metadata);
                         add_drawing_loss(&mut losses, StyleLossKind::DrawingMetadataPartial, 1);
                         continue;
                     }
-                    DrawingPartRead::LimitExceeded => {
+                    crate::ziputil::PartRead::LimitExceeded => {
                         retain_unrepresented_drawing(drawing.metadata, &mut metadata);
                         add_drawing_loss(&mut losses, StyleLossKind::LimitExceeded, 1);
                         continue;
@@ -829,20 +804,24 @@ pub(super) fn read_sheet_drawings_bounded(
                     add_drawing_loss(&mut losses, StyleLossKind::LimitExceeded, 1);
                     continue;
                 }
-                let chart_bytes =
-                    match drawing_part_bytes(zip, &chart_path, MAX_XLSX_CHART_XML_BYTES) {
-                        DrawingPartRead::Data(data) => data,
-                        DrawingPartRead::Missing => {
-                            retain_unrepresented_drawing(drawing.metadata, &mut metadata);
-                            add_drawing_loss(&mut losses, StyleLossKind::DrawingMetadataPartial, 1);
-                            continue;
-                        }
-                        DrawingPartRead::LimitExceeded => {
-                            retain_unrepresented_drawing(drawing.metadata, &mut metadata);
-                            add_drawing_loss(&mut losses, StyleLossKind::LimitExceeded, 1);
-                            continue;
-                        }
-                    };
+                let chart_bytes = match drawing_part_bytes(
+                    zip,
+                    &chart_path,
+                    MAX_XLSX_CHART_XML_BYTES,
+                    inflate_budget,
+                ) {
+                    crate::ziputil::PartRead::Data(data) => data,
+                    crate::ziputil::PartRead::Missing => {
+                        retain_unrepresented_drawing(drawing.metadata, &mut metadata);
+                        add_drawing_loss(&mut losses, StyleLossKind::DrawingMetadataPartial, 1);
+                        continue;
+                    }
+                    crate::ziputil::PartRead::LimitExceeded => {
+                        retain_unrepresented_drawing(drawing.metadata, &mut metadata);
+                        add_drawing_loss(&mut losses, StyleLossKind::LimitExceeded, 1);
+                        continue;
+                    }
+                };
                 let Some(chart_work) = chart_bytes.len().checked_mul(XLSX_CHART_XML_SCAN_PASSES)
                 else {
                     retain_unrepresented_drawing(drawing.metadata, &mut metadata);

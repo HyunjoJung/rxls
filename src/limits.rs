@@ -42,17 +42,25 @@ pub(crate) const MAX_HYPERLINK_URL_BYTES: usize = 8_192;
 /// Maximum UTF-8 byte length for a comment author name.
 pub(crate) const MAX_COMMENT_AUTHOR_BYTES: usize = 1_024;
 
+/// Maximum UTF-8 byte length for a retained comment body (accommodates Excel's
+/// 32,767-character limit even for 3-byte CJK text).
+pub(crate) const MAX_COMMENT_TEXT_BYTES: usize = 131_072;
+
 /// Maximum UTF-8 byte length for a data-validation prompt, error, or formula.
 pub(crate) const MAX_DV_STRING_BYTES: usize = 8_192;
 
 /// Maximum UTF-8 byte length for a single decompiled binary formula string.
 pub(crate) const MAX_FORMULA_DECOMPILE_BYTES: usize = 65_536;
 
-/// Maximum cumulative string work inside one `ptg::decompile` invocation.
-pub(crate) const MAX_PTG_WORK_BYTES: usize = 262_144;
+/// Maximum raw `rgce` token stream length accepted for binary formula
+/// decompilation.
+pub(crate) const MAX_PTG_RGCE_BYTES: usize = 65_536;
 
-/// Workbook-wide formula decompilation output budget (32 MiB).
-pub(crate) const MAX_WORKBOOK_FORMULA_DECOMPILE_BYTES: usize = 32 << 20;
+/// Maximum cumulative string work inside one `ptg::decompile` invocation.
+pub(crate) const MAX_PTG_WORK_BYTES: usize = 1_048_576;
+
+/// Workbook-wide formula decompilation work budget (64 MiB).
+pub(crate) const MAX_WORKBOOK_FORMULA_DECOMPILE_BYTES: usize = 64 << 20;
 
 /// Maximum rich-text runs retained for a single cell or shared string.
 pub(crate) const MAX_RICH_RUNS_PER_CELL: usize = 4_096;
@@ -78,6 +86,10 @@ pub(crate) const MAX_WORKBOOK_COMMENTS: usize = 65_536;
 /// Workbook-wide retained tables / database ranges.
 #[cfg(any(feature = "xlsx", feature = "ods"))]
 pub(crate) const MAX_WORKBOOK_TABLES: usize = 4_096;
+
+/// Workbook-wide retained table columns across all tables / database ranges.
+#[cfg(any(feature = "xlsx", feature = "ods"))]
+pub(crate) const MAX_WORKBOOK_TABLE_COLUMNS: usize = 65_536;
 
 /// Maximum merged ranges retained for a single worksheet.
 pub(crate) const MAX_SHEET_MERGES: usize = 131_072;
@@ -106,7 +118,7 @@ pub(crate) const MAX_ARRAY_FORMULAS_PER_SHEET: usize = 16_384;
 
 /// Workbook-wide ODS row/column layout map entries.
 #[cfg(feature = "ods")]
-pub(crate) const MAX_ODS_LAYOUT_ENTRIES_WORKBOOK: usize = 1 << 18;
+pub(crate) const MAX_ODS_LAYOUT_ENTRIES_WORKBOOK: usize = 1 << 20;
 
 // Architecture-neutral retained-allocation allowances matching `xlsx::worksheet::cells`.
 #[cfg(feature = "xlsb")]
@@ -125,6 +137,7 @@ pub(crate) struct WorkbookBudget {
     #[cfg(any(feature = "xlsx", feature = "ods"))]
     pub(crate) image_remaining: usize,
     pub(crate) formula_work_remaining: usize,
+    pub(crate) truncated: bool,
     pub(crate) hyperlinks: usize,
     pub(crate) data_validations: usize,
     #[cfg(feature = "xlsx")]
@@ -132,6 +145,8 @@ pub(crate) struct WorkbookBudget {
     pub(crate) comments: usize,
     #[cfg(any(feature = "xlsx", feature = "ods"))]
     pub(crate) tables: usize,
+    #[cfg(any(feature = "xlsx", feature = "ods"))]
+    pub(crate) table_columns: usize,
     pub(crate) merges: usize,
     #[cfg(feature = "xlsx")]
     pub(crate) sparklines: usize,
@@ -154,6 +169,7 @@ impl WorkbookBudget {
             #[cfg(any(feature = "xlsx", feature = "ods"))]
             image_remaining: MAX_IMAGE_BYTES,
             formula_work_remaining: MAX_WORKBOOK_FORMULA_DECOMPILE_BYTES,
+            truncated: false,
             hyperlinks: 0,
             data_validations: 0,
             #[cfg(feature = "xlsx")]
@@ -161,6 +177,8 @@ impl WorkbookBudget {
             comments: 0,
             #[cfg(any(feature = "xlsx", feature = "ods"))]
             tables: 0,
+            #[cfg(any(feature = "xlsx", feature = "ods"))]
+            table_columns: 0,
             merges: 0,
             #[cfg(feature = "xlsx")]
             sparklines: 0,
@@ -171,7 +189,11 @@ impl WorkbookBudget {
     }
 
     pub(crate) fn is_text_truncated(&self) -> bool {
-        self.text_remaining == 0
+        self.text_remaining == 0 || self.truncated
+    }
+
+    pub(crate) fn mark_truncated(&mut self) {
+        self.truncated = true;
     }
 
     /// Charge a retained cell against the workbook text budget. Sets
@@ -221,10 +243,10 @@ impl WorkbookBudget {
         }
     }
 
-    #[cfg(feature = "xlsb")]
     pub(crate) fn charge_formula_work(&mut self, bytes: usize) -> bool {
         if bytes > self.formula_work_remaining {
             self.formula_work_remaining = 0;
+            self.truncated = true;
             false
         } else {
             self.formula_work_remaining -= bytes;
@@ -279,14 +301,24 @@ impl WorkbookBudget {
     }
 
     #[cfg(any(feature = "xlsx", feature = "ods"))]
-    pub(crate) fn try_push_table(&mut self, cost: usize) -> bool {
-        if self.tables >= MAX_WORKBOOK_TABLES {
+    pub(crate) fn can_add_table(&self, column_count: usize, min_cost: usize) -> bool {
+        self.tables < MAX_WORKBOOK_TABLES
+            && self.table_columns.saturating_add(column_count) <= MAX_WORKBOOK_TABLE_COLUMNS
+            && min_cost <= self.text_remaining
+    }
+
+    #[cfg(any(feature = "xlsx", feature = "ods"))]
+    pub(crate) fn try_push_table(&mut self, column_count: usize, cost: usize) -> bool {
+        if self.tables >= MAX_WORKBOOK_TABLES
+            || self.table_columns.saturating_add(column_count) > MAX_WORKBOOK_TABLE_COLUMNS
+        {
             return false;
         }
         if !self.charge_metadata(cost) {
             return false;
         }
         self.tables += 1;
+        self.table_columns += column_count;
         true
     }
 

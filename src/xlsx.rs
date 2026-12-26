@@ -404,7 +404,7 @@ pub(crate) fn open(bytes: &[u8]) -> Result<Workbook> {
                 &parsed_table.table.columns,
                 parsed_table.table.style.as_deref(),
             );
-            if !wb_budget.try_push_table(cost) {
+            if !wb_budget.try_push_table(parsed_table.table.columns.len(), cost) {
                 break;
             }
             parsed_tables.push(parsed_table);

@@ -1004,7 +1004,7 @@ fn table_from_database_range(
     }
     let name = crate::limits::truncate_utf8(db.name.clone(), crate::limits::MAX_NAME_BYTES);
     let cost = crate::limits::table_cost(&name, &columns, None);
-    if !wb_budget.try_push_table(cost) {
+    if !wb_budget.try_push_table(columns.len(), cost) {
         return None;
     }
     Some(Table {

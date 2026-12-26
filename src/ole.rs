@@ -178,16 +178,20 @@ mod tolerant {
     }
 
     /// Follow an allocation-table chain from `start`, returning the ordered ids.
-    /// Bounded by `max` to guarantee termination even on a corrupt cyclic table.
+    /// Bounded by `max` and visited-sector tracking to guarantee termination
+    /// without repeated traversal on a corrupt cyclic table.
     fn chain(table: &[u32], start: u32, max: usize) -> Vec<u32> {
         let mut out = Vec::new();
+        let mut seen = vec![false; table.len()];
         let mut cur = start;
         while cur != ENDOFCHAIN && cur != FREESECT && (cur as usize) < table.len() {
-            out.push(cur);
-            if out.len() > max {
-                break; // runaway / cycle guard
+            let idx = cur as usize;
+            if seen[idx] || out.len() >= max {
+                break;
             }
-            cur = table[cur as usize];
+            seen[idx] = true;
+            out.push(cur);
+            cur = table[idx];
         }
         out
     }
@@ -403,9 +407,12 @@ mod tolerant {
         // Streams >= the mini cutoff live in the regular FAT; smaller ones live
         // in the mini stream (the root entry's chain, carved into mini sectors).
         if wb_size as u64 >= parsed.mini_cutoff as u64 {
+            let max_sectors = wb_size
+                .div_ceil(parsed.sector_size)
+                .min(parsed.total_sectors);
             let mut data = read_chain(
                 bytes,
-                &chain(&parsed.fat, wb_start, parsed.total_sectors + 1),
+                &chain(&parsed.fat, wb_start, max_sectors),
                 parsed.sector_size,
             );
             data.truncate(wb_size);
@@ -434,15 +441,20 @@ mod tolerant {
             if minifat.is_empty() {
                 return DamagedRead::Invalid;
             }
-            // Grow as mini-sectors are actually appended (bounded by the minifat
-            // chain length) — never pre-reserve the attacker-declared `wb_size`.
+            // Grow as mini-sectors are actually appended (bounded by both the
+            // acyclic minifat chain and `wb_size`).
+            let max_mini_sectors = wb_size.div_ceil(parsed.mini_size).min(minifat.len());
             let mut data = Vec::new();
-            for mid in chain(&minifat, wb_start, minifat.len() + 1) {
+            for mid in chain(&minifat, wb_start, max_mini_sectors) {
+                if data.len() >= wb_size {
+                    break;
+                }
                 let Some(off) = (mid as usize).checked_mul(parsed.mini_size) else {
                     return DamagedRead::Invalid;
                 };
                 if let Some(slice) = mini_stream.get(off..off.saturating_add(parsed.mini_size)) {
-                    data.extend_from_slice(slice);
+                    let need = wb_size - data.len();
+                    data.extend_from_slice(&slice[..slice.len().min(need)]);
                 }
             }
             data.truncate(wb_size);

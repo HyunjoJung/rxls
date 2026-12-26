@@ -1,3 +1,4 @@
+use std::collections::HashSet;
 use std::io::{Read, Seek};
 
 use crate::{Error, Result};
@@ -65,20 +66,65 @@ pub(crate) fn eocd_entry_count(bytes: &[u8]) -> Option<u64> {
     Some(entries64)
 }
 
+/// Result of a bounded ZIP part read against [`ZipInflateBudget`].
+pub(crate) enum PartRead {
+    Missing,
+    LimitExceeded,
+    Data(Vec<u8>),
+}
+
 /// Workbook-wide cumulative inflated-byte budget across all ZIP part reads.
 pub(crate) struct ZipInflateBudget {
     remaining: u64,
+    failed_parts: HashSet<usize>,
 }
 
 impl Default for ZipInflateBudget {
     fn default() -> Self {
         Self {
             remaining: crate::limits::MAX_WORKBOOK_INFLATED_BYTES,
+            failed_parts: HashSet::new(),
         }
     }
 }
 
 impl ZipInflateBudget {
+    pub(crate) fn read_bytes_raw<R: Read + Seek>(
+        &mut self,
+        zip: &mut zip::ZipArchive<R>,
+        idx: usize,
+        max_part: u64,
+    ) -> PartRead {
+        if self.failed_parts.contains(&idx) {
+            return PartRead::Missing;
+        }
+        let cap = max_part.min(self.remaining);
+        if cap == 0 {
+            return PartRead::LimitExceeded;
+        }
+        let Ok(file) = zip.by_index(idx) else {
+            self.failed_parts.insert(idx);
+            return PartRead::Missing;
+        };
+        if file.size() > cap {
+            return PartRead::LimitExceeded;
+        }
+        let mut out = Vec::new();
+        let res = file.take(cap.saturating_add(1)).read_to_end(&mut out);
+        // Always charge the bytes actually inflated, even if the read failed
+        // midway (e.g. CRC mismatch, truncated deflate stream, or oversize).
+        self.remaining = self.remaining.saturating_sub(out.len() as u64);
+        if res.is_err() {
+            self.failed_parts.insert(idx);
+            return PartRead::Missing;
+        }
+        if (out.len() as u64) > cap {
+            self.failed_parts.insert(idx);
+            return PartRead::LimitExceeded;
+        }
+        PartRead::Data(out)
+    }
+
     #[cfg(any(feature = "xlsb", feature = "ods"))]
     pub(crate) fn read_bytes<R: Read + Seek>(
         &mut self,
@@ -86,24 +132,10 @@ impl ZipInflateBudget {
         idx: usize,
         max_part: u64,
     ) -> Option<Vec<u8>> {
-        let cap = max_part.min(self.remaining);
-        if cap == 0 {
-            return None;
+        match self.read_bytes_raw(zip, idx, max_part) {
+            PartRead::Data(data) => Some(data),
+            PartRead::Missing | PartRead::LimitExceeded => None,
         }
-        let file = zip.by_index(idx).ok()?;
-        if file.size() > cap {
-            return None;
-        }
-        let mut out = Vec::new();
-        file.take(cap.saturating_add(1))
-            .read_to_end(&mut out)
-            .ok()?;
-        let read = u64::try_from(out.len()).ok()?;
-        if read > cap {
-            return None;
-        }
-        self.remaining -= read;
-        Some(out)
     }
 
     pub(crate) fn read_string<R: Read + Seek>(
@@ -112,24 +144,17 @@ impl ZipInflateBudget {
         idx: usize,
         max_part: u64,
     ) -> Option<String> {
-        let cap = max_part.min(self.remaining);
-        if cap == 0 {
-            return None;
+        let bytes = match self.read_bytes_raw(zip, idx, max_part) {
+            PartRead::Data(data) => data,
+            PartRead::Missing | PartRead::LimitExceeded => return None,
+        };
+        match String::from_utf8(bytes) {
+            Ok(s) => Some(s),
+            Err(_) => {
+                self.failed_parts.insert(idx);
+                None
+            }
         }
-        let file = zip.by_index(idx).ok()?;
-        if file.size() > cap {
-            return None;
-        }
-        let mut out = String::new();
-        file.take(cap.saturating_add(1))
-            .read_to_string(&mut out)
-            .ok()?;
-        let read = u64::try_from(out.len()).ok()?;
-        if read > cap {
-            return None;
-        }
-        self.remaining -= read;
-        Some(out)
     }
 }
 
