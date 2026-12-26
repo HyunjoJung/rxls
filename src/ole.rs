@@ -35,7 +35,7 @@ pub(crate) fn read_workbook_stream(bytes: &[u8]) -> Result<WorkbookStream> {
         return Err(Error::NotOle2);
     }
     // Fast path: the well-tested `cfb` crate.
-    match cfb::CompoundFile::open(Cursor::new(bytes.to_vec())) {
+    match cfb::CompoundFile::open(Cursor::new(bytes)) {
         Ok(mut cfb) => {
             for name in ["/Workbook", "/Book"] {
                 if cfb.exists(name) && cfb.is_stream(name) {
@@ -77,15 +77,14 @@ pub(crate) fn read_workbook_stream(bytes: &[u8]) -> Result<WorkbookStream> {
 
 /// Read a container that the `cfb` crate rejects or had to repair.
 fn read_damaged_container(bytes: &[u8]) -> Result<WorkbookStream> {
-    if tolerant::has_streams(bytes, &["EncryptedPackage", "EncryptionInfo"]) {
-        return Err(Error::EncryptedPackage);
-    }
-    tolerant::read_workbook_stream(bytes)
-        .map(|bytes| WorkbookStream {
+    match tolerant::read_damaged_workbook(bytes) {
+        tolerant::DamagedRead::Encrypted => Err(Error::EncryptedPackage),
+        tolerant::DamagedRead::Workbook(bytes) => Ok(WorkbookStream {
             bytes,
             container_mode: crate::ContainerParseMode::TolerantCfbDirectoryWalk,
-        })
-        .ok_or(Error::InvalidCfb("not a valid .xls compound file"))
+        }),
+        tolerant::DamagedRead::Invalid => Err(Error::InvalidCfb("not a valid .xls compound file")),
+    }
 }
 
 /// Since 0.16 the `cfb` crate opens some malformed containers by cutting chains
@@ -98,8 +97,8 @@ fn is_strictly_valid(bytes: &[u8]) -> bool {
 
 /// Read a stream and require the size its directory entry declares ([MS-CFB]
 /// 2.6.1). A cut chain otherwise ends early without an error.
-fn read_whole_stream(
-    cfb: &mut cfb::CompoundFile<Cursor<Vec<u8>>>,
+fn read_whole_stream<R: Read + std::io::Seek>(
+    cfb: &mut cfb::CompoundFile<R>,
     name: &str,
 ) -> std::io::Result<Vec<u8>> {
     let mut stream = cfb.open_stream(name)?;
@@ -111,20 +110,38 @@ fn read_whole_stream(
     Ok(buf)
 }
 
-/// Read an optional root-level OLE stream by trying the provided names in order.
-/// Metadata streams are advisory: callers should treat `None` as "not present"
-/// rather than a workbook parse failure.
-pub(crate) fn read_optional_stream(bytes: &[u8], names: &[&str]) -> Option<Vec<u8>> {
+/// Read bounded optional root-level OLE metadata streams in a single CFB open.
+/// Advisory property streams larger than `max_bytes` are skipped.
+pub(crate) fn read_optional_streams(
+    bytes: &[u8],
+    name_sets: &[&[&str]],
+    max_bytes: u64,
+) -> Vec<Option<Vec<u8>>> {
+    let mut results = vec![None; name_sets.len()];
     if !is_ole2(bytes) {
-        return None;
+        return results;
     }
-    let mut cfb = cfb::CompoundFile::open(Cursor::new(bytes.to_vec())).ok()?;
-    for name in names {
-        if cfb.exists(name) && cfb.is_stream(name) {
-            return read_whole_stream(&mut cfb, name).ok();
+    let Ok(mut cfb) = cfb::CompoundFile::open(Cursor::new(bytes)) else {
+        return results;
+    };
+    for (slot, names) in results.iter_mut().zip(name_sets) {
+        for name in *names {
+            if cfb.exists(name) && cfb.is_stream(name) {
+                if let Ok(stream) = cfb.open_stream(name) {
+                    if stream.len() <= max_bytes {
+                        let mut buf = Vec::new();
+                        if stream.take(max_bytes + 1).read_to_end(&mut buf).is_ok()
+                            && buf.len() as u64 <= max_bytes
+                        {
+                            *slot = Some(buf);
+                            break;
+                        }
+                    }
+                }
+            }
         }
     }
-    None
+    results
 }
 
 /// A minimal, panic-free OLE2/CFB reader used only as a fallback for containers
@@ -224,25 +241,45 @@ mod tolerant {
         }
 
         // --- DIFAT: 109 inline FAT-sector ids + any chained DIFAT sectors ---
+        // A file with `total_sectors` sectors can address at most
+        // `ceil(total_sectors / entries_per_sector)` FAT sectors; deduplicate
+        // both DIFAT chain hops and FAT sector ids so cyclic or repeated
+        // entries cannot grow the allocation table beyond the file geometry.
+        let max_fat_sectors = total_sectors.div_ceil(entries_per_sector).max(1);
+        let mut seen_fat = std::collections::HashSet::new();
         let mut fat_sectors: Vec<u32> = Vec::new();
         for i in 0..109 {
+            if fat_sectors.len() >= max_fat_sectors {
+                break;
+            }
             if let Some(s) = u32le(bytes, 0x4C + i * 4) {
-                if (s as usize) < total_sectors {
+                if (s as usize) < total_sectors && seen_fat.insert(s) {
                     fat_sectors.push(s);
                 }
             }
         }
+        let mut seen_difat = std::collections::HashSet::new();
         let mut difat = difat_start;
         let mut guard = 0usize;
-        while difat != ENDOFCHAIN && difat != FREESECT && (difat as usize) < total_sectors {
+        while difat != ENDOFCHAIN
+            && difat != FREESECT
+            && (difat as usize) < total_sectors
+            && fat_sectors.len() < max_fat_sectors
+        {
+            if !seen_difat.insert(difat) {
+                break;
+            }
             guard += 1;
             if guard > total_sectors || guard as u32 > num_difat.saturating_add(1) {
                 break;
             }
             let off = sector_offset(difat, sector_size)?;
             for i in 0..entries_per_sector - 1 {
+                if fat_sectors.len() >= max_fat_sectors {
+                    break;
+                }
                 if let Some(s) = u32le(bytes, off + i * 4) {
-                    if (s as usize) < total_sectors {
+                    if (s as usize) < total_sectors && seen_fat.insert(s) {
                         fat_sectors.push(s);
                     }
                 }
@@ -251,10 +288,17 @@ mod tolerant {
         }
 
         // --- FAT: concatenate u32 entries from every FAT sector ---
-        let mut fat: Vec<u32> = Vec::with_capacity(fat_sectors.len() * entries_per_sector);
-        for &fs in &fat_sectors {
+        let max_fat_entries = fat_sectors
+            .len()
+            .saturating_mul(entries_per_sector)
+            .min(total_sectors.saturating_add(entries_per_sector));
+        let mut fat: Vec<u32> = Vec::with_capacity(max_fat_entries);
+        'fat: for &fs in &fat_sectors {
             let off = sector_offset(fs, sector_size)?;
             for i in 0..entries_per_sector {
+                if fat.len() >= max_fat_entries {
+                    break 'fat;
+                }
                 fat.push(u32le(bytes, off + i * 4).unwrap_or(FREESECT));
             }
         }
@@ -296,32 +340,22 @@ mod tolerant {
         Some(name)
     }
 
-    pub(super) fn has_streams(bytes: &[u8], names: &[&str]) -> bool {
-        let Some(parsed) = parse(bytes) else {
-            return false;
-        };
-        let mut seen = vec![false; names.len()];
-        for entry in parsed.dir.as_chunks::<128>().0 {
-            if entry.get(66).copied().unwrap_or(0) != 2 {
-                continue;
-            }
-            let Some(name) = entry_name(entry) else {
-                continue;
-            };
-            for (idx, wanted) in names.iter().enumerate() {
-                if name == *wanted {
-                    seen[idx] = true;
-                }
-            }
-        }
-        seen.into_iter().all(|matched| matched)
+    pub(super) enum DamagedRead {
+        Encrypted,
+        Workbook(Vec<u8>),
+        Invalid,
     }
 
-    pub(super) fn read_workbook_stream(bytes: &[u8]) -> Option<Vec<u8>> {
-        let parsed = parse(bytes)?;
+    pub(super) fn read_damaged_workbook(bytes: &[u8]) -> DamagedRead {
+        let Some(parsed) = parse(bytes) else {
+            return DamagedRead::Invalid;
+        };
 
-        // Linear scan: capture the root entry (object type 5 — anchors the mini
-        // stream) and the workbook stream (object type 2, named Workbook/Book).
+        // Linear scan: capture encrypted-package markers, root entry (type 5 —
+        // anchors the mini stream), and workbook stream (type 2, Workbook/Book)
+        // in one pass.
+        let mut saw_encrypted_pkg = false;
+        let mut saw_encryption_info = false;
         let mut root: Option<u32> = None; // root entry's starting sector
         let mut wb: Option<(u32, u64)> = None; // (start sector, byte size)
         let mut wb_is_book = true; // prefer "Workbook" (BIFF8) over "Book" (BIFF5/7)
@@ -338,6 +372,11 @@ mod tolerant {
             let Some(name) = entry_name(entry) else {
                 continue;
             };
+            if name == "EncryptedPackage" {
+                saw_encrypted_pkg = true;
+            } else if name == "EncryptionInfo" {
+                saw_encryption_info = true;
+            }
             let size = u64le(entry, 120).unwrap_or(0);
             if name == "Workbook" {
                 wb = Some((start, size));
@@ -347,13 +386,18 @@ mod tolerant {
             }
         }
 
-        let (wb_start, wb_size) = wb?;
+        if saw_encrypted_pkg && saw_encryption_info {
+            return DamagedRead::Encrypted;
+        }
+        let Some((wb_start, wb_size)) = wb else {
+            return DamagedRead::Invalid;
+        };
         let wb_size = wb_size as usize;
         // The directory `size` field is attacker-controlled; a stream can never be
         // larger than its container, so reject an absurd declared size before any
         // allocation (otherwise a 2.5 KB file can demand a multi-GiB `Vec`).
         if wb_size > bytes.len() {
-            return None;
+            return DamagedRead::Invalid;
         }
 
         // Streams >= the mini cutoff live in the regular FAT; smaller ones live
@@ -365,11 +409,14 @@ mod tolerant {
                 parsed.sector_size,
             );
             data.truncate(wb_size);
-            Some(data)
+            DamagedRead::Workbook(data)
         } else {
+            let Some(root_start) = root else {
+                return DamagedRead::Invalid;
+            };
             let mini_stream = read_chain(
                 bytes,
-                &chain(&parsed.fat, root?, parsed.total_sectors + 1),
+                &chain(&parsed.fat, root_start, parsed.total_sectors + 1),
                 parsed.sector_size,
             );
             let minifat_bytes = read_chain(
@@ -385,19 +432,21 @@ mod tolerant {
                 .map(u32::from_le_bytes)
                 .collect();
             if minifat.is_empty() {
-                return None;
+                return DamagedRead::Invalid;
             }
             // Grow as mini-sectors are actually appended (bounded by the minifat
             // chain length) — never pre-reserve the attacker-declared `wb_size`.
             let mut data = Vec::new();
             for mid in chain(&minifat, wb_start, minifat.len() + 1) {
-                let off = (mid as usize).checked_mul(parsed.mini_size)?;
+                let Some(off) = (mid as usize).checked_mul(parsed.mini_size) else {
+                    return DamagedRead::Invalid;
+                };
                 if let Some(slice) = mini_stream.get(off..off.saturating_add(parsed.mini_size)) {
                     data.extend_from_slice(slice);
                 }
             }
             data.truncate(wb_size);
-            Some(data)
+            DamagedRead::Workbook(data)
         }
     }
 }

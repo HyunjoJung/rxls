@@ -549,6 +549,7 @@ pub(super) fn parse_note_sh(data: &[u8], ctx: Ctx) -> Option<XlsNoteSh> {
     let col = u16le(data, 2)?;
     let id_obj = u16le(data, 6)?;
     let (author, _used) = read_xl_unicode_string(data, 8, ctx)?;
+    let author = crate::limits::truncate_utf8(author, crate::limits::MAX_COMMENT_AUTHOR_BYTES);
     Some(XlsNoteSh {
         row,
         col,
@@ -557,7 +558,11 @@ pub(super) fn parse_note_sh(data: &[u8], ctx: Ctx) -> Option<XlsNoteSh> {
     })
 }
 
-pub(super) fn parse_dv(data: &[u8], ctx: Ctx) -> Vec<DataValidation> {
+pub(super) fn parse_dv(
+    data: &[u8],
+    ctx: Ctx,
+    wb_budget: &mut crate::limits::WorkbookBudget,
+) -> Vec<DataValidation> {
     let Some(flags) = u32le(data, 0) else {
         return Vec::new();
     };
@@ -595,6 +600,14 @@ pub(super) fn parse_dv(data: &[u8], ctx: Ctx) -> Vec<DataValidation> {
         return Vec::new();
     };
 
+    let cap = crate::limits::MAX_DV_STRING_BYTES;
+    let prompt_title = crate::limits::truncate_utf8(prompt_title, cap);
+    let prompt_message = crate::limits::truncate_utf8(prompt_message, cap);
+    let error_title = crate::limits::truncate_utf8(error_title, cap);
+    let error_message = crate::limits::truncate_utf8(error_message, cap);
+    let formula1 = crate::limits::truncate_utf8(formula1, cap);
+    let formula2 = crate::limits::truncate_utf8(formula2, cap);
+
     let prompt = if prompt_title.is_empty() && prompt_message.is_empty() {
         None
     } else {
@@ -618,13 +631,18 @@ pub(super) fn parse_dv(data: &[u8], ctx: Ctx) -> Vec<DataValidation> {
         error,
     };
 
-    ranges
-        .into_iter()
-        .map(|sqref| DataValidation {
+    let cost = crate::limits::data_validation_cost(&base);
+    let mut out = Vec::new();
+    for sqref in ranges {
+        if !wb_budget.try_push_data_validation(cost) {
+            break;
+        }
+        out.push(DataValidation {
             sqref,
             ..base.clone()
-        })
-        .collect()
+        });
+    }
+    out
 }
 
 fn parse_dv_kind(value: u32) -> Option<DvKind> {
@@ -757,6 +775,8 @@ pub(super) fn formula_context<'a>(
     }
 }
 
+pub(super) type StaticFormulaCache = HashMap<(usize, u32, u16), String>;
+
 #[allow(clippy::too_many_arguments)]
 fn decompile_formula_source(
     rgce: &[u8],
@@ -766,17 +786,32 @@ fn decompile_formula_source(
     col: u16,
     ctx: Ctx,
     definitions: &FormulaDefinitions,
+    static_cache: &StaticFormulaCache,
+    formula_work: &mut usize,
     sheet_names: &[String],
     extern_sheets: &[crate::ptg::ExternSheet],
     external_names: &[Vec<String>],
     defined_names: &[String],
 ) -> Option<String> {
+    if *formula_work == 0 {
+        return None;
+    }
     let (tokens, extra, base_row, base_col) =
         if let Some((anchor_row, anchor_col)) = crate::ptg::exp_anchor(rgce, rgb_extra, false) {
-            let definition = definitions.get(&(sheet_idx, anchor_row, anchor_col))?;
+            let key = (sheet_idx, anchor_row, anchor_col);
+            let definition = definitions.get(&key)?;
             let (row_first, col_first, row_last, col_last) = definition.range;
             if row < row_first || row > row_last || col < col_first || col > col_last {
                 return None;
+            }
+            if let Some(cached) = static_cache.get(&key) {
+                let cost = cached.len().max(16);
+                if cost > *formula_work {
+                    *formula_work = 0;
+                    return None;
+                }
+                *formula_work -= cost;
+                return (!cached.is_empty()).then(|| cached.clone());
             }
             let (base_row, base_col) = if definition.is_array {
                 definition.anchor
@@ -802,9 +837,16 @@ fn decompile_formula_source(
         defined_names,
     );
     let formula = crate::ptg::decompile_parsed_with_context(tokens, extra, &context);
+    let cost = formula.len().max(tokens.len()).max(16);
+    if cost > *formula_work {
+        *formula_work = 0;
+        return None;
+    }
+    *formula_work -= cost;
     (!formula.is_empty()).then_some(formula)
 }
 
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 pub(super) fn apply_formula_definition(
     sheet_idx: usize,
@@ -818,6 +860,44 @@ pub(super) fn apply_formula_definition(
     external_names: &[Vec<String>],
     defined_names: &[String],
 ) {
+    let mut formula_work = crate::limits::MAX_WORKBOOK_FORMULA_DECOMPILE_BYTES;
+    let mut static_cache = StaticFormulaCache::new();
+    apply_formula_definition_indexed(
+        sheet_idx,
+        definition,
+        cells,
+        None,
+        &mut static_cache,
+        last_formula,
+        budget,
+        &mut formula_work,
+        ctx,
+        sheet_names,
+        extern_sheets,
+        external_names,
+        defined_names,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn apply_formula_definition_indexed(
+    sheet_idx: usize,
+    definition: &FormulaDefinition,
+    cells: &mut [CellEntry],
+    formula_cell_indices: Option<&HashMap<(u32, u16), usize>>,
+    static_cache: &mut StaticFormulaCache,
+    last_formula: &mut Option<PendingFormula>,
+    budget: &mut usize,
+    formula_work: &mut usize,
+    ctx: Ctx,
+    sheet_names: &[String],
+    extern_sheets: &[crate::ptg::ExternSheet],
+    external_names: &[Vec<String>],
+    defined_names: &[String],
+) {
+    if *formula_work == 0 {
+        return;
+    }
     let context = formula_context(
         ctx,
         definition.anchor.0,
@@ -827,24 +907,46 @@ pub(super) fn apply_formula_definition(
         external_names,
         defined_names,
     );
-    let formula = crate::ptg::decompile_parsed_with_context(
-        &definition.rgce,
-        &definition.rgb_extra,
-        &context,
-    );
+    let (formula, used_relative_ref) =
+        crate::ptg::decompile_parsed_with_meta(&definition.rgce, &definition.rgb_extra, &context);
+    let work_cost = formula.len().max(definition.rgce.len()).max(16);
+    if work_cost > *formula_work {
+        *formula_work = 0;
+        return;
+    }
+    *formula_work -= work_cost;
     if formula.is_empty() {
         return;
+    }
+    if (!used_relative_ref || definition.is_array) && static_cache.len() < 65_536 {
+        static_cache.insert(
+            (sheet_idx, definition.anchor.0, definition.anchor.1),
+            formula.clone(),
+        );
     }
     if let Some((si, row, col, _ixfe, source)) = last_formula.as_mut() {
         if (*si, *row, *col) == (sheet_idx, definition.anchor.0, definition.anchor.1) {
             *source = Some(formula.clone());
         }
     }
-    if let Some(cell) = cells
-        .iter_mut()
-        .rev()
-        .find(|cell| cell.row == definition.anchor.0 && cell.col == definition.anchor.1)
+    let target_cell = if let Some(last) = cells
+        .last_mut()
+        .filter(|cell| cell.row == definition.anchor.0 && cell.col == definition.anchor.1)
     {
+        Some(last)
+    } else if let Some(indices) = formula_cell_indices {
+        indices
+            .get(&definition.anchor)
+            .copied()
+            .and_then(|idx| cells.get_mut(idx))
+            .filter(|cell| cell.row == definition.anchor.0 && cell.col == definition.anchor.1)
+    } else {
+        cells
+            .iter_mut()
+            .rev()
+            .find(|cell| cell.row == definition.anchor.0 && cell.col == definition.anchor.1)
+    };
+    if let Some(cell) = target_cell {
         match &mut cell.value {
             Cell::Formula {
                 formula: source, ..
@@ -884,6 +986,7 @@ pub(super) fn apply_formula_definition(
     }
 }
 
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 pub(super) fn decode_cell(
     typ: u16,
@@ -902,6 +1005,54 @@ pub(super) fn decode_cell(
     defined_names: &[String],
     ctx: Ctx,
     formula_definitions: &FormulaDefinitions,
+) {
+    let mut formula_work = crate::limits::MAX_WORKBOOK_FORMULA_DECOMPILE_BYTES;
+    let static_cache = StaticFormulaCache::new();
+    let mut indices = HashMap::new();
+    decode_cell_indexed(
+        typ,
+        data,
+        sst,
+        sheet_idx,
+        cells,
+        &mut indices,
+        last_formula,
+        formats,
+        budget,
+        &mut formula_work,
+        styles,
+        style_budget,
+        sheet_names,
+        extern_sheets,
+        external_names,
+        defined_names,
+        ctx,
+        formula_definitions,
+        &static_cache,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn decode_cell_indexed(
+    typ: u16,
+    data: &[u8],
+    sst: &[String],
+    sheet_idx: usize,
+    cells: &mut Vec<CellEntry>,
+    formula_cell_indices: &mut HashMap<(u32, u16), usize>,
+    last_formula: &mut Option<PendingFormula>,
+    formats: &Formats,
+    budget: &mut usize,
+    formula_work: &mut usize,
+    styles: &XlsStyles,
+    style_budget: &mut usize,
+    sheet_names: &[String],
+    extern_sheets: &[crate::ptg::ExternSheet],
+    external_names: &[Vec<String>],
+    defined_names: &[String],
+    ctx: Ctx,
+    formula_definitions: &FormulaDefinitions,
+    static_cache: &StaticFormulaCache,
 ) {
     if *budget == 0 {
         return; // text budget exhausted — stop accumulating
@@ -1037,12 +1188,15 @@ pub(super) fn decode_cell(
                     col,
                     ctx,
                     formula_definitions,
+                    static_cache,
+                    formula_work,
                     sheet_names,
                     extern_sheets,
                     external_names,
                     defined_names,
                 )
             });
+            let before_len = cells.len();
             if let Some(res) = data.get(6..14) {
                 if res[6] == 0xFF && res[7] == 0xFF {
                     match res[0] {
@@ -1140,6 +1294,9 @@ pub(super) fn decode_cell(
                     }
                 }
             }
+            if cells.len() > before_len {
+                formula_cell_indices.insert((row, col), cells.len() - 1);
+            }
         }
         _ => {}
     }
@@ -1236,12 +1393,12 @@ pub(super) fn decode_string_cell(
                 read_continued_xl_string(chunks, 6, ctx)
             };
             if let Some(s) = decoded {
-                if typ == RSTRING {
-                    let runs = parse_rstring_runs(first, 6, ctx, &s, styles);
-                    if !runs.is_empty() {
-                        rich.insert((u32::from(row), col), runs);
-                    }
-                }
+                let before_len = cells.len();
+                let run_candidates = if typ == RSTRING {
+                    parse_rstring_runs(first, 6, ctx, &s, styles)
+                } else {
+                    Vec::new()
+                };
                 push_text(
                     cells,
                     u32::from(row),
@@ -1253,6 +1410,13 @@ pub(super) fn decode_string_cell(
                     style_budget,
                     budget,
                 );
+                if cells.len() > before_len && !run_candidates.is_empty() {
+                    let run_cost = crate::limits::retained_runs_cost(&run_candidates);
+                    if run_cost <= *budget {
+                        *budget -= run_cost;
+                        rich.insert((u32::from(row), col), run_candidates);
+                    }
+                }
             }
         }
         // STRING is the cached string result of the preceding FORMULA.
@@ -1330,8 +1494,11 @@ fn parse_rstring_runs(
     }
     pos = pos.saturating_add(cch.saturating_mul(if flags & 0x01 != 0 { 2 } else { 1 }));
     let available = data.len().saturating_sub(pos) / 4;
-    let mut starts = Vec::with_capacity(run_count.min(available));
-    for index in 0..run_count.min(available) {
+    let count = run_count
+        .min(available)
+        .min(crate::limits::MAX_RICH_RUNS_PER_CELL);
+    let mut starts = Vec::with_capacity(count);
+    for index in 0..count {
         if let (Some(start), Some(font_index)) = (
             u16le(data, pos + index * 4),
             u16le(data, pos + index * 4 + 2),
@@ -1342,29 +1509,42 @@ fn parse_rstring_runs(
     starts.sort_unstable_by_key(|&(start, _)| start);
     starts.dedup_by_key(|entry| entry.0);
 
-    let text_units = text.encode_utf16().count();
+    // Slice the text in a single linear forward pass over UTF-16 unit offsets.
     let mut runs = Vec::with_capacity(starts.len());
+    let mut chars = text.char_indices().peekable();
+    let mut cur_unit = 0usize;
+    let mut cur_byte = 0usize;
     for (index, (start, font_index)) in starts.iter().copied().enumerate() {
-        if start >= text_units {
-            continue;
-        }
         let end = starts
             .get(index + 1)
             .map(|&(next, _)| next)
-            .unwrap_or(text_units)
-            .min(text_units);
-        let mut unit = 0usize;
-        let fragment = text
-            .chars()
-            .filter(|ch| {
-                let position = unit;
-                unit += ch.len_utf16();
-                position >= start && position < end
-            })
-            .collect::<String>();
-        if !fragment.is_empty() {
+            .unwrap_or(usize::MAX);
+        while let Some(&(byte_idx, ch)) = chars.peek() {
+            if cur_unit >= start {
+                cur_byte = byte_idx;
+                break;
+            }
+            cur_unit += ch.len_utf16();
+            cur_byte = byte_idx + ch.len_utf8();
+            chars.next();
+        }
+        if cur_unit < start {
+            break;
+        }
+        let slice_start = cur_byte;
+        let mut slice_end = slice_start;
+        while let Some(&(byte_idx, ch)) = chars.peek() {
+            if cur_unit >= end {
+                break;
+            }
+            cur_unit += ch.len_utf16();
+            slice_end = byte_idx + ch.len_utf8();
+            cur_byte = slice_end;
+            chars.next();
+        }
+        if slice_end > slice_start {
             runs.push(crate::TextRun::new(
-                fragment,
+                text[slice_start..slice_end].to_string(),
                 styles.font(font_index).unwrap_or_default(),
             ));
         }
@@ -1570,7 +1750,10 @@ pub(super) fn apply_wsbool_outline(data: &[u8], sheet: &mut Sheet) {
     sheet.outline_summary_right = flags & 0x0080 != 0;
 }
 
-pub(super) fn parse_hlink(data: &[u8]) -> Vec<(u32, u16, String)> {
+pub(super) fn parse_hlink(
+    data: &[u8],
+    wb_budget: &mut crate::limits::WorkbookBudget,
+) -> Vec<(u32, u16, String)> {
     if data.len() < 8 {
         return Vec::new();
     }
@@ -1585,6 +1768,7 @@ pub(super) fn parse_hlink(data: &[u8]) -> Vec<(u32, u16, String)> {
     let Some(url) = hlink_url(data) else {
         return Vec::new();
     };
+    let url = crate::limits::truncate_utf8(url, crate::limits::MAX_HYPERLINK_URL_BYTES);
 
     let first_row = u32::from(rf.min(rl));
     let last_row = u32::from(rf.max(rl));
@@ -1593,7 +1777,7 @@ pub(super) fn parse_hlink(data: &[u8]) -> Vec<(u32, u16, String)> {
     let mut out = Vec::new();
     'rows: for row in first_row..=last_row {
         for col in first_col..=last_col {
-            if out.len() >= MAX_HLINK_ANCHORS {
+            if out.len() >= MAX_HLINK_ANCHORS || !wb_budget.try_push_hyperlink(url.len()) {
                 break 'rows;
             }
             out.push((row, col, url.clone()));
@@ -1603,23 +1787,46 @@ pub(super) fn parse_hlink(data: &[u8]) -> Vec<(u32, u16, String)> {
 }
 
 fn hlink_url(data: &[u8]) -> Option<String> {
-    for off in 8..data.len().saturating_sub(6) {
-        let Some(cch) = u32le(data, off).map(|n| n as usize) else {
-            continue;
-        };
-        if !(1..=2048).contains(&cch) {
-            continue;
-        }
-        let start = off + 4;
-        let end = start.checked_add(cch.checked_mul(2)?)?;
-        if end > data.len() {
-            continue;
-        }
-        if let Some(url) = decode_hlink_url_units(&data[start..end]) {
-            return Some(url);
+    // [MS-OSHARED] 2.3.7.6: URL Moniker CLSID {79EAC9E0-BAF9-11CE-8C82-00AA004BA90B}.
+    const URL_MONIKER_GUID: [u8; 16] = [
+        0xE0, 0xC9, 0xEA, 0x79, 0xF9, 0xBA, 0xCE, 0x11, 0x8C, 0x82, 0x00, 0xAA, 0x00, 0x4B, 0xA9,
+        0x0B,
+    ];
+    if let Some(pos) = data
+        .get(8..)
+        .and_then(|tail| tail.windows(16).position(|w| w == URL_MONIKER_GUID))
+    {
+        let len_off = 8 + pos + 16;
+        if let Some(byte_len) = u32le(data, len_off).map(|n| n as usize) {
+            if (2..=4096).contains(&byte_len) {
+                if let Some(slice) = data.get(len_off + 4..len_off + 4 + byte_len) {
+                    if let Some(url) = decode_hlink_url_units(slice) {
+                        return Some(url);
+                    }
+                }
+            }
         }
     }
-    for off in 8..data.len().saturating_sub(2) {
+    // Compatibility fallback: only decode UTF-16LE URLs at offsets that start
+    // with an ASCII external-scheme prefix in UTF-16LE, avoiding quadratic
+    // decoding across non-URL binary payloads.
+    for off in 8..data.len().saturating_sub(14) {
+        if !starts_with_utf16le_scheme(&data[off..]) {
+            continue;
+        }
+        if off >= 12 {
+            if let Some(cch) = u32le(data, off - 4).map(|n| n as usize) {
+                if (1..=2048).contains(&cch) {
+                    if let Some(end) = off.checked_add(cch.saturating_mul(2)) {
+                        if let Some(slice) = data.get(off..end) {
+                            if let Some(url) = decode_hlink_url_units(slice) {
+                                return Some(url);
+                            }
+                        }
+                    }
+                }
+            }
+        }
         if let Some(url) = decode_hlink_zero_terminated(&data[off..]) {
             return Some(url);
         }
@@ -1627,9 +1834,19 @@ fn hlink_url(data: &[u8]) -> Option<String> {
     None
 }
 
+fn starts_with_utf16le_scheme(bytes: &[u8]) -> bool {
+    const PREFIXES: [&[u8]; 4] = [b"http://", b"https://", b"ftp://", b"mailto:"];
+    PREFIXES.iter().any(|prefix| {
+        bytes.len() >= prefix.len() * 2
+            && prefix.iter().enumerate().all(|(idx, &expected)| {
+                bytes[idx * 2].to_ascii_lowercase() == expected && bytes[idx * 2 + 1] == 0
+            })
+    })
+}
+
 fn decode_hlink_url_units(bytes: &[u8]) -> Option<String> {
-    let mut units = Vec::with_capacity(bytes.len() / 2);
-    for &chunk in bytes.as_chunks::<2>().0 {
+    let mut units = Vec::with_capacity((bytes.len() / 2).min(2048));
+    for &chunk in bytes.as_chunks::<2>().0.iter().take(2048) {
         let unit = u16::from_le_bytes(chunk);
         if unit == 0 {
             break;
@@ -1645,19 +1862,12 @@ fn decode_hlink_zero_terminated(bytes: &[u8]) -> Option<String> {
     for &chunk in bytes.as_chunks::<2>().0.iter().take(2048) {
         let unit = u16::from_le_bytes(chunk);
         if unit == 0 {
-            return decode_hlink_url_units(&units_to_bytes(&units));
+            let url = String::from_utf16(&units).ok()?;
+            return is_external_hlink_url(&url).then_some(url);
         }
         units.push(unit);
     }
     None
-}
-
-fn units_to_bytes(units: &[u16]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(units.len() * 2);
-    for unit in units {
-        out.extend_from_slice(&unit.to_le_bytes());
-    }
-    out
 }
 
 fn is_external_hlink_url(url: &str) -> bool {

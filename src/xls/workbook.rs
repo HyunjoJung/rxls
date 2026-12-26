@@ -7,12 +7,23 @@ pub(super) fn parse_window1_active_sheet(data: &[u8]) -> Option<usize> {
 }
 
 pub(super) fn parse_ole_doc_properties(bytes: &[u8]) -> DocProperties {
+    const MAX_PROP_STREAM_BYTES: u64 = 4 << 20;
+    const SUMMARY_IDS: &[u32] = &[2, 3, 4, 5, 6, 8, 12, 13];
+    const DOC_SUMMARY_IDS: &[u32] = &[15];
     let mut properties = DocProperties::default();
-    if let Some(summary) = crate::ole::read_optional_stream(
+    let streams = crate::ole::read_optional_streams(
         bytes,
-        &["/\u{0005}SummaryInformation", "\u{0005}SummaryInformation"],
-    ) {
-        for (id, value) in property_strings(&summary) {
+        &[
+            &["/\u{0005}SummaryInformation", "\u{0005}SummaryInformation"],
+            &[
+                "/\u{0005}DocumentSummaryInformation",
+                "\u{0005}DocumentSummaryInformation",
+            ],
+        ],
+        MAX_PROP_STREAM_BYTES,
+    );
+    if let Some(Some(summary)) = streams.first() {
+        for (id, value) in property_strings(summary, SUMMARY_IDS) {
             match id {
                 2 => properties.title = Some(value),
                 3 => properties.subject = Some(value),
@@ -26,14 +37,8 @@ pub(super) fn parse_ole_doc_properties(bytes: &[u8]) -> DocProperties {
             }
         }
     }
-    if let Some(doc_summary) = crate::ole::read_optional_stream(
-        bytes,
-        &[
-            "/\u{0005}DocumentSummaryInformation",
-            "\u{0005}DocumentSummaryInformation",
-        ],
-    ) {
-        for (id, value) in property_strings(&doc_summary) {
+    if let Some(Some(doc_summary)) = streams.get(1) {
+        for (id, value) in property_strings(doc_summary, DOC_SUMMARY_IDS) {
             if id == 15 {
                 properties.company = Some(value);
             }
@@ -42,12 +47,19 @@ pub(super) fn parse_ole_doc_properties(bytes: &[u8]) -> DocProperties {
     properties
 }
 
-fn property_strings(data: &[u8]) -> Vec<(u32, String)> {
+const MAX_PROP_SECTIONS: usize = 4;
+const MAX_PROP_ENTRIES: usize = 256;
+const MAX_PROP_STRING_BYTES: usize = 4_096;
+
+fn property_strings(data: &[u8], wanted_ids: &[u32]) -> Vec<(u32, String)> {
     if u16le(data, 0) != Some(0xFFFE) {
         return Vec::new();
     }
-    let set_count = (u32le(data, 24).unwrap_or(0) as usize).min(data.len().saturating_sub(28) / 20);
-    let mut strings = Vec::new();
+    let set_count = (u32le(data, 24).unwrap_or(0) as usize)
+        .min(data.len().saturating_sub(28) / 20)
+        .min(MAX_PROP_SECTIONS);
+    let mut seen_sections = Vec::with_capacity(set_count);
+    let mut values: Vec<(u32, String)> = Vec::new();
     for set_idx in 0..set_count {
         let Some(entry) = 28usize.checked_add(set_idx.saturating_mul(20)) else {
             continue;
@@ -58,14 +70,19 @@ fn property_strings(data: &[u8]) -> Vec<(u32, String)> {
         let Some(section_offset) = u32le(data, offset_field).map(|offset| offset as usize) else {
             continue;
         };
-        collect_property_section_strings(data, section_offset, &mut strings);
+        if seen_sections.contains(&section_offset) {
+            continue;
+        }
+        seen_sections.push(section_offset);
+        collect_property_section_strings(data, section_offset, wanted_ids, &mut values);
     }
-    strings
+    values
 }
 
 fn collect_property_section_strings(
     data: &[u8],
     section_offset: usize,
+    wanted_ids: &[u32],
     out: &mut Vec<(u32, String)>,
 ) {
     let Some(section_size) = u32le(data, section_offset).map(|size| size as usize) else {
@@ -78,8 +95,11 @@ fn collect_property_section_strings(
         return;
     }
     let max_entries = section_size.saturating_sub(8) / 8;
-    let count = (u32le(data, section_offset + 4).unwrap_or(0) as usize).min(max_entries);
-    let mut entries = Vec::new();
+    let count = (u32le(data, section_offset + 4).unwrap_or(0) as usize)
+        .min(max_entries)
+        .min(MAX_PROP_ENTRIES);
+    let mut encoding = WINDOWS_1252;
+    let mut wanted_offsets: Vec<(u32, usize)> = Vec::new();
     for idx in 0..count {
         let Some(entry) = section_offset
             .checked_add(8)
@@ -96,23 +116,25 @@ fn collect_property_section_strings(
         let Some(value_start) = section_offset.checked_add(value_offset) else {
             continue;
         };
-        if value_start < section_end {
-            entries.push((id, value_start));
+        if value_start >= section_end {
+            continue;
         }
-    }
-
-    let mut encoding = WINDOWS_1252;
-    for &(id, value_start) in &entries {
         if id == 1 && (u32le(data, value_start).unwrap_or(0) & 0xFFFF) == 0x0002 {
             if let Some(codepage) = u16le(data, value_start + 4) {
                 if codepage != 1200 {
                     encoding = resolve_encoding(codepage);
                 }
             }
+        } else if wanted_ids.contains(&id) {
+            if let Some(slot) = wanted_offsets.iter_mut().find(|(k, _)| *k == id) {
+                slot.1 = value_start;
+            } else {
+                wanted_offsets.push((id, value_start));
+            }
         }
     }
 
-    for (id, value_start) in entries {
+    for (id, value_start) in wanted_offsets {
         let value_type = u32le(data, value_start).unwrap_or(0) & 0xFFFF;
         let value = match value_type {
             0x001E => read_property_lpstr(data, value_start + 4, encoding),
@@ -121,7 +143,11 @@ fn collect_property_section_strings(
             _ => None,
         };
         if let Some(value) = value {
-            out.push((id, value));
+            if let Some(slot) = out.iter_mut().find(|(k, _)| *k == id) {
+                slot.1 = value;
+            } else {
+                out.push((id, value));
+            }
         }
     }
 }
@@ -136,7 +162,8 @@ fn read_property_lpstr(
     let end = start.checked_add(len)?;
     let bytes = data.get(start..end)?;
     let bytes = bytes.strip_suffix(&[0]).unwrap_or(bytes);
-    let (decoded, _, _) = encoding.decode(bytes);
+    let capped = &bytes[..bytes.len().min(MAX_PROP_STRING_BYTES)];
+    let (decoded, _, _) = encoding.decode(capped);
     Some(decoded.into_owned())
 }
 
@@ -150,6 +177,7 @@ fn read_property_lpwstr(data: &[u8], value_offset: usize) -> Option<String> {
         .as_chunks::<2>()
         .0
         .iter()
+        .take(MAX_PROP_STRING_BYTES / 2)
         .copied()
         .map(u16::from_le_bytes)
         .take_while(|word| *word != 0)
