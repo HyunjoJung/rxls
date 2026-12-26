@@ -634,7 +634,7 @@ impl Workbook {
                         if let Some(si) = cur_sheet {
                             if si < sheets.len() {
                                 for range in parse_mergecells(data) {
-                                    if !wb_budget.try_push_merge() {
+                                    if !wb_budget.try_push_merge(sheets[si].read_merges.len()) {
                                         break;
                                     }
                                     sheets[si].read_merges.push(range);

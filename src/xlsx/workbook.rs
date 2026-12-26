@@ -75,18 +75,25 @@ pub(super) fn parse_workbook(xml: &str) -> ParsedWorkbook {
                     active_sheet = attr(&e, b"activeTab").and_then(|s| s.parse::<usize>().ok());
                 }
                 b"sheet" => {
-                    let name = crate::xmlattr::sheet_name(&e).unwrap_or_default();
-                    let rid = attr(&e, b"id").unwrap_or_default();
-                    let visibility = match attr(&e, b"state").as_deref() {
-                        Some(s) if s.eq_ignore_ascii_case("hidden") => Visibility::Hidden,
-                        Some(s) if s.eq_ignore_ascii_case("veryHidden") => Visibility::VeryHidden,
-                        _ => Visibility::Visible,
-                    };
-                    sheets.push(SheetRef {
-                        name,
-                        rid,
-                        visibility,
-                    });
+                    if sheets.len() <= crate::limits::MAX_SHEETS {
+                        let name = crate::limits::truncate_utf8(
+                            crate::xmlattr::sheet_name(&e).unwrap_or_default(),
+                            crate::limits::MAX_NAME_BYTES,
+                        );
+                        let rid = attr(&e, b"id").unwrap_or_default();
+                        let visibility = match attr(&e, b"state").as_deref() {
+                            Some(s) if s.eq_ignore_ascii_case("hidden") => Visibility::Hidden,
+                            Some(s) if s.eq_ignore_ascii_case("veryHidden") => {
+                                Visibility::VeryHidden
+                            }
+                            _ => Visibility::Visible,
+                        };
+                        sheets.push(SheetRef {
+                            name,
+                            rid,
+                            visibility,
+                        });
+                    }
                 }
                 b"definedName" => {
                     let local_sheet_id =
@@ -118,34 +125,56 @@ pub(super) fn parse_workbook(xml: &str) -> ParsedWorkbook {
                 }
                 _ => {}
             },
-            Ok(Event::Text(t)) if cur_name.is_some() => cur_refers.push_str(&text_of(&t)),
+            Ok(Event::Text(t)) if cur_name.is_some() => {
+                if cur_refers.len() < crate::limits::MAX_FORMULA_DECOMPILE_BYTES {
+                    cur_refers.push_str(&text_of(&t));
+                }
+            }
             Ok(Event::GeneralRef(reference)) if cur_name.is_some() => {
-                append_general_ref(&mut cur_refers, &reference);
+                if cur_refers.len() < crate::limits::MAX_FORMULA_DECOMPILE_BYTES {
+                    append_general_ref(&mut cur_refers, &reference);
+                }
             }
             Ok(Event::End(e)) if local(e.name().as_ref()) == b"definedName" => {
                 if let Some(name) = cur_name.take() {
+                    let refers = crate::limits::truncate_utf8(
+                        std::mem::take(&mut cur_refers),
+                        crate::limits::MAX_FORMULA_DECOMPILE_BYTES,
+                    );
                     match name {
-                        DefinedNameCapture::GlobalUser(name) => {
-                            defined_names.push((name, std::mem::take(&mut cur_refers)));
+                        DefinedNameCapture::GlobalUser(name)
+                            if defined_names.len() < crate::limits::MAX_WORKBOOK_DEFINED_NAMES =>
+                        {
+                            defined_names.push((
+                                crate::limits::truncate_utf8(name, crate::limits::MAX_NAME_BYTES),
+                                refers,
+                            ));
                         }
                         DefinedNameCapture::LocalUser {
                             local_sheet_id,
                             name,
-                        } => raw_local_defined_names.push((
-                            local_sheet_id,
-                            name,
-                            std::mem::take(&mut cur_refers),
-                        )),
+                        } if raw_local_defined_names.len()
+                            < crate::limits::MAX_WORKBOOK_DEFINED_NAMES =>
+                        {
+                            raw_local_defined_names.push((
+                                local_sheet_id,
+                                crate::limits::truncate_utf8(name, crate::limits::MAX_NAME_BYTES),
+                                refers,
+                            ));
+                        }
                         DefinedNameCapture::LocalBuiltin {
                             local_sheet_id,
                             name,
-                        } => {
+                        } if sheet_defined_names.len()
+                            < crate::limits::MAX_WORKBOOK_DEFINED_NAMES =>
+                        {
                             sheet_defined_names.push(SheetDefinedName {
                                 local_sheet_id,
                                 name,
-                                refers_to: std::mem::take(&mut cur_refers),
+                                refers_to: refers,
                             });
                         }
+                        _ => {}
                     }
                 }
             }

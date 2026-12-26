@@ -19,7 +19,7 @@ mod theme;
 mod workbook;
 mod worksheet;
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::io::Read;
 
 use quick_xml::events::{BytesRef, Event};
@@ -32,8 +32,12 @@ pub(crate) use chart::ChartImportBudget;
 pub(crate) use chart::{
     parse_chart_with_theme, MAX_XLSX_CHART_XML_BYTES, XLSX_CHART_XML_SCAN_PASSES,
 };
-use comments::{comments_target, parse_comments};
-use drawing::{add_drawing_loss, read_sheet_drawings};
+#[cfg(test)]
+use comments::parse_comments;
+use comments::{comments_target, parse_comments_bounded};
+#[cfg(test)]
+use drawing::read_sheet_drawings;
+use drawing::{add_drawing_loss, read_sheet_drawings_bounded};
 #[cfg(test)]
 use refs::{parse_range, parse_ref, shift_formula};
 
@@ -70,7 +74,9 @@ use workbook::parse_repeat_rows;
 #[cfg(test)]
 use workbook::SheetDefinedName;
 use workbook::{apply_sheet_defined_names, parse_workbook, ParsedWorkbook, SheetRef, Visibility};
-use worksheet::{parse_sheet, ParsedSheet};
+#[cfg(test)]
+use worksheet::parse_sheet;
+use worksheet::{parse_sheet_bounded, ParsedSheet};
 #[cfg(test)]
 use worksheet::{retained_cell_cost, RETAINED_CELL_RECORD_BYTES};
 
@@ -92,38 +98,52 @@ pub(crate) fn is_xlsx(bytes: &[u8]) -> bool {
 }
 
 pub(crate) fn open(bytes: &[u8]) -> Result<Workbook> {
+    crate::ziputil::check_zip_entry_budget(bytes, crate::ziputil::MAX_ZIP_ENTRIES)?;
     let mut zip = zip::ZipArchive::new(std::io::Cursor::new(bytes))
         .map_err(|_| Error::Zip("not a valid spreadsheet ZIP container"))?;
     crate::ziputil::validate_compression(&mut zip)?;
+    let mut inflate_budget = crate::ziputil::ZipInflateBudget::default();
 
-    let discovered_workbook_path = office_document_path(&mut zip)?;
+    let discovered_workbook_path = office_document_path(&mut zip, &mut inflate_budget)?;
     let workbook_path = discovered_workbook_path
         .clone()
         .unwrap_or_else(|| "xl/workbook.xml".to_string());
-    let workbook_xml = part(&mut zip, &workbook_path).ok_or(Error::MissingWorkbook)?;
-    let workbook_rels_xml = part(&mut zip, &sheet_rels_path(&workbook_path)).unwrap_or_default();
+    let workbook_xml =
+        part_with_budget(&mut zip, &workbook_path, &mut inflate_budget).ok_or(Error::MissingWorkbook)?;
+    let workbook_rels_xml =
+        part_with_budget(&mut zip, &sheet_rels_path(&workbook_path), &mut inflate_budget)
+            .unwrap_or_default();
     let workbook_relationships = parse_ooxml_relationships(&workbook_rels_xml);
     let shared_xml = match workbook_related_part(
         &mut zip,
         &workbook_path,
         &workbook_rels_xml,
         "sharedStrings",
+        &mut inflate_budget,
     ) {
         RelatedPartRead::Present(xml) => xml,
-        RelatedPartRead::MissingRelationship => part(
+        RelatedPartRead::MissingRelationship => part_with_budget(
             &mut zip,
             &normalize_part_target(&workbook_path, "sharedStrings.xml"),
+            &mut inflate_budget,
         )
         .unwrap_or_default(),
         RelatedPartRead::Invalid => {
             return Err(Error::Zip("invalid shared-strings relationship"));
         }
     };
-    let theme = match workbook_related_part(&mut zip, &workbook_path, &workbook_rels_xml, "theme") {
+    let theme = match workbook_related_part(
+        &mut zip,
+        &workbook_path,
+        &workbook_rels_xml,
+        "theme",
+        &mut inflate_budget,
+    ) {
         RelatedPartRead::Present(xml) => parse_theme(&xml),
-        RelatedPartRead::MissingRelationship => part(
+        RelatedPartRead::MissingRelationship => part_with_budget(
             &mut zip,
             &normalize_part_target(&workbook_path, "theme/theme1.xml"),
+            &mut inflate_budget,
         )
         .map(|xml| parse_theme(&xml))
         .unwrap_or_default(),
@@ -132,12 +152,18 @@ pub(crate) fn open(bytes: &[u8]) -> Result<Workbook> {
             ..ThemeColors::default()
         },
     };
-    let styles = match workbook_related_part(&mut zip, &workbook_path, &workbook_rels_xml, "styles")
-    {
+    let styles = match workbook_related_part(
+        &mut zip,
+        &workbook_path,
+        &workbook_rels_xml,
+        "styles",
+        &mut inflate_budget,
+    ) {
         RelatedPartRead::Present(xml) => parse_styles(&xml, &theme),
-        RelatedPartRead::MissingRelationship => part(
+        RelatedPartRead::MissingRelationship => part_with_budget(
             &mut zip,
             &normalize_part_target(&workbook_path, "styles.xml"),
+            &mut inflate_budget,
         )
         .map(|xml| parse_styles(&xml, &theme))
         .unwrap_or_default(),
@@ -154,15 +180,19 @@ pub(crate) fn open(bytes: &[u8]) -> Result<Workbook> {
         local_defined_names,
         sheet_defined_names,
     } = parsed;
+    if sheet_refs.len() > crate::limits::MAX_SHEETS {
+        return Err(Error::Zip("workbook has too many sheets"));
+    }
     let properties = parse_doc_properties(
-        part(&mut zip, "docProps/core.xml").as_deref(),
-        part(&mut zip, "docProps/app.xml").as_deref(),
+        part_with_budget(&mut zip, "docProps/core.xml", &mut inflate_budget).as_deref(),
+        part_with_budget(&mut zip, "docProps/app.xml", &mut inflate_budget).as_deref(),
     );
 
-    // Per-workbook text budget (shared across sheets) — see MAX_TEXT_BYTES.
-    let mut budget = crate::MAX_TEXT_BYTES;
+    // Per-workbook retained-allocation and metadata budget shared across sheets.
+    let mut wb_budget = crate::limits::WorkbookBudget::new();
     let mut chart_budget = ChartImportBudget::default();
-    let mut sheets = Vec::with_capacity(sheet_refs.len().min(1 << 16));
+    let mut seen_sheet_parts: HashSet<String> = HashSet::new();
+    let mut sheets = Vec::with_capacity(sheet_refs.len().min(crate::limits::MAX_SHEETS));
     let mut tab_selected_sheet = None;
     for (
         sheet_idx,
@@ -217,9 +247,14 @@ pub(crate) fn open(bytes: &[u8]) -> Result<Workbook> {
             },
         };
         let is_worksheet = sheet_type == SheetType::WorkSheet;
+        if is_worksheet && !path.is_empty() && !seen_sheet_parts.insert(path.to_ascii_lowercase()) {
+            return Err(Error::Zip("duplicate worksheet part reference"));
+        }
         let parsed_sheet = if is_worksheet {
-            part_raw(&mut zip, &path)
-                .map(|s| parse_sheet(&s, &shared, &styles, &theme, date1904, &mut budget))
+            part_raw_with_budget(&mut zip, &path, &mut inflate_budget)
+                .map(|s| {
+                    parse_sheet_bounded(&s, &shared, &styles, &theme, date1904, &mut wb_budget)
+                })
                 .unwrap_or_default()
         } else {
             ParsedSheet::default()
@@ -296,7 +331,7 @@ pub(crate) fn open(bytes: &[u8]) -> Result<Workbook> {
         // hyperlink URLs (resolved by `r:id`) and the `comments{N}.xml` target
         // (resolved by relationship Type). Read the part once and reuse it.
         let sheet_rels_xml = is_worksheet
-            .then(|| part(&mut zip, &sheet_rels_path(&path)))
+            .then(|| part_with_budget(&mut zip, &sheet_rels_path(&path), &mut inflate_budget))
             .flatten();
         let sheet_relationships = sheet_rels_xml
             .as_deref()
@@ -304,22 +339,34 @@ pub(crate) fn open(bytes: &[u8]) -> Result<Workbook> {
         let read_hyperlinks = if hyperlink_refs.is_empty() {
             Vec::new()
         } else {
-            hyperlink_refs
-                .into_iter()
-                .filter_map(|(row, col, rid)| {
-                    sheet_relationships
+            let mut rel_map: HashMap<&str, &str> = HashMap::new();
+            if let Some(relationships) = sheet_relationships.as_deref() {
+                for relationship in relationships {
+                    if relationship
+                        .rel_type
                         .as_deref()
-                        .and_then(|relationships| {
-                            relationships.iter().find(|relationship| {
-                                relationship.id == rid
-                                    && relationship.rel_type.as_deref().is_some_and(|rel_type| {
-                                        relationship_type_matches(rel_type, "hyperlink")
-                                    })
-                            })
-                        })
-                        .map(|relationship| (row, col, relationship.target.clone()))
-                })
-                .collect()
+                        .is_some_and(|rel_type| relationship_type_matches(rel_type, "hyperlink"))
+                    {
+                        rel_map
+                            .entry(relationship.id.as_str())
+                            .or_insert(relationship.target.as_str());
+                    }
+                }
+            }
+            let mut resolved = Vec::new();
+            for (row, col, rid) in hyperlink_refs {
+                if let Some(&target) = rel_map.get(rid.as_str()) {
+                    let target = crate::limits::truncate_utf8(
+                        target.to_string(),
+                        crate::limits::MAX_HYPERLINK_URL_BYTES,
+                    );
+                    let extra = target.len().saturating_sub(rid.len());
+                    if wb_budget.charge_metadata(extra) {
+                        resolved.push((row, col, target));
+                    }
+                }
+            }
+            resolved
         };
         // Resolve a `comments{N}.xml` part (relationship Type `.../comments`) and
         // parse it into the authoring `comments` storage (round-trip friendly).
@@ -327,32 +374,52 @@ pub(crate) fn open(bytes: &[u8]) -> Result<Workbook> {
             .as_deref()
             .and_then(comments_target)
             .map(|target| normalize_part_target(&path, &target))
-            .and_then(|p| part(&mut zip, &p))
-            .map(|s| parse_comments(&s))
+            .and_then(|p| part_with_budget(&mut zip, &p, &mut inflate_budget))
+            .map(|s| parse_comments_bounded(&s, &mut wb_budget))
             .unwrap_or_default();
-        // Resolve every `table{N}.xml` part (relationship Type `.../table`) and
-        // parse each into the authoring `tables` storage (round-trip friendly).
-        let parsed_tables = sheet_rels_xml
+        // Resolve every unique `table{N}.xml` part (relationship Type `.../table`)
+        // and parse each into the authoring `tables` storage (round-trip friendly).
+        let mut seen_table_paths: HashSet<String> = HashSet::new();
+        let mut parsed_tables = Vec::new();
+        for target in sheet_rels_xml
             .as_deref()
             .map(table_targets)
             .unwrap_or_default()
-            .into_iter()
-            .map(|target| normalize_part_target(&path, &target))
-            .filter_map(|p| part(&mut zip, &p))
-            .filter_map(|s| parse_table(&s))
-            .collect();
+        {
+            let part_path = normalize_part_target(&path, &target);
+            if part_path.is_empty() || !seen_table_paths.insert(part_path.to_ascii_lowercase()) {
+                continue;
+            }
+            let Some(xml) = part_with_budget(&mut zip, &part_path, &mut inflate_budget) else {
+                continue;
+            };
+            let Some(parsed_table) = parse_table(&xml) else {
+                continue;
+            };
+            let cost = crate::limits::table_cost(
+                &parsed_table.table.name,
+                &parsed_table.table.columns,
+                parsed_table.table.style.as_deref(),
+            );
+            if !wb_budget.try_push_table(cost) {
+                break;
+            }
+            parsed_tables.push(parsed_table);
+        }
         let ResolvedTables {
             tables,
             table_header_formats,
             table_region_formats,
             style_losses: table_style_losses,
         } = resolve_table_styles(parsed_tables, &styles, &theme);
-        let (images, charts, drawing_metadata, mut drawing_losses) = read_sheet_drawings(
+        let (images, charts, drawing_metadata, mut drawing_losses) = read_sheet_drawings_bounded(
             &mut zip,
             &path,
             sheet_rels_xml.as_deref(),
             &theme,
             &mut chart_budget,
+            &mut wb_budget,
+            &mut inflate_budget,
         );
         for loss in table_style_losses {
             add_drawing_loss(&mut drawing_losses, loss.kind, loss.occurrences);
@@ -437,7 +504,7 @@ pub(crate) fn open(bytes: &[u8]) -> Result<Workbook> {
         date1904,
         protect_structure: structure_protected,
         active_sheet: active_sheet.or(tab_selected_sheet).unwrap_or_default(),
-        text_truncated: budget == 0,
+        text_truncated: wb_budget.is_text_truncated(),
         container_parse_mode: crate::ContainerParseMode::Primary,
         properties,
         defined_names,
@@ -446,13 +513,36 @@ pub(crate) fn open(bytes: &[u8]) -> Result<Workbook> {
     })
 }
 
+/// Read a ZIP entry to a UTF-8 string bounded by both per-part and workbook
+/// inflation budgets.
+pub(super) fn part_with_budget(
+    zip: &mut zip::ZipArchive<std::io::Cursor<&[u8]>>,
+    name: &str,
+    inflate_budget: &mut crate::ziputil::ZipInflateBudget,
+) -> Option<String> {
+    let text = part_raw_with_budget(zip, name, inflate_budget)?;
+    crate::xml_reference_work_within_budget(&text).then_some(text)
+}
+
+fn part_raw_with_budget(
+    zip: &mut zip::ZipArchive<std::io::Cursor<&[u8]>>,
+    name: &str,
+    inflate_budget: &mut crate::ziputil::ZipInflateBudget,
+) -> Option<String> {
+    const MAX_PART: u64 = 256 << 20; // 256 MiB per entry
+    let idx = part_index(zip, name)?;
+    inflate_budget.read_string(zip, idx, MAX_PART)
+}
+
 /// Read a ZIP entry to a UTF-8 string, if present. Capped to guard against a
 /// zip bomb (a tiny entry that decompresses to gigabytes).
+#[cfg(any(feature = "xlsb", test))]
 fn part(zip: &mut zip::ZipArchive<std::io::Cursor<&[u8]>>, name: &str) -> Option<String> {
     let text = part_raw(zip, name)?;
     crate::xml_reference_work_within_budget(&text).then_some(text)
 }
 
+#[cfg(any(feature = "xlsb", test))]
 fn part_raw(zip: &mut zip::ZipArchive<std::io::Cursor<&[u8]>>, name: &str) -> Option<String> {
     const MAX_PART: u64 = 256 << 20; // 256 MiB per entry
     let idx = part_index(zip, name)?;
@@ -518,8 +608,9 @@ fn canonical_part_name(name: &str) -> String {
 
 fn office_document_path(
     zip: &mut zip::ZipArchive<std::io::Cursor<&[u8]>>,
+    inflate_budget: &mut crate::ziputil::ZipInflateBudget,
 ) -> Result<Option<String>> {
-    let Some(root_rels) = part(zip, "_rels/.rels") else {
+    let Some(root_rels) = part_with_budget(zip, "_rels/.rels", inflate_budget) else {
         return Ok(None);
     };
     match unique_internal_relationship_target(&root_rels, "officeDocument") {
@@ -542,6 +633,7 @@ fn workbook_related_part(
     workbook_path: &str,
     workbook_rels_xml: &str,
     rel_kind: &str,
+    inflate_budget: &mut crate::ziputil::ZipInflateBudget,
 ) -> RelatedPartRead {
     match unique_internal_relationship_target(workbook_rels_xml, rel_kind) {
         RelationshipTarget::Missing => RelatedPartRead::MissingRelationship,
@@ -549,7 +641,8 @@ fn workbook_related_part(
             let Some(path) = resolve_internal_relationship_part(workbook_path, &target) else {
                 return RelatedPartRead::Invalid;
             };
-            part(zip, &path).map_or(RelatedPartRead::Invalid, RelatedPartRead::Present)
+            part_with_budget(zip, &path, inflate_budget)
+                .map_or(RelatedPartRead::Invalid, RelatedPartRead::Present)
         }
         RelationshipTarget::Invalid => RelatedPartRead::Invalid,
     }
@@ -907,7 +1000,8 @@ fn parse_shared_strings(xml: &str, theme: &ThemeColors, indexed: &[Color]) -> Ve
                 }
                 b"rFont" if run.is_some() => {
                     if let Some(run) = run.as_mut() {
-                        run.font.name = attr(&e, b"val");
+                        run.font.name = attr(&e, b"val")
+                            .filter(|name| name.len() <= crate::limits::MAX_FONT_NAME_BYTES);
                     }
                 }
                 b"sz" if run.is_some() => {
@@ -963,7 +1057,10 @@ fn parse_shared_strings(xml: &str, theme: &ThemeColors, indexed: &[Color]) -> Ve
                     continue;
                 };
                 match local(e.name().as_ref()) {
-                    b"rFont" => font.name = attr(&e, b"val"),
+                    b"rFont" => {
+                        font.name = attr(&e, b"val")
+                            .filter(|name| name.len() <= crate::limits::MAX_FONT_NAME_BYTES);
+                    }
                     b"sz" => {
                         font.size_pt = attr(&e, b"val")
                             .and_then(|value| value.parse::<f32>().ok())
@@ -993,7 +1090,9 @@ fn parse_shared_strings(xml: &str, theme: &ThemeColors, indexed: &[Color]) -> Ve
                     let Some(completed) = run.take() else {
                         continue;
                     };
-                    if !completed.text.is_empty() {
+                    if !completed.text.is_empty()
+                        && cur.runs.len() < crate::limits::MAX_RICH_RUNS_PER_CELL
+                    {
                         cur.runs.push(completed);
                     }
                 }

@@ -79,6 +79,9 @@ pub(crate) const MAX_WORKBOOK_COMMENTS: usize = 65_536;
 #[cfg(any(feature = "xlsx", feature = "ods"))]
 pub(crate) const MAX_WORKBOOK_TABLES: usize = 4_096;
 
+/// Maximum merged ranges retained for a single worksheet.
+pub(crate) const MAX_SHEET_MERGES: usize = 131_072;
+
 /// Workbook-wide retained merged ranges.
 pub(crate) const MAX_WORKBOOK_MERGES: usize = 262_144;
 
@@ -280,11 +283,11 @@ impl WorkbookBudget {
         true
     }
 
-    pub(crate) fn try_push_merge(&mut self) -> bool {
-        if self.merges >= MAX_WORKBOOK_MERGES {
+    pub(crate) fn try_push_merge(&mut self, sheet_merges: usize) -> bool {
+        if sheet_merges >= MAX_SHEET_MERGES || self.merges >= MAX_WORKBOOK_MERGES {
             return false;
         }
-        if !self.charge_metadata(16) {
+        if !self.charge_metadata(24) {
             return false;
         }
         self.merges += 1;

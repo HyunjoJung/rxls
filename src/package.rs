@@ -1480,6 +1480,7 @@ fn check_zip_entry_budget(bytes: &[u8]) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ziputil::eocd_entry_count;
     use crate::write::xml::{CT_CORE_PROPS, CT_SST, CT_STYLES, CT_WORKBOOK};
 
     fn zip_bytes(parts: &[(&str, &[u8])]) -> Vec<u8> {

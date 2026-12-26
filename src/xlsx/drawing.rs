@@ -13,7 +13,7 @@ use super::relationships::{
     unique_internal_relationship_target, RelationshipTarget,
 };
 use super::{
-    attr, local, normalize_part_target, part, part_index, sheet_rels_path, text_of, ThemeColors,
+    attr, local, normalize_part_target, part_index, sheet_rels_path, text_of, ThemeColors,
 };
 use crate::{
     Chart, DrawingAnchorBehavior, DrawingCrop, DrawingMetadata, DrawingObjectKind, Image, ImageFmt,
@@ -640,6 +640,7 @@ fn retain_unrepresented_drawing(mut sidecar: DrawingMetadata, metadata: &mut Vec
 
 type DrawingReadResult = (Vec<Image>, Vec<Chart>, Vec<DrawingMetadata>, Vec<StyleLoss>);
 
+#[cfg(test)]
 pub(super) fn read_sheet_drawings(
     zip: &mut zip::ZipArchive<std::io::Cursor<&[u8]>>,
     sheet_path: &str,
@@ -647,8 +648,29 @@ pub(super) fn read_sheet_drawings(
     theme: &ThemeColors,
     chart_budget: &mut ChartImportBudget,
 ) -> DrawingReadResult {
+    let mut wb_budget = crate::limits::WorkbookBudget::new();
+    let mut inflate_budget = crate::ziputil::ZipInflateBudget::default();
+    read_sheet_drawings_bounded(
+        zip,
+        sheet_path,
+        sheet_rels_xml,
+        theme,
+        chart_budget,
+        &mut wb_budget,
+        &mut inflate_budget,
+    )
+}
+
+pub(super) fn read_sheet_drawings_bounded(
+    zip: &mut zip::ZipArchive<std::io::Cursor<&[u8]>>,
+    sheet_path: &str,
+    sheet_rels_xml: Option<&str>,
+    theme: &ThemeColors,
+    chart_budget: &mut ChartImportBudget,
+    wb_budget: &mut crate::limits::WorkbookBudget,
+    inflate_budget: &mut crate::ziputil::ZipInflateBudget,
+) -> DrawingReadResult {
     const MAX_IMAGE_PART: u64 = 64 << 20;
-    const MAX_IMAGE_TOTAL: usize = 256 << 20;
     let drawing_target = match sheet_rels_xml
         .map(|xml| unique_internal_relationship_target(xml, "drawing"))
         .unwrap_or(RelationshipTarget::Missing)
@@ -670,7 +692,7 @@ pub(super) fn read_sheet_drawings(
         }
     };
     let drawing_path = normalize_part_target(sheet_path, &drawing_target);
-    let Some(drawing_xml) = part(zip, &drawing_path) else {
+    let Some(drawing_xml) = super::part_with_budget(zip, &drawing_path, inflate_budget) else {
         return (
             Vec::new(),
             Vec::new(),
@@ -683,12 +705,11 @@ pub(super) fn read_sheet_drawings(
     };
     let mut losses = Vec::new();
     let refs = parse_drawing_refs_bounded(&drawing_xml, &mut losses);
-    let drawing_rels =
-        part(zip, &sheet_rels_path(&drawing_path)).and_then(|xml| parse_ooxml_relationships(&xml));
+    let drawing_rels = super::part_with_budget(zip, &sheet_rels_path(&drawing_path), inflate_budget)
+        .and_then(|xml| parse_ooxml_relationships(&xml));
     let mut images = Vec::new();
     let mut charts = Vec::new();
     let mut metadata = Vec::new();
-    let mut image_bytes = 0usize;
 
     for drawing in refs {
         match drawing.kind {
@@ -718,7 +739,20 @@ pub(super) fn read_sheet_drawings(
                     add_drawing_loss(&mut losses, StyleLossKind::UnsupportedProperty, 1);
                     continue;
                 };
-                let data = match drawing_part_bytes(zip, &media_path, MAX_IMAGE_PART) {
+                // Check declared part size against the remaining workbook-wide
+                // image budget before inflating any bytes.
+                let Some(declared_size) = drawing_part_declared_size(zip, &media_path) else {
+                    retain_unrepresented_drawing(drawing.metadata, &mut metadata);
+                    add_drawing_loss(&mut losses, StyleLossKind::DrawingMetadataPartial, 1);
+                    continue;
+                };
+                let max_read = MAX_IMAGE_PART.min(wb_budget.image_remaining as u64);
+                if declared_size > max_read {
+                    retain_unrepresented_drawing(drawing.metadata, &mut metadata);
+                    add_drawing_loss(&mut losses, StyleLossKind::LimitExceeded, 1);
+                    continue;
+                }
+                let data = match drawing_part_bytes(zip, &media_path, max_read) {
                     DrawingPartRead::Data(data) => data,
                     DrawingPartRead::Missing => {
                         retain_unrepresented_drawing(drawing.metadata, &mut metadata);
@@ -731,12 +765,11 @@ pub(super) fn read_sheet_drawings(
                         continue;
                     }
                 };
-                if image_bytes.saturating_add(data.len()) > MAX_IMAGE_TOTAL {
+                if !wb_budget.charge_image(data.len()) {
                     retain_unrepresented_drawing(drawing.metadata, &mut metadata);
                     add_drawing_loss(&mut losses, StyleLossKind::LimitExceeded, 1);
                     continue;
                 }
-                image_bytes += data.len();
                 let index = images.len();
                 images.push(Image {
                     data,

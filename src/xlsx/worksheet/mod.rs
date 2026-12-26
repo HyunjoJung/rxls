@@ -131,6 +131,7 @@ enum PageBreakAxis {
     Column,
 }
 
+#[cfg(test)]
 pub(super) fn parse_sheet(
     xml: &str,
     shared: &[SharedString],
@@ -139,8 +140,23 @@ pub(super) fn parse_sheet(
     date1904: bool,
     budget: &mut usize,
 ) -> ParsedSheet {
+    let mut wb_budget = crate::limits::WorkbookBudget::new();
+    wb_budget.text_remaining = *budget;
+    let parsed = parse_sheet_bounded(xml, shared, styles, theme, date1904, &mut wb_budget);
+    *budget = wb_budget.text_remaining;
+    parsed
+}
+
+pub(super) fn parse_sheet_bounded(
+    xml: &str,
+    shared: &[SharedString],
+    styles: &Styles,
+    theme: &ThemeColors,
+    date1904: bool,
+    wb_budget: &mut crate::limits::WorkbookBudget,
+) -> ParsedSheet {
     if !crate::xml_reference_work_within_budget(xml) {
-        *budget = 0;
+        wb_budget.text_remaining = 0;
         return ParsedSheet::default();
     }
     let mut r = Reader::from_str(xml);
@@ -158,8 +174,14 @@ pub(super) fn parse_sheet(
     let mut formula = String::new();
     // Shared-formula state: si → (master formula text, base row, base col).
     let mut shared_masters: HashMap<u32, (String, u32, u16)> = HashMap::new();
-    // Array-formula state: declared rectangular range → anchor formula text.
+    // Array-formula state indexed by row so cells without formulas avoid O(N) scans.
     let mut array_formulas: Vec<(SheetRange, String)> = Vec::new();
+    let mut small_arrays_by_row: HashMap<u32, Vec<usize>> = HashMap::new();
+    let mut large_arrays: Vec<usize> = Vec::new();
+    let mut array_min_row = u32::MAX;
+    let mut array_max_row = 0u32;
+    let mut col_records_seen = 0usize;
+    let mut col_expand_ops = 0usize;
     let mut f_si: Option<u32> = None;
     let mut f_array_ref: Option<SheetRange> = None;
     let mut in_v = false;
@@ -229,13 +251,13 @@ pub(super) fn parse_sheet(
                 page_break_axis = None;
             }
             Ok(Event::Empty(e)) if local(e.name().as_ref()) == b"conditionalFormatting" => {
-                push_current_conditional_format(&mut parsed, current_cf.take());
+                push_current_conditional_format(&mut parsed, current_cf.take(), wb_budget);
                 current_cf_ranges.clear();
             }
             Ok(Event::Empty(e)) if local(e.name().as_ref()) == b"cfRule" => {
-                push_current_conditional_format(&mut parsed, current_cf.take());
+                push_current_conditional_format(&mut parsed, current_cf.take(), wb_budget);
                 let current = parse_conditional_rule(&e, &current_cf_ranges, styles);
-                push_current_conditional_format(&mut parsed, current);
+                push_current_conditional_format(&mut parsed, current, wb_budget);
             }
             Ok(Event::Start(e)) | Ok(Event::Empty(e)) => match local(e.name().as_ref()) {
                 b"row" => {
@@ -291,7 +313,10 @@ pub(super) fn parse_sheet(
                             .and_then(|value| value.parse::<usize>().ok())
                             .and_then(|index| styles.cell_style(index))
                         {
-                            parsed.row_formats.insert(cur_row, style.clone());
+                            let cost = crate::limits::retained_style_cost(style);
+                            if wb_budget.charge_style(cost) {
+                                parsed.row_formats.insert(cur_row, style.clone());
+                            }
                         }
                     }
                 }
@@ -372,6 +397,12 @@ pub(super) fn parse_sheet(
                     parsed.print_metadata.set_fit_to_page(fit_to_page);
                 }
                 b"col" => {
+                    if col_records_seen >= crate::limits::MAX_COL_RECORDS_PER_SHEET
+                        || col_expand_ops >= crate::limits::MAX_COL_EXPAND_OPS_PER_SHEET
+                    {
+                        continue;
+                    }
+                    col_records_seen += 1;
                     let first = attr(&e, b"min")
                         .and_then(|s| s.parse::<u32>().ok())
                         .unwrap_or(1)
@@ -380,6 +411,9 @@ pub(super) fn parse_sheet(
                         .and_then(|s| s.parse::<u32>().ok())
                         .unwrap_or(first)
                         .min(16_384);
+                    let outline_level = attr(&e, b"outlineLevel")
+                        .and_then(|s| s.parse::<u8>().ok())
+                        .filter(|level| (1..=7).contains(level));
                     if first <= last {
                         let width_source = attr(&e, b"width");
                         let width = width_source
@@ -393,6 +427,10 @@ pub(super) fn parse_sheet(
                             .and_then(|value| value.parse::<usize>().ok())
                             .and_then(|index| styles.cell_style(index));
                         for col in first..=last {
+                            if col_expand_ops >= crate::limits::MAX_COL_EXPAND_OPS_PER_SHEET {
+                                break;
+                            }
+                            col_expand_ops += 1;
                             if let Ok(col) = u16::try_from(col - 1) {
                                 if let Some(width) = width {
                                     parsed.col_widths.insert(col, width);
@@ -411,18 +449,12 @@ pub(super) fn parse_sheet(
                                     parsed.hidden_cols.insert(col);
                                 }
                                 if let Some(style) = style {
-                                    parsed.col_formats.insert(col, style.clone());
+                                    let cost = crate::limits::retained_style_cost(style);
+                                    if wb_budget.charge_style(cost) {
+                                        parsed.col_formats.insert(col, style.clone());
+                                    }
                                 }
-                            }
-                        }
-                    }
-                    if let Some(level) = attr(&e, b"outlineLevel")
-                        .and_then(|s| s.parse::<u8>().ok())
-                        .filter(|level| (1..=7).contains(level))
-                    {
-                        if first <= last {
-                            for col in first..=last {
-                                if let Ok(col) = u16::try_from(col - 1) {
+                                if let Some(level) = outline_level {
                                     parsed.col_outline.insert(col, level);
                                 }
                             }
@@ -556,7 +588,8 @@ pub(super) fn parse_sheet(
                 }
                 b"rFont" if inline_run.is_some() => {
                     if let Some(run) = inline_run.as_mut() {
-                        run.font.name = attr(&e, b"val");
+                        run.font.name = attr(&e, b"val")
+                            .filter(|name| name.len() <= crate::limits::MAX_FONT_NAME_BYTES);
                     }
                 }
                 b"sz" if inline_run.is_some() => {
@@ -611,7 +644,9 @@ pub(super) fn parse_sheet(
                 // accept Start too.
                 b"mergeCell" => {
                     if let Some(rng) = attr(&e, b"ref").as_deref().and_then(parse_range) {
-                        parsed.merges.push(rng);
+                        if wb_budget.try_push_merge(parsed.merges.len()) {
+                            parsed.merges.push(rng);
+                        }
                     }
                 }
                 b"autoFilter" => {
@@ -766,6 +801,7 @@ pub(super) fn parse_sheet(
                         &mut parsed,
                         current_dv.take(),
                         &mut current_dv_extra_ranges,
+                        wb_budget,
                     );
                     if let Some((dv, ranges)) = parse_data_validation(&e) {
                         current_dv = Some(dv);
@@ -773,13 +809,19 @@ pub(super) fn parse_sheet(
                     }
                 }
                 b"conditionalFormatting" => {
-                    push_current_conditional_format(&mut parsed, current_cf.take());
+                    push_current_conditional_format(&mut parsed, current_cf.take(), wb_budget);
                     current_cf_ranges = attr(&e, b"sqref")
-                        .map(|sqref| sqref.split_whitespace().filter_map(parse_range).collect())
+                        .map(|sqref| {
+                            sqref
+                                .split_whitespace()
+                                .filter_map(parse_range)
+                                .take(1 << 16)
+                                .collect()
+                        })
                         .unwrap_or_default();
                 }
                 b"cfRule" => {
-                    push_current_conditional_format(&mut parsed, current_cf.take());
+                    push_current_conditional_format(&mut parsed, current_cf.take(), wb_budget);
                     current_cf = parse_conditional_rule(&e, &current_cf_ranges, styles);
                 }
                 b"formula" if current_cf.is_some() => {
@@ -812,13 +854,12 @@ pub(super) fn parse_sheet(
                         attr(&e, b"ref").as_deref().and_then(parse_range),
                         attr(&e, b"id"),
                     ) {
-                        // A `ref` may be a range (`A1:A3`) — surface every cell, not
-                        // just the top-left, bounded so a whole-column ref can't
-                        // amplify into millions of entries.
+                        // A `ref` may be a range (`A1:A3`) — surface every cell,
+                        // bounded by the workbook-wide hyperlink limit and budget.
                         let mut n = 0usize;
                         'hl: for row in r0..=r1 {
                             for col in c0..=c1 {
-                                if n >= (1 << 16) {
+                                if n >= (1 << 16) || !wb_budget.try_push_hyperlink(rid.len()) {
                                     break 'hl;
                                 }
                                 parsed.hyperlink_refs.push((row, col, rid.clone()));
@@ -959,7 +1000,9 @@ pub(super) fn parse_sheet(
                     let Some(completed) = inline_run.take() else {
                         continue;
                     };
-                    if !completed.text.is_empty() {
+                    if !completed.text.is_empty()
+                        && inline_runs.len() < crate::limits::MAX_RICH_RUNS_PER_CELL
+                    {
                         inline_runs.push(completed);
                     }
                 }
@@ -975,7 +1018,9 @@ pub(super) fn parse_sheet(
                         &current_sparkline_range,
                         &current_sparkline_location,
                     ) {
-                        parsed.sparklines.push(sparkline);
+                        if wb_budget.try_push_sparkline(sparkline.range.len()) {
+                            parsed.sparklines.push(sparkline);
+                        }
                     }
                     current_sparkline_range.clear();
                     current_sparkline_location.clear();
@@ -984,10 +1029,10 @@ pub(super) fn parse_sheet(
                 b"formula" => in_cf_formula = false,
                 b"cfRule" => {
                     in_cf_formula = false;
-                    push_current_conditional_format(&mut parsed, current_cf.take());
+                    push_current_conditional_format(&mut parsed, current_cf.take(), wb_budget);
                 }
                 b"conditionalFormatting" => {
-                    push_current_conditional_format(&mut parsed, current_cf.take());
+                    push_current_conditional_format(&mut parsed, current_cf.take(), wb_budget);
                     current_cf_ranges.clear();
                 }
                 b"formula1" => in_dv_formula1 = false,
@@ -999,6 +1044,7 @@ pub(super) fn parse_sheet(
                         &mut parsed,
                         current_dv.take(),
                         &mut current_dv_extra_ranges,
+                        wb_budget,
                     );
                 }
                 b"c" => {
@@ -1028,18 +1074,52 @@ pub(super) fn parse_sheet(
                             },
                             None => formula.clone(),
                         };
-                        if resolved.is_empty() {
-                            if let Some((_, array_formula)) =
-                                array_formulas.iter().rev().find(|((r0, c0, r1, c1), _)| {
-                                    row >= *r0 && row <= *r1 && col >= *c0 && col <= *c1
-                                })
-                            {
-                                resolved = array_formula.clone();
+                        if resolved.is_empty()
+                            && !array_formulas.is_empty()
+                            && row >= array_min_row
+                            && row <= array_max_row
+                        {
+                            let mut best: Option<usize> = None;
+                            if let Some(bucket) = small_arrays_by_row.get(&row) {
+                                for &idx in bucket.iter().rev() {
+                                    let (r0, c0, r1, c1) = array_formulas[idx].0;
+                                    if row >= r0 && row <= r1 && col >= c0 && col <= c1 {
+                                        best = Some(idx);
+                                        break;
+                                    }
+                                }
+                            }
+                            for &idx in large_arrays.iter().rev() {
+                                if best.is_some_and(|b| b > idx) {
+                                    break;
+                                }
+                                let (r0, c0, r1, c1) = array_formulas[idx].0;
+                                if row >= r0 && row <= r1 && col >= c0 && col <= c1 {
+                                    best = Some(idx);
+                                    break;
+                                }
+                            }
+                            if let Some(idx) = best {
+                                resolved = array_formulas[idx].1.clone();
                             }
                         }
                         if !formula.is_empty() {
                             if let Some(array_ref) = f_array_ref.take() {
-                                array_formulas.push((array_ref, resolved.clone()));
+                                if array_formulas.len() < crate::limits::MAX_ARRAY_FORMULAS_PER_SHEET
+                                {
+                                    let (r0, _c0, r1, _c1) = array_ref;
+                                    let idx = array_formulas.len();
+                                    array_formulas.push((array_ref, resolved.clone()));
+                                    array_min_row = array_min_row.min(r0);
+                                    array_max_row = array_max_row.max(r1);
+                                    if r1.saturating_sub(r0) <= 64 {
+                                        for r in r0..=r1 {
+                                            small_arrays_by_row.entry(r).or_default().push(idx);
+                                        }
+                                    } else if large_arrays.len() < 256 {
+                                        large_arrays.push(idx);
+                                    }
+                                }
                             }
                         } else {
                             f_array_ref = None;
@@ -1055,18 +1135,10 @@ pub(super) fn parse_sheet(
                             styles,
                             date1904,
                         ) {
-                            // Account for the complete retained cell rather than
-                            // only its rendered text. A custom number format can
-                            // deliberately render a real value as an empty string;
-                            // that value must remain available through the typed
-                            // API without giving empty-display cells a zero-cost
-                            // path around the workbook allocation budget.
                             let retained_cost = retained_cell_cost(&entry);
-                            if retained_cost > *budget {
-                                *budget = 0;
+                            if !wb_budget.charge_cell(retained_cost) {
                                 break;
                             }
-                            *budget -= retained_cost;
                             // Coordinate sidecars follow the retained cell stream's
                             // last-write-wins contract too. Clear an earlier
                             // duplicate before installing the final cell's rich
@@ -1078,20 +1150,30 @@ pub(super) fn parse_sheet(
                                     .parse::<usize>()
                                     .ok()
                                     .and_then(|index| shared.get(index))
-                                    .map(|shared| shared.runs.clone())
+                                    .map(|shared| shared.runs.as_slice())
                                     .filter(|runs| !runs.is_empty())
                                 {
-                                    parsed.rich.insert((row, col), runs);
+                                    let run_cost = crate::limits::retained_runs_cost(runs);
+                                    if wb_budget.charge_metadata(run_cost) {
+                                        parsed.rich.insert((row, col), runs.to_vec());
+                                    }
                                 }
                             } else if ctype == "inlineStr" && !inline_runs.is_empty() {
-                                parsed.rich.insert((row, col), inline_runs.clone());
+                                let run_cost = crate::limits::retained_runs_cost(&inline_runs);
+                                if wb_budget.charge_metadata(run_cost) {
+                                    parsed.rich.insert((row, col), inline_runs.clone());
+                                }
                             }
                             parsed.direct_cell_formats.remove(&(row, col));
                             if style_idx != 0 {
                                 if let Some(overlay) = styles.cell_style_overlay(style_idx) {
-                                    parsed
-                                        .direct_cell_formats
-                                        .insert((row, col), overlay.clone());
+                                    let overlay_cost =
+                                        crate::limits::retained_style_cost(&overlay.style);
+                                    if wb_budget.charge_style(overlay_cost) {
+                                        parsed
+                                            .direct_cell_formats
+                                            .insert((row, col), overlay.clone());
+                                    }
                                 }
                             }
                             parsed.cells.push(entry);
@@ -1104,7 +1186,7 @@ pub(super) fn parse_sheet(
             _ => {}
         }
     }
-    push_current_conditional_format(&mut parsed, current_cf.take());
+    push_current_conditional_format(&mut parsed, current_cf.take(), wb_budget);
     parsed
 }
 

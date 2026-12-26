@@ -16,7 +16,18 @@ pub(super) fn comments_target(xml: &str) -> Option<String> {
 }
 
 /// Parse an OOXML comments part into authoring comments.
+#[cfg(test)]
 pub(super) fn parse_comments(xml: &str) -> Vec<Comment> {
+    let mut wb_budget = crate::limits::WorkbookBudget::new();
+    parse_comments_bounded(xml, &mut wb_budget)
+}
+
+/// Parse an OOXML comments part into authoring comments bounded by the
+/// workbook-wide budget and author-length cap.
+pub(super) fn parse_comments_bounded(
+    xml: &str,
+    wb_budget: &mut crate::limits::WorkbookBudget,
+) -> Vec<Comment> {
     let mut r = Reader::from_str(xml);
     let mut authors: Vec<String> = Vec::new();
     let mut out: Vec<Comment> = Vec::new();
@@ -45,23 +56,42 @@ pub(super) fn parse_comments(xml: &str) -> Vec<Comment> {
                 b"t" if cur_rc.is_some() => in_t = true,
                 _ => {}
             },
-            Ok(Event::Text(t)) if in_author => cur_author.push_str(&text_of(&t)),
-            Ok(Event::Text(t)) if in_t => cur_text.push_str(&text_of(&t)),
+            Ok(Event::Text(t)) if in_author => {
+                if cur_author.len() < crate::limits::MAX_COMMENT_AUTHOR_BYTES {
+                    cur_author.push_str(&text_of(&t));
+                }
+            }
+            Ok(Event::Text(t)) if in_t => {
+                if cur_text.len() < 65_536 {
+                    cur_text.push_str(&text_of(&t));
+                }
+            }
             Ok(Event::GeneralRef(reference)) if in_author => {
-                append_general_ref(&mut cur_author, &reference);
+                if cur_author.len() < crate::limits::MAX_COMMENT_AUTHOR_BYTES {
+                    append_general_ref(&mut cur_author, &reference);
+                }
             }
             Ok(Event::GeneralRef(reference)) if in_t => {
-                append_general_ref(&mut cur_text, &reference);
+                if cur_text.len() < 65_536 {
+                    append_general_ref(&mut cur_text, &reference);
+                }
             }
             Ok(Event::CData(t)) if in_t => {
-                cur_text.push_str(t.as_ref());
+                if cur_text.len() < 65_536 {
+                    cur_text.push_str(t.as_ref());
+                }
             }
             Ok(Event::End(e)) => match local(e.name().as_ref()) {
                 b"authors" => in_authors = false,
                 b"author" => {
-                    if in_authors {
-                        authors.push(std::mem::take(&mut cur_author));
+                    if in_authors && authors.len() < 65_536 {
+                        let author = crate::limits::truncate_utf8(
+                            std::mem::take(&mut cur_author),
+                            crate::limits::MAX_COMMENT_AUTHOR_BYTES,
+                        );
+                        authors.push(author);
                     }
+                    cur_author.clear();
                     in_author = false;
                 }
                 b"t" => in_t = false,
@@ -69,14 +99,19 @@ pub(super) fn parse_comments(xml: &str) -> Vec<Comment> {
                     if let Some((row, col)) = cur_rc.take() {
                         let author = authors
                             .get(cur_author_id)
-                            .filter(|a| !a.is_empty())
-                            .cloned();
-                        out.push(Comment {
-                            row,
-                            col,
-                            text: std::mem::take(&mut cur_text),
-                            author,
-                        });
+                            .filter(|a| !a.is_empty());
+                        let text = crate::limits::truncate_utf8(std::mem::take(&mut cur_text), 65_536);
+                        let cost = std::mem::size_of::<Comment>()
+                            .saturating_add(text.len())
+                            .saturating_add(author.map_or(0, String::len));
+                        if wb_budget.try_push_comment(cost) {
+                            out.push(Comment {
+                                row,
+                                col,
+                                text,
+                                author: author.cloned(),
+                            });
+                        }
                     }
                 }
                 _ => {}
