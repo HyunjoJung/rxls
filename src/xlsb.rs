@@ -29,9 +29,9 @@ use drawing::{
 use style::{add_style_loss, parse_styles, parse_xlsb_theme, Styles, XlsbTheme};
 #[cfg(test)]
 use style::{built_in_xlsb_num_fmt, verified_xlsb_collection_count};
+use workbook::{apply_xlsb_sheet_builtin_names, nullable_wide, parse_workbook_bounded};
 #[cfg(test)]
 use workbook::{parse_brt_extern_sheets, parse_workbook};
-use workbook::{apply_xlsb_sheet_builtin_names, nullable_wide, parse_workbook_bounded};
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 #[cfg(test)]
@@ -961,8 +961,8 @@ fn parse_comments(b: &[u8], wb_budget: &mut crate::limits::WorkbookBudget) -> Ve
             }
             BRT_COMMENT_TEXT => {
                 if let (Some(comment), Some(text)) = (pending.as_mut(), rich_string_text(p)) {
-                    let rem = crate::limits::MAX_COMMENT_TEXT_BYTES
-                        .saturating_sub(comment.text.len());
+                    let rem =
+                        crate::limits::MAX_COMMENT_TEXT_BYTES.saturating_sub(comment.text.len());
                     if rem > 0 {
                         comment
                             .text

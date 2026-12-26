@@ -156,11 +156,8 @@ pub(super) fn parse_workbook_bounded(
                 defined_names: &formula_names,
             };
             let refers_to = if wb_budget.formula_work_remaining > 0 {
-                let (s, _, work_bytes) = crate::ptg::decompile_parsed_with_meta(
-                    &name.rgce,
-                    &name.rgb_extra,
-                    &context,
-                );
+                let (s, _, work_bytes) =
+                    crate::ptg::decompile_parsed_with_meta(&name.rgce, &name.rgb_extra, &context);
                 let cost = work_bytes.max(s.len()).max(name.rgce.len()).max(16);
                 if wb_budget.charge_formula_work(cost) && wb_budget.charge_metadata(s.len()) {
                     s

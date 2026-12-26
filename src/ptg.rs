@@ -1334,4 +1334,17 @@ mod tests {
             "Input:Output!$A$1:$B$3"
         );
     }
+
+    #[test]
+    fn miss_arg_stack_depth_and_oversized_rgce_fail_closed() {
+        let many_miss = vec![0x16u8; 4_096];
+        let (formula, _, work) = decompile_parsed_with_meta(&many_miss, &[], &Context::new(true));
+        assert!(formula.is_empty());
+        assert!(work > 0);
+
+        let oversized = vec![0x16u8; crate::limits::MAX_PTG_RGCE_BYTES + 1];
+        let (formula, _, work) = decompile_parsed_with_meta(&oversized, &[], &Context::new(true));
+        assert!(formula.is_empty());
+        assert!(work >= crate::limits::MAX_PTG_RGCE_BYTES);
+    }
 }

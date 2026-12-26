@@ -290,3 +290,244 @@ fn ods_bounds_repeated_space_elements_and_past_end_outlines() {
         cell_text.len()
     );
 }
+
+#[cfg(feature = "ods")]
+#[test]
+fn ods_multisheet_trailing_empty_repeat_preserves_later_sheet_geometry() {
+    let content = concat!(
+        r#"<?xml version="1.0"?>"#,
+        r#"<office:document-content xmlns:office="urn:oasis:names:tc:opendocument:xmlns:office:1.0" "#,
+        r#"xmlns:style="urn:oasis:names:tc:opendocument:xmlns:style:1.0" "#,
+        r#"xmlns:table="urn:oasis:names:tc:opendocument:xmlns:table:1.0" "#,
+        r#"xmlns:text="urn:oasis:names:tc:opendocument:xmlns:text:1.0">"#,
+        r#"<office:automatic-styles>"#,
+        r#"<style:style style:name="co1" style:family="table-column"><style:table-column-properties style:column-width="2.5cm"/></style:style>"#,
+        r#"<style:style style:name="ro1" style:family="table-row"><style:table-row-properties style:row-height="18pt"/></style:style>"#,
+        r#"</office:automatic-styles>"#,
+        r#"<office:body><office:spreadsheet>"#,
+        r#"<table:table table:name="S1">"#,
+        r#"<table:table-column table:style-name="co1" table:number-columns-repeated="2"/>"#,
+        r#"<table:table-row table:style-name="ro1"><table:table-cell office:value-type="string"><text:p>A</text:p></table:table-cell></table:table-row>"#,
+        r#"<table:table-row table:style-name="ro1" table:number-rows-repeated="1048570"><table:table-cell table:number-columns-repeated="16384"/></table:table-row>"#,
+        r#"</table:table>"#,
+        r#"<table:table table:name="S2">"#,
+        r#"<table:table-column table:style-name="co1" table:number-columns-repeated="3"/>"#,
+        r#"<table:table-row table:style-name="ro1"><table:table-cell office:value-type="string"><text:p>B</text:p></table:table-cell></table:table-row>"#,
+        r#"</table:table>"#,
+        r#"<table:table table:name="S3">"#,
+        r#"<table:table-column table:style-name="co1" table:number-columns-repeated="4"/>"#,
+        r#"<table:table-row table:style-name="ro1" table:number-rows-repeated="2"><table:table-cell office:value-type="string"><text:p>C</text:p></table:table-cell></table:table-row>"#,
+        r#"</table:table>"#,
+        r#"</office:spreadsheet></office:body></office:document-content>"#,
+    );
+    let bytes = build_zip(&[
+        (
+            "mimetype",
+            b"application/vnd.oasis.opendocument.spreadsheet",
+        ),
+        ("content.xml", content.as_bytes()),
+    ]);
+    let wb = Workbook::open(&bytes).expect("multi-sheet ODS should open");
+    assert_eq!(wb.sheets.len(), 3);
+    assert_eq!(wb.sheets[1].column_widths().len(), 3);
+    assert_eq!(wb.sheets[1].row_heights().get(&0), Some(&18.0));
+    assert_eq!(wb.sheets[2].column_widths().len(), 4);
+    assert_eq!(wb.sheets[2].row_heights().get(&0), Some(&18.0));
+    assert_eq!(wb.sheets[2].row_heights().get(&1), Some(&18.0));
+}
+
+#[cfg(feature = "xlsx")]
+fn col_letters(mut index: usize) -> String {
+    let mut out = String::new();
+    index += 1;
+    while index > 0 {
+        let rem = (index - 1) % 26;
+        out.insert(0, (b'A' + rem as u8) as char);
+        index = (index - 1) / 26;
+    }
+    out
+}
+
+#[cfg(feature = "xlsx")]
+#[test]
+fn xlsx_many_tall_array_formulas_preserve_all_member_cells() {
+    let wb_xml = r#"<?xml version="1.0"?><workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><sheets><sheet name="A" sheetId="1" r:id="rId1"/></sheets></workbook>"#;
+    let rels_xml = r#"<?xml version="1.0"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/></Relationships>"#;
+    let mut r1 = String::new();
+    let mut r2 = String::new();
+    for c in 0..300 {
+        let col = col_letters(c);
+        r1.push_str(&format!(
+            r#"<c r="{col}1"><f t="array" ref="{col}1:{col}100">ROW()+{c}</f><v>1</v></c>"#
+        ));
+        r2.push_str(&format!(r#"<c r="{col}2"><v>2</v></c>"#));
+    }
+    let sheet_xml = format!(
+        r#"<?xml version="1.0"?><worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData><row r="1">{r1}</row><row r="2">{r2}</row></sheetData></worksheet>"#
+    );
+    let bytes = build_zip(&[
+        ("xl/workbook.xml", wb_xml.as_bytes()),
+        ("xl/_rels/workbook.xml.rels", rels_xml.as_bytes()),
+        ("xl/worksheets/sheet1.xml", sheet_xml.as_bytes()),
+    ]);
+    let wb = Workbook::open(&bytes).expect("300x100 array formula worksheet should open");
+    let sheet = &wb.sheets[0];
+    let formula_count = sheet
+        .cells()
+        .filter(|(_, _, cell)| matches!(cell, rxls::Cell::Formula { .. }))
+        .count();
+    assert_eq!(formula_count, 600);
+    match sheet.cell(1, 299) {
+        Some(rxls::Cell::Formula { formula, .. }) => assert_eq!(formula, "ROW()+299"),
+        other => panic!("expected array formula at (1, 299), got {other:?}"),
+    }
+}
+
+#[test]
+fn xls_rejects_cyclic_ole_minifat_chain() {
+    // Minimal 512-byte-sector OLE2 file with a cyclic miniFAT table whose
+    // Workbook stream lives in the mini stream.
+    let mut ole = vec![0u8; 512 * 6];
+    ole[0..8].copy_from_slice(&[0xD0, 0xCF, 0x11, 0xE0, 0xA1, 0xB1, 0x1A, 0xE1]);
+    ole[24..26].copy_from_slice(&0x003Eu16.to_le_bytes());
+    ole[26..28].copy_from_slice(&0x0003u16.to_le_bytes());
+    ole[28..30].copy_from_slice(&0xFFFEu16.to_le_bytes());
+    ole[30..32].copy_from_slice(&9u16.to_le_bytes()); // sector_size = 512
+    ole[32..34].copy_from_slice(&6u16.to_le_bytes()); // mini_size = 64
+    ole[44..48].copy_from_slice(&1u32.to_le_bytes()); // num_fat_sectors = 1
+    ole[48..52].copy_from_slice(&1u32.to_le_bytes()); // first_dir_sector = 1
+    ole[56..60].copy_from_slice(&4096u32.to_le_bytes()); // mini_cutoff = 4096
+    ole[60..64].copy_from_slice(&2u32.to_le_bytes()); // first_minifat_sector = 2
+    ole[64..68].copy_from_slice(&1u32.to_le_bytes()); // num_minifat_sectors = 1
+    ole[68..72].copy_from_slice(&0xFFFF_FFFEu32.to_le_bytes()); // first_difat = ENDOFCHAIN
+    ole[76..80].copy_from_slice(&0u32.to_le_bytes()); // DIFAT[0] = FAT sector 0
+    for i in 1..109 {
+        ole[76 + i * 4..80 + i * 4].copy_from_slice(&0xFFFF_FFFFu32.to_le_bytes());
+    }
+    // Sector 0 (offset 512): FAT marking sectors 0..=3 as ENDOFCHAIN.
+    let fat_off = 512;
+    for s in 0..4 {
+        ole[fat_off + s * 4..fat_off + s * 4 + 4].copy_from_slice(&0xFFFF_FFFEu32.to_le_bytes());
+    }
+    // Sector 1 (offset 1024): Directory entries (Root at 0, Workbook at 1).
+    let dir_off = 1024;
+    let root_name: Vec<u16> = "Root Entry\0".encode_utf16().collect();
+    for (i, ch) in root_name.iter().enumerate() {
+        ole[dir_off + i * 2..dir_off + i * 2 + 2].copy_from_slice(&ch.to_le_bytes());
+    }
+    ole[dir_off + 64..dir_off + 66].copy_from_slice(&((root_name.len() * 2) as u16).to_le_bytes());
+    ole[dir_off + 66] = 5; // Root
+    ole[dir_off + 116..dir_off + 120].copy_from_slice(&3u32.to_le_bytes()); // mini stream sector 3
+    ole[dir_off + 120..dir_off + 124].copy_from_slice(&512u32.to_le_bytes());
+
+    let wb_dir = dir_off + 128;
+    let wb_name: Vec<u16> = "Workbook\0".encode_utf16().collect();
+    for (i, ch) in wb_name.iter().enumerate() {
+        ole[wb_dir + i * 2..wb_dir + i * 2 + 2].copy_from_slice(&ch.to_le_bytes());
+    }
+    ole[wb_dir + 64..wb_dir + 66].copy_from_slice(&((wb_name.len() * 2) as u16).to_le_bytes());
+    ole[wb_dir + 66] = 2; // Stream
+    ole[wb_dir + 116..wb_dir + 120].copy_from_slice(&0u32.to_le_bytes()); // mini start = 0
+    ole[wb_dir + 120..wb_dir + 124].copy_from_slice(&2048u32.to_le_bytes()); // < mini_cutoff
+
+    // Sector 2 (offset 1536): cyclic miniFAT (0 -> 1 -> 0).
+    let mf_off = 1536;
+    ole[mf_off..mf_off + 4].copy_from_slice(&1u32.to_le_bytes());
+    ole[mf_off + 4..mf_off + 8].copy_from_slice(&0u32.to_le_bytes());
+
+    let result = Workbook::open(&ole);
+    assert!(
+        result.is_err(),
+        "cyclic miniFAT container should fail cleanly"
+    );
+}
+
+#[cfg(feature = "xlsx")]
+#[test]
+fn xlsx_cf_shared_ranges_and_rule_cap_stay_bounded() {
+    let wb_xml = r#"<?xml version="1.0"?><workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><sheets><sheet name="A" sheetId="1" r:id="rId1"/></sheets></workbook>"#;
+    let rels_xml = r#"<?xml version="1.0"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/></Relationships>"#;
+    let sqref = (1..=2_048)
+        .map(|i| format!("A{i}"))
+        .collect::<Vec<_>>()
+        .join(" ");
+    let rules = r#"<cfRule type="expression" priority="1"/>"#.repeat(4_000);
+    let sheet_xml = format!(
+        r#"<?xml version="1.0"?><worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData/><conditionalFormatting sqref="{sqref}">{rules}</conditionalFormatting></worksheet>"#
+    );
+    let bytes = build_zip(&[
+        ("xl/workbook.xml", wb_xml.as_bytes()),
+        ("xl/_rels/workbook.xml.rels", rels_xml.as_bytes()),
+        ("xl/worksheets/sheet1.xml", sheet_xml.as_bytes()),
+    ]);
+    let wb = Workbook::open(&bytes).expect("CF sheet should open cleanly");
+    assert_eq!(wb.sheets.len(), 1);
+}
+
+#[cfg(feature = "ods")]
+#[test]
+fn ods_database_range_table_budget_stops_building_excess_tables() {
+    let mut ranges = String::new();
+    for i in 0..20 {
+        ranges.push_str(&format!(
+            r#"<table:database-range table:name="DB{i}" table:target-range-address="S1.A1:S1.XFD2"/>"#
+        ));
+    }
+    let content = format!(
+        r#"<?xml version="1.0"?><office:document-content xmlns:office="urn:oasis:names:tc:opendocument:xmlns:office:1.0" xmlns:table="urn:oasis:names:tc:opendocument:xmlns:table:1.0"><office:body><office:spreadsheet><table:table table:name="S1"/><table:database-ranges>{ranges}</table:database-ranges></office:spreadsheet></office:body></office:document-content>"#
+    );
+    let bytes = build_zip(&[
+        (
+            "mimetype",
+            b"application/vnd.oasis.opendocument.spreadsheet",
+        ),
+        ("content.xml", content.as_bytes()),
+    ]);
+    let wb = Workbook::open(&bytes).expect("ODS with many wide database ranges should open");
+    // 65,536 total workbook table columns / 16,384 cols per table = at most 4 tables.
+    assert!(wb.sheets[0].tables().len() <= 4);
+}
+
+#[cfg(feature = "xlsx")]
+#[test]
+fn xlsx_invalid_utf8_comment_part_is_not_reinflated_across_sheets() {
+    let mut sheets_xml = String::new();
+    let mut wb_rels = String::new();
+    let mut entries: Vec<(String, Vec<u8>)> = Vec::new();
+    let sheet_xml = br#"<?xml version="1.0"?><worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData><row r="1"><c r="A1"><v>1</v></c></row></sheetData></worksheet>"#;
+    let sheet_rels = br#"<?xml version="1.0"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/comments" Target="../comments1.xml"/></Relationships>"#;
+    for i in 1..=8 {
+        sheets_xml.push_str(&format!(
+            r#"<sheet name="S{i}" sheetId="{i}" r:id="rId{i}"/>"#
+        ));
+        wb_rels.push_str(&format!(
+            r#"<Relationship Id="rId{i}" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet{i}.xml"/>"#
+        ));
+        entries.push((format!("xl/worksheets/sheet{i}.xml"), sheet_xml.to_vec()));
+        entries.push((
+            format!("xl/worksheets/_rels/sheet{i}.xml.rels"),
+            sheet_rels.to_vec(),
+        ));
+    }
+    let wb_xml = format!(
+        r#"<?xml version="1.0"?><workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><sheets>{sheets_xml}</sheets></workbook>"#
+    );
+    let rels_xml = format!(
+        r#"<?xml version="1.0"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">{wb_rels}</Relationships>"#
+    );
+    entries.push(("xl/workbook.xml".to_string(), wb_xml.into_bytes()));
+    entries.push((
+        "xl/_rels/workbook.xml.rels".to_string(),
+        rels_xml.into_bytes(),
+    ));
+    // Invalid UTF-8 payload in shared comments part.
+    entries.push(("xl/comments1.xml".to_string(), vec![0xFF; 4096]));
+    let refs: Vec<(&str, &[u8])> = entries
+        .iter()
+        .map(|(k, v)| (k.as_str(), v.as_slice()))
+        .collect();
+    let bytes = build_zip(&refs);
+    let wb = Workbook::open(&bytes).expect("workbook with invalid UTF-8 comments should open");
+    assert_eq!(wb.sheets.len(), 8);
+    assert!(wb.sheets.iter().all(|s| s.comments().is_empty()));
+}

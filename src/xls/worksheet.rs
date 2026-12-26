@@ -836,8 +836,7 @@ fn decompile_formula_source(
         external_names,
         defined_names,
     );
-    let (formula, _, work_bytes) =
-        crate::ptg::decompile_parsed_with_meta(tokens, extra, &context);
+    let (formula, _, work_bytes) = crate::ptg::decompile_parsed_with_meta(tokens, extra, &context);
     let cost = work_bytes.max(formula.len()).max(tokens.len()).max(16);
     if cost > *formula_work {
         *formula_work = 0;

@@ -131,11 +131,8 @@ pub(super) fn apply_brt_formula_definition_indexed(
         external_names,
         defined_names,
     };
-    let (formula, _, work_bytes) = crate::ptg::decompile_parsed_with_meta(
-        &definition.rgce,
-        &definition.rgb_extra,
-        &context,
-    );
+    let (formula, _, work_bytes) =
+        crate::ptg::decompile_parsed_with_meta(&definition.rgce, &definition.rgb_extra, &context);
     let work_cost = work_bytes
         .max(formula.len())
         .max(definition.rgce.len())

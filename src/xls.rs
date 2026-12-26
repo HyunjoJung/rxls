@@ -1005,11 +1005,8 @@ impl Workbook {
                     name_formula: true,
                     ..context
                 };
-                let (s, _, work_bytes) = crate::ptg::decompile_parsed_with_meta(
-                    &name.rgce,
-                    &name.rgb_extra,
-                    &context,
-                );
+                let (s, _, work_bytes) =
+                    crate::ptg::decompile_parsed_with_meta(&name.rgce, &name.rgb_extra, &context);
                 let work_cost = work_bytes.max(name.rgce.len()).max(16);
                 if wb_budget.charge_formula_work(work_cost) && wb_budget.charge_metadata(s.len()) {
                     s
