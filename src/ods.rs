@@ -1222,6 +1222,64 @@ fn normalize_ods_image_crop(
     }))
 }
 
+struct DeferredRowLayout {
+    first: u32,
+    repeat: u32,
+    style_name: Option<String>,
+    default_cell_name: Option<String>,
+    directly_hidden: bool,
+    outline_level: u8,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn flush_deferred_row_layouts(
+    deferred_row_layouts: &mut Vec<DeferredRowLayout>,
+    max_total_rows: u32,
+    styles: &OdsResolvedStyles,
+    row_outline: &mut BTreeMap<u32, u8>,
+    row_formats: &mut BTreeMap<u32, CellStyle>,
+    row_number_format_states: &mut BTreeMap<u32, OdsNumberFormatState>,
+    row_heights: &mut BTreeMap<u32, f32>,
+    automatic_row_height_candidates: &mut std::collections::BTreeSet<u32>,
+    imported_row_axis_measures: &mut BTreeMap<u32, ImportedAxisMeasure>,
+    hidden_rows: &mut std::collections::BTreeSet<u32>,
+    style_losses: &mut Vec<StyleLoss>,
+    wb_budget: &mut crate::limits::WorkbookBudget,
+) {
+    let mut remaining = max_total_rows;
+    for deferred in deferred_row_layouts.drain(..) {
+        if remaining == 0 {
+            break;
+        }
+        let apply_rep = deferred.repeat.min(remaining);
+        remaining -= apply_rep;
+        record_row_outline(
+            row_outline,
+            deferred.first,
+            apply_rep,
+            deferred.outline_level,
+            wb_budget,
+        );
+        apply_ods_row_style_attrs(
+            deferred.style_name.as_deref(),
+            deferred.default_cell_name.as_deref(),
+            deferred.directly_hidden,
+            false,
+            styles,
+            deferred.first,
+            apply_rep,
+            row_formats,
+            row_number_format_states,
+            row_heights,
+            automatic_row_height_candidates,
+            imported_row_axis_measures,
+            hidden_rows,
+            style_losses,
+            wb_budget,
+        );
+    }
+}
+
 fn parse_content(
     xml: &str,
     styles: &OdsResolvedStyles,
@@ -1285,14 +1343,7 @@ fn parse_content(
     // Defer large repeated empty row layouts until a later non-empty row proves
     // they are not trailing end-of-sheet spacers (which Calc emits with
     // `number-rows-repeated="1048xxx"` on every worksheet).
-    struct DeferredRowLayout {
-        first: u32,
-        repeat: u32,
-        style_name: Option<String>,
-        default_cell_name: Option<String>,
-        directly_hidden: bool,
-        outline_level: u8,
-    }
+    const MAX_TRAILING_EMPTY_ROWS_PER_SHEET: u32 = 4_096;
     let mut deferred_row_layouts: Vec<DeferredRowLayout> = Vec::new();
     let mut pending_row_repeat: Option<DeferredRowLayout> = None;
     let mut in_table = false;
@@ -2274,32 +2325,20 @@ fn parse_content(
                         if let Some(pending) = pending_row_repeat.take() {
                             deferred_row_layouts.push(pending);
                         }
-                        for deferred in deferred_row_layouts.drain(..) {
-                            record_row_outline(
-                                &mut row_outline,
-                                deferred.first,
-                                deferred.repeat,
-                                deferred.outline_level,
-                                &mut wb_budget,
-                            );
-                            apply_ods_row_style_attrs(
-                                deferred.style_name.as_deref(),
-                                deferred.default_cell_name.as_deref(),
-                                deferred.directly_hidden,
-                                false,
-                                styles,
-                                deferred.first,
-                                deferred.repeat,
-                                &mut row_formats,
-                                &mut row_number_format_states,
-                                &mut row_heights,
-                                &mut automatic_row_height_candidates,
-                                &mut imported_row_axis_measures,
-                                &mut hidden_rows,
-                                &mut style_losses,
-                                &mut wb_budget,
-                            );
-                        }
+                        flush_deferred_row_layouts(
+                            &mut deferred_row_layouts,
+                            u32::MAX,
+                            styles,
+                            &mut row_outline,
+                            &mut row_formats,
+                            &mut row_number_format_states,
+                            &mut row_heights,
+                            &mut automatic_row_height_candidates,
+                            &mut imported_row_axis_measures,
+                            &mut hidden_rows,
+                            &mut style_losses,
+                            &mut wb_budget,
+                        );
                     } else if let Some(pending) = pending_row_repeat.take() {
                         if deferred_row_layouts.len() < 65_536 {
                             deferred_row_layouts.push(pending);
@@ -2487,6 +2526,26 @@ fn parse_content(
                     row_group_depth = row_group_depth.saturating_sub(1);
                 }
                 b"table" if in_table => {
+                    // Retain bounded trailing empty row layouts (preserving small
+                    // hidden, grouped, and styled trailing regions while capping
+                    // million-row sheet-end spacers).
+                    if let Some(pending) = pending_row_repeat.take() {
+                        deferred_row_layouts.push(pending);
+                    }
+                    flush_deferred_row_layouts(
+                        &mut deferred_row_layouts,
+                        MAX_TRAILING_EMPTY_ROWS_PER_SHEET,
+                        styles,
+                        &mut row_outline,
+                        &mut row_formats,
+                        &mut row_number_format_states,
+                        &mut row_heights,
+                        &mut automatic_row_height_candidates,
+                        &mut imported_row_axis_measures,
+                        &mut hidden_rows,
+                        &mut style_losses,
+                        &mut wb_budget,
+                    );
                     let style_fidelity = if !styles.has_source_styles {
                         StyleFidelity::Unavailable
                     } else if style_losses.is_empty() {

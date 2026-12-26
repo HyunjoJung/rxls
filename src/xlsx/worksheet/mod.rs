@@ -178,14 +178,16 @@ pub(super) fn parse_sheet_bounded(
     let mut shared_masters: HashMap<u32, (String, u32, u16)> = HashMap::new();
     // Array-formula state indexed by row so cells without formulas avoid O(N) scans.
     let mut array_formulas: Vec<(SheetRange, String)> = Vec::new();
-    // Keys `0..=0x7FFF_FFFF` index 64-row blocks (`row >> 6`); keys with the
-    // high bit set (`0x8000_0000 | col`) index tall column-spanning ranges so
-    // both tiers share one `HashMap<u32, Vec<usize>>`.
+    // Keys `0..=0x7FFF_FFFF` index 64x64 `(row >> 6, col >> 6)` tiles; keys
+    // with the high bit set (`0x8000_0000 | col`) index tall column-spanning
+    // ranges so both tiers share one `HashMap<u32, Vec<usize>>`.
     const COL_BUCKET_TAG: u32 = 0x8000_0000;
+    const MAX_ARRAY_SEARCH_WORK_PER_SHEET: usize = 1_048_576;
     let mut array_blocks: HashMap<u32, Vec<usize>> = HashMap::new();
     let mut array_block_entries = 0usize;
     let mut large_col_entries = 0usize;
     let mut huge_arrays: Vec<usize> = Vec::new();
+    let mut array_search_work = MAX_ARRAY_SEARCH_WORK_PER_SHEET;
     let mut array_min_row = u32::MAX;
     let mut array_max_row = 0u32;
     let mut col_records_seen = 0usize;
@@ -1107,40 +1109,39 @@ pub(super) fn parse_sheet_bounded(
                         };
                         if resolved.is_empty()
                             && !array_formulas.is_empty()
+                            && array_search_work > 0
                             && row >= array_min_row
                             && row <= array_max_row
                         {
                             let mut best: Option<usize> = None;
-                            if let Some(bucket) = array_blocks.get(&(row >> 6)) {
-                                for &idx in bucket.iter().rev() {
-                                    let (r0, c0, r1, c1) = array_formulas[idx].0;
-                                    if row >= r0 && row <= r1 && col >= c0 && col <= c1 {
-                                        best = Some(idx);
-                                        break;
-                                    }
-                                }
-                            }
-                            if let Some(bucket) =
-                                array_blocks.get(&(COL_BUCKET_TAG | u32::from(col)))
-                            {
+                            let tile_key = ((row >> 6) << 10) | u32::from(col >> 6);
+                            for bucket in [
+                                array_blocks
+                                    .get(&tile_key)
+                                    .map(Vec::as_slice)
+                                    .unwrap_or(&[]),
+                                array_blocks
+                                    .get(&(COL_BUCKET_TAG | u32::from(col)))
+                                    .map(Vec::as_slice)
+                                    .unwrap_or(&[]),
+                                huge_arrays.as_slice(),
+                            ] {
                                 for &idx in bucket.iter().rev() {
                                     if best.is_some_and(|b| b > idx) {
                                         break;
                                     }
+                                    if array_search_work == 0 {
+                                        wb_budget.mark_truncated();
+                                        break;
+                                    }
+                                    array_search_work -= 1;
                                     let (r0, c0, r1, c1) = array_formulas[idx].0;
                                     if row >= r0 && row <= r1 && col >= c0 && col <= c1 {
                                         best = Some(idx);
                                         break;
                                     }
                                 }
-                            }
-                            for &idx in huge_arrays.iter().rev() {
-                                if best.is_some_and(|b| b > idx) {
-                                    break;
-                                }
-                                let (r0, c0, r1, c1) = array_formulas[idx].0;
-                                if row >= r0 && row <= r1 && col >= c0 && col <= c1 {
-                                    best = Some(idx);
+                                if array_search_work == 0 {
                                     break;
                                 }
                             }
@@ -1158,17 +1159,29 @@ pub(super) fn parse_sheet_bounded(
                                     array_formulas.push((array_ref, resolved.clone()));
                                     array_min_row = array_min_row.min(r0);
                                     array_max_row = array_max_row.max(r1);
-                                    let b0 = r0 >> 6;
-                                    let b1 = r1 >> 6;
-                                    let blocks = b1.saturating_sub(b0).saturating_add(1) as usize;
+                                    let rb0 = r0 >> 6;
+                                    let rb1 = r1 >> 6;
+                                    let cb0 = u32::from(c0 >> 6);
+                                    let cb1 = u32::from(c1 >> 6);
+                                    let tiles = (rb1.saturating_sub(rb0).saturating_add(1)
+                                        as usize)
+                                        .saturating_mul(
+                                            cb1.saturating_sub(cb0).saturating_add(1) as usize
+                                        );
                                     let cols = usize::from(c1.saturating_sub(c0)).saturating_add(1);
-                                    if blocks <= 256
-                                        && array_block_entries.saturating_add(blocks) <= 262_144
+                                    if tiles <= 256
+                                        && array_block_entries.saturating_add(tiles) <= 262_144
                                     {
-                                        for block in b0..=b1 {
-                                            array_blocks.entry(block).or_default().push(idx);
+                                        for rb in rb0..=rb1 {
+                                            let row_bits = rb << 10;
+                                            for cb in cb0..=cb1 {
+                                                array_blocks
+                                                    .entry(row_bits | cb)
+                                                    .or_default()
+                                                    .push(idx);
+                                            }
                                         }
-                                        array_block_entries += blocks;
+                                        array_block_entries += tiles;
                                     } else if cols <= 64
                                         && large_col_entries.saturating_add(cols) <= 65_536
                                     {

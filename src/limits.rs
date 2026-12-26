@@ -60,8 +60,8 @@ pub(crate) const MAX_PTG_RGCE_BYTES: usize = 65_536;
 /// Maximum cumulative string work inside one `ptg::decompile` invocation.
 pub(crate) const MAX_PTG_WORK_BYTES: usize = 1_048_576;
 
-/// Workbook-wide formula decompilation work budget (64 MiB).
-pub(crate) const MAX_WORKBOOK_FORMULA_DECOMPILE_BYTES: usize = 64 << 20;
+/// Workbook-wide formula decompilation work budget (256 MiB).
+pub(crate) const MAX_WORKBOOK_FORMULA_DECOMPILE_BYTES: usize = 256 << 20;
 
 /// Maximum rich-text runs retained for a single cell or shared string.
 pub(crate) const MAX_RICH_RUNS_PER_CELL: usize = 4_096;

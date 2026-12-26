@@ -531,3 +531,188 @@ fn xlsx_invalid_utf8_comment_part_is_not_reinflated_across_sheets() {
     assert_eq!(wb.sheets.len(), 8);
     assert!(wb.sheets.iter().all(|s| s.comments().is_empty()));
 }
+
+#[cfg(feature = "ods")]
+#[test]
+fn ods_trailing_empty_repeat_preserves_small_hidden_outline_and_heights() {
+    let content = r#"<?xml version="1.0" encoding="UTF-8"?>
+<office:document-content
+  xmlns:office="urn:oasis:names:tc:opendocument:xmlns:office:1.0"
+  xmlns:style="urn:oasis:names:tc:opendocument:xmlns:style:1.0"
+  xmlns:fo="urn:oasis:names:tc:opendocument:xmlns:xsl-fo-compatible:1.0"
+  xmlns:table="urn:oasis:names:tc:opendocument:xmlns:table:1.0"
+  xmlns:text="urn:oasis:names:tc:opendocument:xmlns:text:1.0">
+  <office:automatic-styles>
+    <style:style style:name="co1" style:family="table-column">
+      <style:table-column-properties style:column-width="3cm"/>
+    </style:style>
+    <style:style style:name="ro1" style:family="table-row">
+      <style:table-row-properties style:row-height="0.5cm"/>
+    </style:style>
+    <style:style style:name="ro2" style:family="table-row">
+      <style:table-row-properties style:row-height="1cm"/>
+    </style:style>
+  </office:automatic-styles>
+  <office:body>
+    <office:spreadsheet>
+      <table:table table:name="S1">
+        <table:table-column table:style-name="co1"/>
+        <table:table-row table:style-name="ro1">
+          <table:table-cell office:value-type="string"><text:p>hello</text:p></table:table-cell>
+        </table:table-row>
+        <table:table-row-group>
+          <table:table-row table:style-name="ro2" table:visibility="collapse" table:number-rows-repeated="4">
+            <table:table-cell/>
+          </table:table-row>
+          <table:table-row table:style-name="ro2" table:number-rows-repeated="6">
+            <table:table-cell/>
+          </table:table-row>
+        </table:table-row-group>
+        <table:table-row table:style-name="ro1" table:number-rows-repeated="1048500">
+          <table:table-cell/>
+        </table:table-row>
+      </table:table>
+      <table:table table:name="S2">
+        <table:table-column table:style-name="co1"/>
+        <table:table-row table:style-name="ro2">
+          <table:table-cell office:value-type="string"><text:p>ok</text:p></table:table-cell>
+        </table:table-row>
+      </table:table>
+    </office:spreadsheet>
+  </office:body>
+</office:document-content>"#;
+    let bytes = build_zip(&[
+        (
+            "mimetype",
+            b"application/vnd.oasis.opendocument.spreadsheet",
+        ),
+        ("content.xml", content.as_bytes()),
+    ]);
+    let wb = Workbook::open(&bytes).expect("ODS workbook with trailing repeats should open");
+    assert_eq!(wb.sheets.len(), 2);
+
+    let s1 = &wb.sheets[0];
+    // Rows 1..=4 are hidden trailing rows inside the row group.
+    for r in 1..=4 {
+        assert!(
+            s1.hidden_rows().contains(&r),
+            "row {r} should remain hidden"
+        );
+        assert_eq!(
+            s1.row_outline_levels().get(&r).copied(),
+            Some(1),
+            "row {r} should keep outline level 1"
+        );
+        assert!(
+            s1.row_heights()
+                .get(&r)
+                .is_some_and(|h| (h - 28.346).abs() < 0.2),
+            "row {r} should preserve custom height"
+        );
+    }
+    // Rows 5..=10 are visible trailing grouped rows.
+    for r in 5..=10 {
+        assert!(
+            !s1.hidden_rows().contains(&r),
+            "row {r} should remain visible"
+        );
+        assert_eq!(
+            s1.row_outline_levels().get(&r).copied(),
+            Some(1),
+            "row {r} should keep outline level 1"
+        );
+        assert!(
+            s1.row_heights()
+                .get(&r)
+                .is_some_and(|h| (h - 28.346).abs() < 0.2),
+            "row {r} should preserve custom height"
+        );
+    }
+    // Million-row spacer is capped instead of exhausting workbook layout budget.
+    assert!(
+        s1.row_heights().len() <= 4_200,
+        "trailing spacer should stay bounded, got {}",
+        s1.row_heights().len()
+    );
+
+    let s2 = &wb.sheets[1];
+    assert!(
+        s2.column_widths().contains_key(&0),
+        "second sheet column width should be preserved"
+    );
+    assert!(
+        s2.row_heights()
+            .get(&0)
+            .is_some_and(|h| (h - 28.346).abs() < 0.2),
+        "second sheet row height should be preserved"
+    );
+}
+
+#[cfg(feature = "xlsx")]
+#[test]
+fn xlsx_array_formula_tile_lookup_and_search_budget_stay_bounded() {
+    fn col_name(mut col: u16) -> String {
+        let mut s = Vec::new();
+        loop {
+            s.push(b'A' + (col % 26) as u8);
+            if col < 26 {
+                break;
+            }
+            col = col / 26 - 1;
+        }
+        s.reverse();
+        String::from_utf8(s).unwrap()
+    }
+
+    let wb_xml = r#"<?xml version="1.0"?><workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><sheets><sheet name="A" sheetId="1" r:id="rId1"/></sheets></workbook>"#;
+    let rels_xml = r#"<?xml version="1.0"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/></Relationships>"#;
+
+    // Place 2,000 array formulas inside one 64x64 tile (rows 1..=32, cols A..=BL)
+    // plus one anchor on row 64 so array_max_row covers the empty cells on rows
+    // 33..=45, exceeding the per-sheet array-formula search work cap cleanly.
+    let mut sheet_data = String::from("<sheetData>");
+    let mut created = 0usize;
+    for r in 1..=32u32 {
+        sheet_data.push_str(&format!(r#"<row r="{r}">"#));
+        for c in 0..64u16 {
+            if created >= 2_000 {
+                break;
+            }
+            let cn = col_name(c);
+            let cell_ref = format!("{cn}{r}");
+            // Make A1 span A1:A64 so rows 33..=45 fall within [array_min_row, array_max_row].
+            let ref_attr = if r == 1 && c == 0 {
+                "A1:A64".to_string()
+            } else {
+                format!("{cell_ref}:{cell_ref}")
+            };
+            sheet_data.push_str(&format!(
+                r#"<c r="{cell_ref}"><f t="array" ref="{ref_attr}">1</f><v>1</v></c>"#
+            ));
+            created += 1;
+        }
+        sheet_data.push_str("</row>");
+    }
+    for r in 33..=45u32 {
+        sheet_data.push_str(&format!(r#"<row r="{r}">"#));
+        for c in 1..64u16 {
+            let cn = col_name(c);
+            sheet_data.push_str(&format!(r#"<c r="{cn}{r}"><v>0</v></c>"#));
+        }
+        sheet_data.push_str("</row>");
+    }
+    sheet_data.push_str("</sheetData>");
+    let sheet_xml = format!(
+        r#"<?xml version="1.0"?><worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">{sheet_data}</worksheet>"#
+    );
+    let bytes = build_zip(&[
+        ("xl/workbook.xml", wb_xml.as_bytes()),
+        ("xl/_rels/workbook.xml.rels", rels_xml.as_bytes()),
+        ("xl/worksheets/sheet1.xml", sheet_xml.as_bytes()),
+    ]);
+    let wb = Workbook::open(&bytes).expect("dense tile array sheet should open cleanly");
+    assert!(
+        wb.text_truncated,
+        "exceeding per-sheet array lookup budget should record truncation"
+    );
+}
