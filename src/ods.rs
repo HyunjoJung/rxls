@@ -2271,6 +2271,9 @@ fn parse_content(
                         || drawing_metadata.len() > row_drawing_start
                         || blank_styles.len() > row_blank_start;
                     if row_has_content {
+                        if let Some(pending) = pending_row_repeat.take() {
+                            deferred_row_layouts.push(pending);
+                        }
                         for deferred in deferred_row_layouts.drain(..) {
                             record_row_outline(
                                 &mut row_outline,
@@ -2287,32 +2290,6 @@ fn parse_content(
                                 styles,
                                 deferred.first,
                                 deferred.repeat,
-                                &mut row_formats,
-                                &mut row_number_format_states,
-                                &mut row_heights,
-                                &mut automatic_row_height_candidates,
-                                &mut imported_row_axis_measures,
-                                &mut hidden_rows,
-                                &mut style_losses,
-                                &mut wb_budget,
-                            );
-                        }
-                        if let Some(pending) = pending_row_repeat.take() {
-                            record_row_outline(
-                                &mut row_outline,
-                                pending.first,
-                                pending.repeat,
-                                pending.outline_level,
-                                &mut wb_budget,
-                            );
-                            apply_ods_row_style_attrs(
-                                pending.style_name.as_deref(),
-                                pending.default_cell_name.as_deref(),
-                                pending.directly_hidden,
-                                false,
-                                styles,
-                                pending.first,
-                                pending.repeat,
                                 &mut row_formats,
                                 &mut row_number_format_states,
                                 &mut row_heights,

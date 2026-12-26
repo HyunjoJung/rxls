@@ -178,9 +178,12 @@ pub(super) fn parse_sheet_bounded(
     let mut shared_masters: HashMap<u32, (String, u32, u16)> = HashMap::new();
     // Array-formula state indexed by row so cells without formulas avoid O(N) scans.
     let mut array_formulas: Vec<(SheetRange, String)> = Vec::new();
+    // Keys `0..=0x7FFF_FFFF` index 64-row blocks (`row >> 6`); keys with the
+    // high bit set (`0x8000_0000 | col`) index tall column-spanning ranges so
+    // both tiers share one `HashMap<u32, Vec<usize>>`.
+    const COL_BUCKET_TAG: u32 = 0x8000_0000;
     let mut array_blocks: HashMap<u32, Vec<usize>> = HashMap::new();
     let mut array_block_entries = 0usize;
-    let mut large_arrays_by_col: HashMap<u16, Vec<usize>> = HashMap::new();
     let mut large_col_entries = 0usize;
     let mut huge_arrays: Vec<usize> = Vec::new();
     let mut array_min_row = u32::MAX;
@@ -1117,7 +1120,9 @@ pub(super) fn parse_sheet_bounded(
                                     }
                                 }
                             }
-                            if let Some(bucket) = large_arrays_by_col.get(&col) {
+                            if let Some(bucket) =
+                                array_blocks.get(&(COL_BUCKET_TAG | u32::from(col)))
+                            {
                                 for &idx in bucket.iter().rev() {
                                     if best.is_some_and(|b| b > idx) {
                                         break;
@@ -1168,7 +1173,10 @@ pub(super) fn parse_sheet_bounded(
                                         && large_col_entries.saturating_add(cols) <= 65_536
                                     {
                                         for c in c0..=c1 {
-                                            large_arrays_by_col.entry(c).or_default().push(idx);
+                                            array_blocks
+                                                .entry(COL_BUCKET_TAG | u32::from(c))
+                                                .or_default()
+                                                .push(idx);
                                         }
                                         large_col_entries += cols;
                                     } else if huge_arrays.len() < 256 {

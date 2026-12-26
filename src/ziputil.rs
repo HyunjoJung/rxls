@@ -1,4 +1,3 @@
-use std::collections::HashSet;
 use std::io::{Read, Seek};
 
 use crate::{Error, Result};
@@ -76,26 +75,36 @@ pub(crate) enum PartRead {
 /// Workbook-wide cumulative inflated-byte budget across all ZIP part reads.
 pub(crate) struct ZipInflateBudget {
     remaining: u64,
-    failed_parts: HashSet<usize>,
+    failed_parts: Vec<usize>,
 }
 
 impl Default for ZipInflateBudget {
     fn default() -> Self {
         Self {
             remaining: crate::limits::MAX_WORKBOOK_INFLATED_BYTES,
-            failed_parts: HashSet::new(),
+            failed_parts: Vec::new(),
         }
     }
 }
 
 impl ZipInflateBudget {
+    fn is_failed(&self, idx: usize) -> bool {
+        self.failed_parts.binary_search(&idx).is_ok()
+    }
+
+    fn mark_failed(&mut self, idx: usize) {
+        if let Err(pos) = self.failed_parts.binary_search(&idx) {
+            self.failed_parts.insert(pos, idx);
+        }
+    }
+
     pub(crate) fn read_bytes_raw<R: Read + Seek>(
         &mut self,
         zip: &mut zip::ZipArchive<R>,
         idx: usize,
         max_part: u64,
     ) -> PartRead {
-        if self.failed_parts.contains(&idx) {
+        if self.is_failed(idx) {
             return PartRead::Missing;
         }
         let cap = max_part.min(self.remaining);
@@ -103,7 +112,7 @@ impl ZipInflateBudget {
             return PartRead::LimitExceeded;
         }
         let Ok(file) = zip.by_index(idx) else {
-            self.failed_parts.insert(idx);
+            self.mark_failed(idx);
             return PartRead::Missing;
         };
         if file.size() > cap {
@@ -115,11 +124,11 @@ impl ZipInflateBudget {
         // midway (e.g. CRC mismatch, truncated deflate stream, or oversize).
         self.remaining = self.remaining.saturating_sub(out.len() as u64);
         if res.is_err() {
-            self.failed_parts.insert(idx);
+            self.mark_failed(idx);
             return PartRead::Missing;
         }
         if (out.len() as u64) > cap {
-            self.failed_parts.insert(idx);
+            self.mark_failed(idx);
             return PartRead::LimitExceeded;
         }
         PartRead::Data(out)
@@ -151,7 +160,7 @@ impl ZipInflateBudget {
         match String::from_utf8(bytes) {
             Ok(s) => Some(s),
             Err(_) => {
-                self.failed_parts.insert(idx);
+                self.mark_failed(idx);
                 None
             }
         }
