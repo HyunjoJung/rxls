@@ -182,7 +182,7 @@ pub(super) fn parse_sheet_bounded(
     // with the high bit set (`0x8000_0000 | col`) index tall column-spanning
     // ranges so both tiers share one `HashMap<u32, Vec<usize>>`.
     const COL_BUCKET_TAG: u32 = 0x8000_0000;
-    const MAX_ARRAY_SEARCH_WORK_PER_SHEET: usize = 1_048_576;
+    const MAX_ARRAY_SEARCH_WORK_PER_SHEET: usize = 16_777_216;
     let mut array_blocks: HashMap<u32, Vec<usize>> = HashMap::new();
     let mut array_block_entries = 0usize;
     let mut large_col_entries = 0usize;
@@ -1151,54 +1151,59 @@ pub(super) fn parse_sheet_bounded(
                         }
                         if !formula.is_empty() {
                             if let Some(array_ref) = f_array_ref.take() {
-                                if array_formulas.len()
-                                    < crate::limits::MAX_ARRAY_FORMULAS_PER_SHEET
-                                {
-                                    let (r0, c0, r1, c1) = array_ref;
-                                    let idx = array_formulas.len();
-                                    array_formulas.push((array_ref, resolved.clone()));
-                                    array_min_row = array_min_row.min(r0);
-                                    array_max_row = array_max_row.max(r1);
-                                    let rb0 = r0 >> 6;
-                                    let rb1 = r1 >> 6;
-                                    let cb0 = u32::from(c0 >> 6);
-                                    let cb1 = u32::from(c1 >> 6);
-                                    let tiles = (rb1.saturating_sub(rb0).saturating_add(1)
-                                        as usize)
-                                        .saturating_mul(
-                                            cb1.saturating_sub(cb0).saturating_add(1) as usize
-                                        );
-                                    let cols = usize::from(c1.saturating_sub(c0)).saturating_add(1);
-                                    if tiles <= 256
-                                        && array_block_entries.saturating_add(tiles) <= 262_144
+                                let (r0, c0, r1, c1) = array_ref;
+                                // Single-cell array formulas apply only to their own master cell,
+                                // which already carries the formula text directly.
+                                if r0 != r1 || c0 != c1 {
+                                    if array_formulas.len()
+                                        < crate::limits::MAX_ARRAY_FORMULAS_PER_SHEET
                                     {
-                                        for rb in rb0..=rb1 {
-                                            let row_bits = rb << 10;
-                                            for cb in cb0..=cb1 {
+                                        let idx = array_formulas.len();
+                                        array_formulas.push((array_ref, resolved.clone()));
+                                        array_min_row = array_min_row.min(r0);
+                                        array_max_row = array_max_row.max(r1);
+                                        let rb0 = r0 >> 6;
+                                        let rb1 = r1 >> 6;
+                                        let cb0 = u32::from(c0 >> 6);
+                                        let cb1 = u32::from(c1 >> 6);
+                                        let tiles = (rb1.saturating_sub(rb0).saturating_add(1)
+                                            as usize)
+                                            .saturating_mul(
+                                                cb1.saturating_sub(cb0).saturating_add(1) as usize,
+                                            );
+                                        let cols =
+                                            usize::from(c1.saturating_sub(c0)).saturating_add(1);
+                                        if tiles <= 256
+                                            && array_block_entries.saturating_add(tiles) <= 262_144
+                                        {
+                                            for rb in rb0..=rb1 {
+                                                let row_bits = rb << 10;
+                                                for cb in cb0..=cb1 {
+                                                    array_blocks
+                                                        .entry(row_bits | cb)
+                                                        .or_default()
+                                                        .push(idx);
+                                                }
+                                            }
+                                            array_block_entries += tiles;
+                                        } else if cols <= 64
+                                            && large_col_entries.saturating_add(cols) <= 65_536
+                                        {
+                                            for c in c0..=c1 {
                                                 array_blocks
-                                                    .entry(row_bits | cb)
+                                                    .entry(COL_BUCKET_TAG | u32::from(c))
                                                     .or_default()
                                                     .push(idx);
                                             }
+                                            large_col_entries += cols;
+                                        } else if huge_arrays.len() < 256 {
+                                            huge_arrays.push(idx);
+                                        } else {
+                                            wb_budget.mark_truncated();
                                         }
-                                        array_block_entries += tiles;
-                                    } else if cols <= 64
-                                        && large_col_entries.saturating_add(cols) <= 65_536
-                                    {
-                                        for c in c0..=c1 {
-                                            array_blocks
-                                                .entry(COL_BUCKET_TAG | u32::from(c))
-                                                .or_default()
-                                                .push(idx);
-                                        }
-                                        large_col_entries += cols;
-                                    } else if huge_arrays.len() < 256 {
-                                        huge_arrays.push(idx);
                                     } else {
                                         wb_budget.mark_truncated();
                                     }
-                                } else {
-                                    wb_budget.mark_truncated();
                                 }
                             }
                         } else {

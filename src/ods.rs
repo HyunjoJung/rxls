@@ -1343,7 +1343,7 @@ fn parse_content(
     // Defer large repeated empty row layouts until a later non-empty row proves
     // they are not trailing end-of-sheet spacers (which Calc emits with
     // `number-rows-repeated="1048xxx"` on every worksheet).
-    const MAX_TRAILING_EMPTY_ROWS_PER_SHEET: u32 = 4_096;
+    const MAX_TRAILING_EMPTY_ROWS_PER_SHEET: u32 = 1_024;
     let mut deferred_row_layouts: Vec<DeferredRowLayout> = Vec::new();
     let mut pending_row_repeat: Option<DeferredRowLayout> = None;
     let mut in_table = false;

@@ -630,7 +630,7 @@ fn ods_trailing_empty_repeat_preserves_small_hidden_outline_and_heights() {
     }
     // Million-row spacer is capped instead of exhausting workbook layout budget.
     assert!(
-        s1.row_heights().len() <= 4_200,
+        s1.row_heights().len() <= 1_100,
         "trailing spacer should stay bounded, got {}",
         s1.row_heights().len()
     );
@@ -645,6 +645,50 @@ fn ods_trailing_empty_repeat_preserves_small_hidden_outline_and_heights() {
             .get(&0)
             .is_some_and(|h| (h - 28.346).abs() < 0.2),
         "second sheet row height should be preserved"
+    );
+}
+
+#[cfg(feature = "xlsx")]
+#[test]
+fn xlsx_single_cell_array_formulas_do_not_exhaust_scan_budget() {
+    let wb_xml = r#"<?xml version="1.0"?><workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><sheets><sheet name="A" sheetId="1" r:id="rId1"/></sheets></workbook>"#;
+    let rels_xml = r#"<?xml version="1.0"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/></Relationships>"#;
+
+    // 4,000 rows of single-cell array formulas alongside plain value cells in
+    // the same tile, followed by a multi-cell array formula on the last row.
+    let mut sheet_data = String::from("<sheetData>");
+    for r in 1..=4_000u32 {
+        sheet_data.push_str(&format!(
+            r#"<row r="{r}"><c r="A{r}"><f t="array" ref="A{r}">SUM(B{r}:K{r})</f><v>10</v></c>"#
+        ));
+        for col_ch in b'B'..=b'K' {
+            let cn = col_ch as char;
+            sheet_data.push_str(&format!(r#"<c r="{cn}{r}"><v>1</v></c>"#));
+        }
+        sheet_data.push_str("</row>");
+    }
+    sheet_data.push_str(
+        r#"<row r="4001"><c r="A4001"><f t="array" ref="A4001:B4001">SUM(A1:A4000)</f><v>40000</v></c><c r="B4001"><v>40000</v></c></row></sheetData>"#,
+    );
+    let sheet_xml = format!(
+        r#"<?xml version="1.0"?><worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">{sheet_data}</worksheet>"#
+    );
+    let bytes = build_zip(&[
+        ("xl/workbook.xml", wb_xml.as_bytes()),
+        ("xl/_rels/workbook.xml.rels", rels_xml.as_bytes()),
+        ("xl/worksheets/sheet1.xml", sheet_xml.as_bytes()),
+    ]);
+    let wb = Workbook::open(&bytes).expect("single-cell CSE workbook should open cleanly");
+    assert!(
+        !wb.text_truncated,
+        "single-cell array formulas should not exhaust the array lookup budget"
+    );
+    assert!(
+        matches!(
+            wb.sheets[0].cell(4000, 1),
+            Some(rxls::Cell::Formula { formula, .. }) if formula == "SUM(A1:A4000)"
+        ),
+        "trailing multi-cell array formula follower cell should remain intact"
     );
 }
 
@@ -667,33 +711,19 @@ fn xlsx_array_formula_tile_lookup_and_search_budget_stay_bounded() {
     let wb_xml = r#"<?xml version="1.0"?><workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><sheets><sheet name="A" sheetId="1" r:id="rId1"/></sheets></workbook>"#;
     let rels_xml = r#"<?xml version="1.0"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/></Relationships>"#;
 
-    // Place 2,000 array formulas inside one 64x64 tile (rows 1..=32, cols A..=BL)
-    // plus one anchor on row 64 so array_max_row covers the empty cells on rows
-    // 33..=45, exceeding the per-sheet array-formula search work cap cleanly.
+    // Place 10,000 multi-cell (1x2) array formulas in one 64x64 tile plus one
+    // A1:A64 anchor so array_max_row covers the 2,000 value cells on rows
+    // 33..=64, exceeding the per-sheet array-formula search work cap cleanly.
     let mut sheet_data = String::from("<sheetData>");
-    let mut created = 0usize;
-    for r in 1..=32u32 {
-        sheet_data.push_str(&format!(r#"<row r="{r}">"#));
-        for c in 0..64u16 {
-            if created >= 2_000 {
-                break;
-            }
-            let cn = col_name(c);
-            let cell_ref = format!("{cn}{r}");
-            // Make A1 span A1:A64 so rows 33..=45 fall within [array_min_row, array_max_row].
-            let ref_attr = if r == 1 && c == 0 {
-                "A1:A64".to_string()
-            } else {
-                format!("{cell_ref}:{cell_ref}")
-            };
-            sheet_data.push_str(&format!(
-                r#"<c r="{cell_ref}"><f t="array" ref="{ref_attr}">1</f><v>1</v></c>"#
-            ));
-            created += 1;
-        }
-        sheet_data.push_str("</row>");
+    sheet_data
+        .push_str(r#"<row r="1"><c r="A1"><f t="array" ref="A1:A64">1</f><v>1</v></c></row>"#);
+    for i in 0..10_000u32 {
+        let r = (i % 30) + 2;
+        sheet_data.push_str(&format!(
+            r#"<row r="{r}"><c r="B{r}"><f t="array" ref="B{r}:C{r}">1</f><v>1</v></c></row>"#
+        ));
     }
-    for r in 33..=45u32 {
+    for r in 33..=64u32 {
         sheet_data.push_str(&format!(r#"<row r="{r}">"#));
         for c in 1..64u16 {
             let cn = col_name(c);
