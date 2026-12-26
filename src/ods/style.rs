@@ -2413,6 +2413,7 @@ pub(super) fn apply_ods_column_style(
     imported_column_axis_measures: &mut BTreeMap<u16, ImportedAxisMeasure>,
     hidden_cols: &mut std::collections::BTreeSet<u16>,
     losses: &mut Vec<StyleLoss>,
+    wb_budget: &mut crate::limits::WorkbookBudget,
 ) {
     let style_name = attr(e, b"style-name");
     let default_cell_name = attr(e, b"default-cell-style-name");
@@ -2439,6 +2440,23 @@ pub(super) fn apply_ods_column_style(
         attr(e, b"visibility").as_deref(),
         Some("collapse" | "filter")
     );
+    let width_chars = layout.and_then(|style| style.col_width_chars);
+    let width_points = layout.and_then(|style| style.col_width_points);
+    let axis_measure = layout.and_then(|style| style.col_axis_measure);
+    let hidden = directly_hidden || layout.and_then(|style| style.hidden) == Some(true);
+    if cell_style.is_none()
+        && number_format_state.is_none()
+        && width_chars.is_none()
+        && width_points.is_none()
+        && axis_measure.is_none()
+        && !hidden
+    {
+        return;
+    }
+    let style_cost = cell_style
+        .as_ref()
+        .map(crate::limits::retained_style_cost)
+        .unwrap_or(0);
     let end = first.saturating_add(repeat).min(MAX_REPEAT);
     for raw_col in first..end {
         if col_formats
@@ -2448,12 +2466,17 @@ pub(super) fn apply_ods_column_style(
             .max(imported_column_axis_measures.len())
             .max(hidden_cols.len())
             >= MAX_ODS_LAYOUT_ENTRIES
+            || !wb_budget.try_push_ods_layout()
         {
             add_ods_style_loss(losses, StyleLossKind::LimitExceeded, 1);
             break;
         }
         let col = raw_col.min(u32::from(u16::MAX)) as u16;
         if let Some(style) = cell_style.as_ref() {
+            if !wb_budget.charge_style(style_cost) {
+                add_ods_style_loss(losses, StyleLossKind::LimitExceeded, 1);
+                break;
+            }
             col_formats.insert(col, style.clone());
         } else if number_format_state.is_some() {
             // Preserve an explicitly selected General/Unresolved whole style
@@ -2466,16 +2489,16 @@ pub(super) fn apply_ods_column_style(
         } else {
             col_number_format_states.remove(&col);
         }
-        if let Some(width) = layout.and_then(|style| style.col_width_chars) {
+        if let Some(width) = width_chars {
             col_widths.insert(col, width);
         }
-        if let Some(width) = layout.and_then(|style| style.col_width_points) {
+        if let Some(width) = width_points {
             physical_col_widths.insert(col, width);
         }
-        if let Some(measure) = layout.and_then(|style| style.col_axis_measure) {
+        if let Some(measure) = axis_measure {
             imported_column_axis_measures.insert(col, measure);
         }
-        if directly_hidden || layout.and_then(|style| style.hidden) == Some(true) {
+        if hidden {
             hidden_cols.insert(col);
         }
     }
@@ -2494,6 +2517,7 @@ pub(super) fn apply_ods_row_style(
     imported_row_axis_measures: &mut BTreeMap<u32, ImportedAxisMeasure>,
     hidden_rows: &mut std::collections::BTreeSet<u32>,
     losses: &mut Vec<StyleLoss>,
+    wb_budget: &mut crate::limits::WorkbookBudget,
 ) {
     let style_name = attr(e, b"style-name");
     let default_cell_name = attr(e, b"default-cell-style-name");
@@ -2520,6 +2544,22 @@ pub(super) fn apply_ods_row_style(
         attr(e, b"visibility").as_deref(),
         Some("collapse" | "filter")
     );
+    let row_height = layout.and_then(|style| style.row_height_pt);
+    let optimal_height = layout.and_then(|style| style.use_optimal_row_height) == Some(true);
+    let axis_measure = layout.and_then(|style| style.row_axis_measure);
+    let hidden = directly_hidden || layout.and_then(|style| style.hidden) == Some(true);
+    if cell_style.is_none()
+        && number_format_state.is_none()
+        && row_height.is_none()
+        && axis_measure.is_none()
+        && !hidden
+    {
+        return;
+    }
+    let style_cost = cell_style
+        .as_ref()
+        .map(crate::limits::retained_style_cost)
+        .unwrap_or(0);
     let end = first.saturating_add(repeat).min(MAX_ROW_REPEAT);
     for row in first..end {
         if row_formats
@@ -2530,11 +2570,16 @@ pub(super) fn apply_ods_row_style(
             .max(imported_row_axis_measures.len())
             .max(hidden_rows.len())
             >= MAX_ODS_LAYOUT_ENTRIES
+            || !wb_budget.try_push_ods_layout()
         {
             add_ods_style_loss(losses, StyleLossKind::LimitExceeded, 1);
             break;
         }
         if let Some(style) = cell_style.as_ref() {
+            if !wb_budget.charge_style(style_cost) {
+                add_ods_style_loss(losses, StyleLossKind::LimitExceeded, 1);
+                break;
+            }
             row_formats.insert(row, style.clone());
         } else if number_format_state.is_some() {
             row_formats.insert(row, CellStyle::default());
@@ -2544,20 +2589,18 @@ pub(super) fn apply_ods_row_style(
         } else {
             row_number_format_states.remove(&row);
         }
-        if let Some(height) = layout.and_then(|style| style.row_height_pt) {
+        if let Some(height) = row_height {
             row_heights.insert(row, height);
         }
-        if row_heights.contains_key(&row)
-            && layout.and_then(|style| style.use_optimal_row_height) == Some(true)
-        {
+        if row_heights.contains_key(&row) && optimal_height {
             automatic_row_height_candidates.insert(row);
         } else {
             automatic_row_height_candidates.remove(&row);
         }
-        if let Some(measure) = layout.and_then(|style| style.row_axis_measure) {
+        if let Some(measure) = axis_measure {
             imported_row_axis_measures.insert(row, measure);
         }
-        if directly_hidden || layout.and_then(|style| style.hidden) == Some(true) {
+        if hidden {
             hidden_rows.insert(row);
         }
     }
@@ -2743,7 +2786,7 @@ pub(super) fn flush_ods_run(
     font: &Font,
 ) {
     let end = text.len();
-    if *start < end {
+    if *start < end && runs.len() < crate::limits::MAX_RICH_RUNS_PER_CELL {
         if let Some(fragment) = text.get(*start..end) {
             if !fragment.is_empty() {
                 runs.push(crate::TextRun::new(fragment, font.clone()));

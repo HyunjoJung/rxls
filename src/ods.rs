@@ -132,10 +132,47 @@ fn normalize_package_path(path: &str) -> Option<String> {
     (!normalized.is_empty()).then_some(normalized)
 }
 
-fn read_image_parts(zip: &mut zip::ZipArchive<std::io::Cursor<&[u8]>>) -> ImageParts {
-    read_image_parts_with_limits(zip, MAX_IMAGE_PART, MAX_IMAGE_BYTES)
+fn read_image_parts_with_budget(
+    zip: &mut zip::ZipArchive<std::io::Cursor<&[u8]>>,
+    inflate_budget: &mut crate::ziputil::ZipInflateBudget,
+) -> ImageParts {
+    let mut images = HashMap::new();
+    let mut remaining = MAX_IMAGE_BYTES;
+    for idx in 0..zip.len() {
+        let Ok(file) = zip.by_index(idx) else {
+            continue;
+        };
+        let size = file.size();
+        if size > MAX_IMAGE_PART {
+            continue;
+        }
+        let Ok(size_usize) = usize::try_from(size) else {
+            continue;
+        };
+        if size_usize > remaining {
+            continue;
+        }
+        let name = crate::zipname::entry_name(file.name_raw(), file.flags().as_u16());
+        let path = normalize_package_path(&name);
+        drop(file);
+        let Some(path) = path else {
+            continue;
+        };
+        let Some(format) = image_format(&path) else {
+            continue;
+        };
+        let cap = MAX_IMAGE_PART.min(remaining as u64);
+        if let Some(data) = inflate_budget.read_bytes(zip, idx, cap) {
+            if data.len() <= remaining {
+                remaining -= data.len();
+                images.insert(path, (format, data));
+            }
+        }
+    }
+    images
 }
 
+#[cfg(test)]
 fn read_image_parts_with_limits(
     zip: &mut zip::ZipArchive<std::io::Cursor<&[u8]>>,
     max_part: u64,
@@ -173,43 +210,45 @@ fn read_image_parts_with_limits(
     images
 }
 
+fn read_ods_xml_part(
+    zip: &mut zip::ZipArchive<std::io::Cursor<&[u8]>>,
+    name: &str,
+    max_part: u64,
+    inflate_budget: &mut crate::ziputil::ZipInflateBudget,
+) -> Option<String> {
+    let idx = zip.index_for_name(name)?;
+    inflate_budget.read_string(zip, idx, max_part)
+}
+
 pub(crate) fn open(bytes: &[u8]) -> Result<Workbook> {
+    crate::ziputil::check_zip_entry_budget(bytes, crate::ziputil::MAX_ZIP_ENTRIES)?;
     let mut zip = zip::ZipArchive::new(std::io::Cursor::new(bytes))
         .map_err(|_| Error::Zip("not a valid .ods ZIP container"))?;
     crate::ziputil::validate_compression(&mut zip)?;
     if has_encrypted_manifest(&mut zip) {
         return Err(Error::EncryptedOpenDocument);
     }
-    let mut content = String::new();
-    zip.by_name("content.xml")
-        .map_err(|_| Error::MissingWorkbook)?
-        .take(256 << 20)
-        .read_to_string(&mut content)
-        .map_err(|_| Error::MissingWorkbook)?;
-    let mut styles_xml = String::new();
-    if let Ok(f) = zip.by_name("styles.xml") {
-        let _ = f.take(256 << 20).read_to_string(&mut styles_xml);
-    }
-    let mut meta_xml = String::new();
-    if let Ok(f) = zip.by_name("meta.xml") {
-        let _ = f.take(16 << 20).read_to_string(&mut meta_xml);
-    }
-    let mut settings_xml = String::new();
-    if let Ok(f) = zip.by_name("settings.xml") {
-        let _ = f.take(16 << 20).read_to_string(&mut settings_xml);
-    }
+    let mut inflate_budget = crate::ziputil::ZipInflateBudget::default();
+    let content = read_ods_xml_part(&mut zip, "content.xml", 256 << 20, &mut inflate_budget)
+        .ok_or(Error::MissingWorkbook)?;
+    let styles_xml =
+        read_ods_xml_part(&mut zip, "styles.xml", 256 << 20, &mut inflate_budget).unwrap_or_default();
+    let meta_xml =
+        read_ods_xml_part(&mut zip, "meta.xml", 16 << 20, &mut inflate_budget).unwrap_or_default();
+    let settings_xml =
+        read_ods_xml_part(&mut zip, "settings.xml", 16 << 20, &mut inflate_budget).unwrap_or_default();
     if [&content, &styles_xml, &meta_xml, &settings_xml]
         .into_iter()
         .any(|xml| !crate::xml_reference_work_within_budget(xml))
     {
         return Err(Error::Xml("xml has too many entity references"));
     }
-    let image_parts = read_image_parts(&mut zip);
+    let image_parts = read_image_parts_with_budget(&mut zip, &mut inflate_budget);
     let mut style_definitions = OdsStyleDefinitions::default();
     read_ods_style_definitions(&styles_xml, &mut style_definitions);
     read_ods_style_definitions(&content, &mut style_definitions);
     let styles = style_definitions.into_resolved();
-    let mut workbook = parse_content(&content, &styles, &image_parts);
+    let mut workbook = parse_content(&content, &styles, &image_parts)?;
     workbook.properties = parse_meta_properties(&meta_xml);
     apply_ods_settings(&mut workbook, parse_settings(&settings_xml));
     Ok(workbook)
@@ -254,7 +293,7 @@ struct PendingComment {
 
 #[derive(Clone)]
 struct PendingImage {
-    data: Vec<u8>,
+    path: String,
     format: ImageFmt,
     to: Option<(u32, u16)>,
     metadata: DrawingMetadata,
@@ -347,13 +386,48 @@ fn is_xml_10_char(ch: char) -> bool {
     ) || ('\u{10000}'..='\u{10FFFF}').contains(&ch)
 }
 
-fn append_odf_text_empty(e: &quick_xml::events::BytesStart<'_>, out: &mut String) {
+fn push_text_bounded(out: &mut String, text: &str, max_bytes: usize) {
+    let rem = max_bytes.saturating_sub(out.len());
+    if rem == 0 {
+        return;
+    }
+    if text.len() <= rem {
+        out.push_str(text);
+    } else {
+        let mut end = rem;
+        while end > 0 && !text.is_char_boundary(end) {
+            end -= 1;
+        }
+        out.push_str(&text[..end]);
+    }
+}
+
+fn append_general_ref_bounded(out: &mut String, reference: &BytesRef<'_>, max_bytes: usize) {
+    if out.len() >= max_bytes {
+        return;
+    }
+    append_general_ref(out, reference);
+    if out.len() > max_bytes {
+        let mut end = max_bytes;
+        while end > 0 && !out.is_char_boundary(end) {
+            end -= 1;
+        }
+        out.truncate(end);
+    }
+}
+
+fn append_odf_text_empty(e: &quick_xml::events::BytesStart<'_>, out: &mut String, max_bytes: usize) {
+    let rem = max_bytes.saturating_sub(out.len());
+    if rem == 0 {
+        return;
+    }
     match local(e.name().as_ref()) {
         b"s" => {
             let count = attr(e, b"c")
                 .and_then(|value| value.parse::<usize>().ok())
                 .unwrap_or(1)
-                .min(MAX_REPEAT as usize);
+                .min(MAX_REPEAT as usize)
+                .min(rem);
             out.extend(std::iter::repeat_n(' ', count));
         }
         b"tab" => out.push('\t'),
@@ -737,12 +811,23 @@ fn read_column_repeat(e: &quick_xml::events::BytesStart<'_>) -> u32 {
         .min(MAX_REPEAT)
 }
 
-fn record_row_outline(row_outline: &mut BTreeMap<u32, u8>, first_row: u32, repeat: u32, level: u8) {
-    if level == 0 {
+fn record_row_outline(
+    row_outline: &mut BTreeMap<u32, u8>,
+    first_row: u32,
+    repeat: u32,
+    level: u8,
+    wb_budget: &mut crate::limits::WorkbookBudget,
+) {
+    if level == 0 || first_row >= MAX_ROW_REPEAT {
         return;
     }
-    for offset in 0..repeat.clamp(1, MAX_ROW_REPEAT) {
-        let row = first_row.saturating_add(offset).min(MAX_ROW_REPEAT - 1);
+    let end = first_row
+        .saturating_add(repeat.clamp(1, MAX_ROW_REPEAT))
+        .min(MAX_ROW_REPEAT);
+    for row in first_row..end {
+        if row_outline.len() >= MAX_ODS_LAYOUT_ENTRIES || !wb_budget.try_push_ods_layout() {
+            break;
+        }
         row_outline
             .entry(row)
             .and_modify(|existing| *existing = (*existing).max(level))
@@ -750,12 +835,23 @@ fn record_row_outline(row_outline: &mut BTreeMap<u32, u8>, first_row: u32, repea
     }
 }
 
-fn record_col_outline(col_outline: &mut BTreeMap<u16, u8>, first_col: u32, repeat: u32, level: u8) {
-    if level == 0 {
+fn record_col_outline(
+    col_outline: &mut BTreeMap<u16, u8>,
+    first_col: u32,
+    repeat: u32,
+    level: u8,
+    wb_budget: &mut crate::limits::WorkbookBudget,
+) {
+    if level == 0 || first_col >= MAX_REPEAT {
         return;
     }
-    for offset in 0..repeat.clamp(1, MAX_REPEAT) {
-        let col = first_col.saturating_add(offset);
+    let end = first_col
+        .saturating_add(repeat.clamp(1, MAX_REPEAT))
+        .min(MAX_REPEAT);
+    for col in first_col..end {
+        if col_outline.len() >= MAX_ODS_LAYOUT_ENTRIES || !wb_budget.try_push_ods_layout() {
+            break;
+        }
         if let Ok(col) = u16::try_from(col) {
             col_outline
                 .entry(col)
@@ -774,7 +870,10 @@ fn read_content_validation(
         return None;
     }
     let condition = attr(e, b"condition")?;
-    let condition = normalize_ods_validation_condition(&condition);
+    let condition = crate::limits::truncate_utf8(
+        normalize_ods_validation_condition(&condition),
+        crate::limits::MAX_DV_STRING_BYTES,
+    );
     if condition.is_empty() {
         return None;
     }
@@ -783,7 +882,7 @@ fn read_content_validation(
         .map(attr_true)
         .unwrap_or(true);
     Some((
-        name.to_string(),
+        crate::limits::truncate_utf8(name.to_string(), crate::limits::MAX_NAME_BYTES),
         DataValidation {
             sqref: (0, 0, 0, 0),
             kind: DvKind::Custom,
@@ -867,7 +966,11 @@ fn parse_a1_cell(cell: &str) -> Option<(u32, u16)> {
     Some((row - 1, col as u16))
 }
 
-fn table_from_database_range(sheet: &Sheet, db: &DatabaseRange) -> Option<Table> {
+fn table_from_database_range(
+    sheet: &Sheet,
+    db: &DatabaseRange,
+    wb_budget: &mut crate::limits::WorkbookBudget,
+) -> Option<Table> {
     let (r0, c0, r1, c1) = db.range;
     if db.name.is_empty() || c0 > c1 || r0 > r1 {
         return None;
@@ -876,21 +979,33 @@ fn table_from_database_range(sheet: &Sheet, db: &DatabaseRange) -> Option<Table>
     if width > MAX_TABLE_COLUMNS {
         return None;
     }
+    let mut header_row: HashMap<u16, &str> = HashMap::new();
+    for cell in &sheet.cells {
+        if cell.row == r0 && cell.col >= c0 && cell.col <= c1 {
+            let trimmed = cell.text.trim();
+            if !trimmed.is_empty() {
+                header_row.entry(cell.col).or_insert(trimmed);
+            }
+        }
+    }
     let mut columns = Vec::with_capacity(width);
     for (idx, col) in (c0..=c1).enumerate() {
-        let header = sheet
-            .cells
-            .iter()
-            .find(|cell| cell.row == r0 && cell.col == col)
-            .map(|cell| cell.text.trim())
-            .filter(|text| !text.is_empty())
-            .map(str::to_string)
+        let header = header_row
+            .get(&col)
+            .map(|text| {
+                crate::limits::truncate_utf8((*text).to_string(), crate::limits::MAX_NAME_BYTES)
+            })
             .unwrap_or_else(|| format!("Column{}", idx + 1));
         columns.push(header);
     }
+    let name = crate::limits::truncate_utf8(db.name.clone(), crate::limits::MAX_NAME_BYTES);
+    let cost = crate::limits::table_cost(&name, &columns, None);
+    if !wb_budget.try_push_table(cost) {
+        return None;
+    }
     Some(Table {
         range: db.range,
-        name: db.name.clone(),
+        name,
         columns,
         style: None,
     })
@@ -902,9 +1017,9 @@ fn read_draw_image(
 ) -> Option<PendingImage> {
     let href = attr(e, b"href")?;
     let path = normalize_package_path(&href)?;
-    let (format, data) = image_parts.get(&path)?;
+    let (format, _) = image_parts.get(&path)?;
     Some(PendingImage {
-        data: data.clone(),
+        path,
         format: *format,
         to: None,
         metadata: DrawingMetadata {
@@ -1087,14 +1202,18 @@ fn normalize_ods_image_crop(
     }))
 }
 
-fn parse_content(xml: &str, styles: &OdsResolvedStyles, image_parts: &ImageParts) -> Workbook {
+fn parse_content(
+    xml: &str,
+    styles: &OdsResolvedStyles,
+    image_parts: &ImageParts,
+) -> Result<Workbook> {
     let mut r = Reader::from_str(xml);
     let mut sheets: Vec<Sheet> = Vec::new();
     let mut defined_names: Vec<(String, String)> = Vec::new();
     let mut validation_rules: ValidationRules = HashMap::new();
     let mut autofilters: AutoFilters = HashMap::new();
     let mut database_ranges: Vec<DatabaseRange> = Vec::new();
-    let mut budget = crate::MAX_TEXT_BYTES;
+    let mut wb_budget = crate::limits::WorkbookBudget::new();
 
     // Per-sheet state.
     let mut cells: Vec<CellEntry> = Vec::new();
@@ -1177,25 +1296,45 @@ fn parse_content(xml: &str, styles: &OdsResolvedStyles, image_parts: &ImageParts
         match r.read_event() {
             Ok(Event::Start(e)) => match local(e.name().as_ref()) {
                 b"named-range" => {
-                    if let Some(name) = read_named_range(&e) {
-                        defined_names.push(name);
+                    if let Some((name, refers_to)) = read_named_range(&e) {
+                        let name =
+                            crate::limits::truncate_utf8(name, crate::limits::MAX_NAME_BYTES);
+                        let refers_to = crate::limits::truncate_utf8(
+                            refers_to,
+                            crate::limits::MAX_DV_STRING_BYTES,
+                        );
+                        if wb_budget
+                            .try_push_defined_name(name.len().saturating_add(refers_to.len()))
+                        {
+                            defined_names.push((name, refers_to));
+                        }
                     }
                 }
                 b"database-range" => {
-                    if let Some(db) = read_database_range(&e) {
-                        if db.display_filter_buttons {
-                            autofilters.insert(db.sheet.clone(), db.range);
+                    if database_ranges.len() < crate::limits::MAX_WORKBOOK_TABLES {
+                        if let Some(db) = read_database_range(&e) {
+                            if db.display_filter_buttons {
+                                autofilters.insert(db.sheet.clone(), db.range);
+                            }
+                            database_ranges.push(db);
                         }
-                        database_ranges.push(db);
                     }
                 }
                 b"content-validation" => {
-                    if let Some((name, validation)) = read_content_validation(&e) {
-                        validation_rules.insert(name, validation);
+                    if validation_rules.len() < crate::limits::MAX_WORKBOOK_DATA_VALIDATIONS {
+                        if let Some((name, validation)) = read_content_validation(&e) {
+                            validation_rules.insert(name, validation);
+                        }
                     }
                 }
                 b"table" => {
-                    name = crate::xmlattr::sheet_name(&e).unwrap_or_default();
+                    if sheets.len() >= crate::limits::MAX_SHEETS {
+                        return Err(Error::Xml("workbook has too many sheets"));
+                    }
+                    name = crate::limits::truncate_utf8(
+                        crate::xmlattr::sheet_name(&e).unwrap_or_default(),
+                        crate::limits::MAX_NAME_BYTES,
+                    );
                     style_losses = styles.losses.clone();
                     let table_style_name = attr(&e, b"style-name");
                     let default_cell_name = attr(&e, b"default-cell-style-name");
@@ -1288,7 +1427,13 @@ fn parse_content(xml: &str, styles: &OdsResolvedStyles, image_parts: &ImageParts
                         false,
                         &mut print_metadata,
                     );
-                    record_col_outline(&mut col_outline, table_column, repeat, col_group_depth);
+                    record_col_outline(
+                        &mut col_outline,
+                        table_column,
+                        repeat,
+                        col_group_depth,
+                        &mut wb_budget,
+                    );
                     apply_ods_column_style(
                         &e,
                         styles,
@@ -1301,6 +1446,7 @@ fn parse_content(xml: &str, styles: &OdsResolvedStyles, image_parts: &ImageParts
                         &mut imported_column_axis_measures,
                         &mut hidden_cols,
                         &mut style_losses,
+                        &mut wb_budget,
                     );
                     table_column = table_column.saturating_add(repeat).min(MAX_REPEAT);
                     if in_table_header_columns {
@@ -1322,7 +1468,13 @@ fn parse_content(xml: &str, styles: &OdsResolvedStyles, image_parts: &ImageParts
                         .unwrap_or(1)
                         .min(MAX_ROW_REPEAT);
                     record_ods_manual_breaks(&e, styles, row, row_rep, true, &mut print_metadata);
-                    record_row_outline(&mut row_outline, row, row_rep, row_group_depth);
+                    record_row_outline(
+                        &mut row_outline,
+                        row,
+                        row_rep,
+                        row_group_depth,
+                        &mut wb_budget,
+                    );
                     apply_ods_row_style(
                         &e,
                         styles,
@@ -1335,6 +1487,7 @@ fn parse_content(xml: &str, styles: &OdsResolvedStyles, image_parts: &ImageParts
                         &mut imported_row_axis_measures,
                         &mut hidden_rows,
                         &mut style_losses,
+                        &mut wb_budget,
                     );
                 }
                 b"table-cell" | b"covered-table-cell" if in_table => {
@@ -1465,44 +1618,74 @@ fn parse_content(xml: &str, styles: &OdsResolvedStyles, image_parts: &ImageParts
                     cell_saw_span = true;
                 }
                 b"a" if cur.is_some() && in_p && !in_annotation && cell_hyperlink.is_none() => {
-                    cell_hyperlink = attr(&e, b"href");
+                    cell_hyperlink = attr(&e, b"href").map(|href| {
+                        crate::limits::truncate_utf8(href, crate::limits::MAX_HYPERLINK_URL_BYTES)
+                    });
                 }
                 b"s" | b"tab" | b"line-break" if in_annotation_p => {
-                    append_odf_text_empty(&e, &mut cell_comment_text);
+                    let cap = wb_budget.text_remaining.min(65_536);
+                    append_odf_text_empty(&e, &mut cell_comment_text, cap);
                 }
                 b"s" | b"tab" | b"line-break" if in_p => {
-                    append_odf_text_empty(&e, &mut text);
+                    let cap = wb_budget
+                        .text_remaining
+                        .min(crate::limits::MAX_CELL_TEXT_BYTES);
+                    append_odf_text_empty(&e, &mut text, cap);
                 }
                 _ => {}
             },
             // Self-closing elements (no End): an empty/spacer cell or empty row.
             Ok(Event::Empty(e)) => match local(e.name().as_ref()) {
                 b"s" | b"tab" | b"line-break" if in_annotation_p => {
-                    append_odf_text_empty(&e, &mut cell_comment_text);
+                    let cap = wb_budget.text_remaining.min(65_536);
+                    append_odf_text_empty(&e, &mut cell_comment_text, cap);
                 }
                 b"s" | b"tab" | b"line-break" if in_p => {
-                    append_odf_text_empty(&e, &mut text);
+                    let cap = wb_budget
+                        .text_remaining
+                        .min(crate::limits::MAX_CELL_TEXT_BYTES);
+                    append_odf_text_empty(&e, &mut text, cap);
                 }
                 b"named-range" => {
-                    if let Some(name) = read_named_range(&e) {
-                        defined_names.push(name);
+                    if let Some((name, refers_to)) = read_named_range(&e) {
+                        let name =
+                            crate::limits::truncate_utf8(name, crate::limits::MAX_NAME_BYTES);
+                        let refers_to = crate::limits::truncate_utf8(
+                            refers_to,
+                            crate::limits::MAX_DV_STRING_BYTES,
+                        );
+                        if wb_budget
+                            .try_push_defined_name(name.len().saturating_add(refers_to.len()))
+                        {
+                            defined_names.push((name, refers_to));
+                        }
                     }
                 }
                 b"database-range" => {
-                    if let Some(db) = read_database_range(&e) {
-                        if db.display_filter_buttons {
-                            autofilters.insert(db.sheet.clone(), db.range);
+                    if database_ranges.len() < crate::limits::MAX_WORKBOOK_TABLES {
+                        if let Some(db) = read_database_range(&e) {
+                            if db.display_filter_buttons {
+                                autofilters.insert(db.sheet.clone(), db.range);
+                            }
+                            database_ranges.push(db);
                         }
-                        database_ranges.push(db);
                     }
                 }
                 b"content-validation" => {
-                    if let Some((name, validation)) = read_content_validation(&e) {
-                        validation_rules.insert(name, validation);
+                    if validation_rules.len() < crate::limits::MAX_WORKBOOK_DATA_VALIDATIONS {
+                        if let Some((name, validation)) = read_content_validation(&e) {
+                            validation_rules.insert(name, validation);
+                        }
                     }
                 }
                 b"table" => {
-                    let name = crate::xmlattr::sheet_name(&e).unwrap_or_default();
+                    if sheets.len() >= crate::limits::MAX_SHEETS {
+                        return Err(Error::Xml("workbook has too many sheets"));
+                    }
+                    let name = crate::limits::truncate_utf8(
+                        crate::xmlattr::sheet_name(&e).unwrap_or_default(),
+                        crate::limits::MAX_NAME_BYTES,
+                    );
                     let mut style_losses = styles.losses.clone();
                     let table_style_name = attr(&e, b"style-name");
                     let default_cell_name = attr(&e, b"default-cell-style-name");
@@ -1590,9 +1773,9 @@ fn parse_content(xml: &str, styles: &OdsResolvedStyles, image_parts: &ImageParts
                         drawing_metadata: &mut drawing_metadata,
                         blank_styles: &mut blank_styles,
                         style_losses: &mut style_losses,
-                        budget: &mut budget,
+                        wb_budget: &mut wb_budget,
                     };
-                    finish_cell(
+                    let _ = finish_cell(
                         &mut sink,
                         row,
                         &mut col,
@@ -1616,6 +1799,7 @@ fn parse_content(xml: &str, styles: &OdsResolvedStyles, image_parts: &ImageParts
                             default_format: default_format.as_ref(),
                             default_number_format_state,
                         },
+                        image_parts,
                     );
                 }
                 b"image" if cur.is_some() || current_frame.is_some() => {
@@ -1671,7 +1855,13 @@ fn parse_content(xml: &str, styles: &OdsResolvedStyles, image_parts: &ImageParts
                         false,
                         &mut print_metadata,
                     );
-                    record_col_outline(&mut col_outline, table_column, repeat, col_group_depth);
+                    record_col_outline(
+                        &mut col_outline,
+                        table_column,
+                        repeat,
+                        col_group_depth,
+                        &mut wb_budget,
+                    );
                     apply_ods_column_style(
                         &e,
                         styles,
@@ -1684,6 +1874,7 @@ fn parse_content(xml: &str, styles: &OdsResolvedStyles, image_parts: &ImageParts
                         &mut imported_column_axis_measures,
                         &mut hidden_cols,
                         &mut style_losses,
+                        &mut wb_budget,
                     );
                     table_column = table_column.saturating_add(repeat).min(MAX_REPEAT);
                     if in_table_header_columns {
@@ -1698,7 +1889,7 @@ fn parse_content(xml: &str, styles: &OdsResolvedStyles, image_parts: &ImageParts
                         .unwrap_or(1)
                         .min(MAX_ROW_REPEAT);
                     record_ods_manual_breaks(&e, styles, row, rep, true, &mut print_metadata);
-                    record_row_outline(&mut row_outline, row, rep, row_group_depth);
+                    record_row_outline(&mut row_outline, row, rep, row_group_depth, &mut wb_budget);
                     apply_ods_row_style(
                         &e,
                         styles,
@@ -1711,46 +1902,59 @@ fn parse_content(xml: &str, styles: &OdsResolvedStyles, image_parts: &ImageParts
                         &mut imported_row_axis_measures,
                         &mut hidden_rows,
                         &mut style_losses,
+                        &mut wb_budget,
                     );
                     row = row.saturating_add(rep);
                 }
                 _ => {}
             },
             Ok(Event::Text(t)) if in_annotation_creator => {
-                cell_comment_author_text.push_str(&text_of(&t));
+                push_text_bounded(
+                    &mut cell_comment_author_text,
+                    &text_of(&t),
+                    crate::limits::MAX_COMMENT_AUTHOR_BYTES,
+                );
             }
             Ok(Event::Text(t)) if in_annotation_p => {
-                cell_comment_text.push_str(&text_of(&t));
+                let cap = wb_budget.text_remaining.min(65_536);
+                push_text_bounded(&mut cell_comment_text, &text_of(&t), cap);
             }
             Ok(Event::Text(t)) if in_frame_description => {
                 if let Some(frame) = current_frame.as_mut() {
-                    if frame.description.len() < MAX_ODS_DRAWING_TEXT {
-                        frame.description.push_str(&text_of(&t));
-                        while frame.description.len() > MAX_ODS_DRAWING_TEXT {
-                            frame.description.pop();
-                        }
-                    }
+                    push_text_bounded(&mut frame.description, &text_of(&t), MAX_ODS_DRAWING_TEXT);
                 }
             }
             Ok(Event::Text(t)) if in_p => {
-                text.push_str(&text_of(&t));
+                let cap = wb_budget
+                    .text_remaining
+                    .min(crate::limits::MAX_CELL_TEXT_BYTES);
+                push_text_bounded(&mut text, &text_of(&t), cap);
             }
             Ok(Event::GeneralRef(reference)) if in_annotation_creator => {
-                append_general_ref(&mut cell_comment_author_text, &reference);
+                append_general_ref_bounded(
+                    &mut cell_comment_author_text,
+                    &reference,
+                    crate::limits::MAX_COMMENT_AUTHOR_BYTES,
+                );
             }
             Ok(Event::GeneralRef(reference)) if in_annotation_p => {
-                append_general_ref(&mut cell_comment_text, &reference);
+                let cap = wb_budget.text_remaining.min(65_536);
+                append_general_ref_bounded(&mut cell_comment_text, &reference, cap);
             }
             Ok(Event::GeneralRef(reference)) if in_frame_description => {
                 if let Some(frame) = current_frame.as_mut() {
-                    append_general_ref(&mut frame.description, &reference);
-                    while frame.description.len() > MAX_ODS_DRAWING_TEXT {
-                        frame.description.pop();
-                    }
+                    append_general_ref_bounded(
+                        &mut frame.description,
+                        &reference,
+                        MAX_ODS_DRAWING_TEXT,
+                    );
                 }
             }
             Ok(Event::GeneralRef(reference)) if in_p => {
-                append_general_ref(&mut text, &reference);
+                let cap = wb_budget
+                    .text_remaining
+                    .min(crate::limits::MAX_CELL_TEXT_BYTES);
+                append_general_ref_bounded(&mut text, &reference, cap);
             }
             Ok(Event::End(e)) => match local(e.name().as_ref()) {
                 b"creator" if in_annotation_creator => {
@@ -1788,39 +1992,49 @@ fn parse_content(xml: &str, styles: &OdsResolvedStyles, image_parts: &ImageParts
                 b"frame" if current_frame.is_some() => {
                     if let Some(mut frame) = current_frame.take() {
                         if let Some(mut image) = frame.image.take() {
-                            if let Some(clip_points) = frame.clip_points {
-                                match normalize_ods_image_crop(
-                                    clip_points,
-                                    &image.data,
-                                    image.format,
-                                ) {
-                                    Ok(crop) => frame.metadata.crop = crop,
-                                    Err(()) => add_ods_style_loss(
-                                        &mut style_losses,
-                                        StyleLossKind::DrawingMetadataPartial,
-                                        1,
-                                    ),
+                            if let Some((_, image_data)) = image_parts.get(&image.path) {
+                                if let Some(clip_points) = frame.clip_points {
+                                    match normalize_ods_image_crop(
+                                        clip_points,
+                                        image_data,
+                                        image.format,
+                                    ) {
+                                        Ok(crop) => frame.metadata.crop = crop,
+                                        Err(()) => add_ods_style_loss(
+                                            &mut style_losses,
+                                            StyleLossKind::DrawingMetadataPartial,
+                                            1,
+                                        ),
+                                    }
                                 }
-                            }
-                            image.to = frame.to;
-                            image.metadata = frame.metadata;
-                            if frame_in_cell {
-                                cell_images.push(image);
-                            } else if read_images.len() >= MAX_ODS_DRAWINGS {
-                                add_ods_style_loss(
-                                    &mut style_losses,
-                                    StyleLossKind::LimitExceeded,
-                                    1,
-                                );
-                            } else {
-                                let cost = image.data.len().saturating_add(CELL_COST);
-                                if cost > budget {
-                                    budget = 0;
+                                image.to = frame.to;
+                                image.metadata = frame.metadata;
+                                if frame_in_cell {
+                                    if cell_images.len() < MAX_ODS_DRAWINGS {
+                                        cell_images.push(image);
+                                    } else {
+                                        add_ods_style_loss(
+                                            &mut style_losses,
+                                            StyleLossKind::LimitExceeded,
+                                            1,
+                                        );
+                                    }
+                                } else if read_images.len() >= MAX_ODS_DRAWINGS {
+                                    add_ods_style_loss(
+                                        &mut style_losses,
+                                        StyleLossKind::LimitExceeded,
+                                        1,
+                                    );
+                                } else if !wb_budget.charge_image(image_data.len()) {
+                                    add_ods_style_loss(
+                                        &mut style_losses,
+                                        StyleLossKind::LimitExceeded,
+                                        1,
+                                    );
                                 } else {
-                                    budget -= cost;
                                     let object_index = read_images.len();
                                     read_images.push(Image {
-                                        data: image.data,
+                                        data: image_data.clone(),
                                         format: image.format,
                                         from: (0, 0),
                                         to: image.to,
@@ -1837,6 +2051,12 @@ fn parse_content(xml: &str, styles: &OdsResolvedStyles, image_parts: &ImageParts
                                     }
                                     drawing_metadata.push(metadata);
                                 }
+                            } else {
+                                add_ods_style_loss(
+                                    &mut style_losses,
+                                    StyleLossKind::DrawingMetadataPartial,
+                                    1,
+                                );
                             }
                         } else if drawing_metadata.len() < MAX_ODS_DRAWINGS {
                             frame.metadata.kind = DrawingObjectKind::Shape;
@@ -1882,9 +2102,9 @@ fn parse_content(xml: &str, styles: &OdsResolvedStyles, image_parts: &ImageParts
                             drawing_metadata: &mut drawing_metadata,
                             blank_styles: &mut blank_styles,
                             style_losses: &mut style_losses,
-                            budget: &mut budget,
+                            wb_budget: &mut wb_budget,
                         };
-                        finish_cell(
+                        let stored_rep = finish_cell(
                             &mut sink,
                             row,
                             &mut col,
@@ -1911,10 +2131,18 @@ fn parse_content(xml: &str, styles: &OdsResolvedStyles, image_parts: &ImageParts
                                 default_format: default_format.as_ref(),
                                 default_number_format_state,
                             },
+                            image_parts,
                         );
-                        if cell_saw_span && !cell_runs.is_empty() {
-                            for rich_col in rich_start_col..col {
-                                rich.insert((row, rich_col), cell_runs.clone());
+                        if cell_saw_span && !cell_runs.is_empty() && stored_rep > 0 {
+                            let run_cost = crate::limits::retained_runs_cost(&cell_runs);
+                            for k in 0..stored_rep {
+                                if !wb_budget.charge_metadata(run_cost) {
+                                    break;
+                                }
+                                rich.insert(
+                                    (row, rich_start_col.saturating_add(k as u16)),
+                                    cell_runs.clone(),
+                                );
                             }
                         }
                         cell_hyperlink = None;
@@ -1942,7 +2170,7 @@ fn parse_content(xml: &str, styles: &OdsResolvedStyles, image_parts: &ImageParts
                             || read_images.len() > row_image_start)
                     {
                         let template: Vec<CellEntry> = cells[row_start..].to_vec();
-                        let hyperlink_template: Vec<(u16, String)> = read_hyperlinks
+                        let hyperlink_template: HashMap<u16, String> = read_hyperlinks
                             [row_hyperlink_start..]
                             .iter()
                             .map(|(_, col, url)| (*col, url.clone()))
@@ -1972,31 +2200,33 @@ fn parse_content(xml: &str, styles: &OdsResolvedStyles, image_parts: &ImageParts
                             .collect();
                         'rep: for r in 1..row_rep {
                             for c in &template {
-                                // Per-clone budget charge (text + per-cell cost) so
-                                // neither a large-text nor an empty-text repeated row
-                                // can blow memory; the budget — not an arbitrary cap —
-                                // is the bound.
-                                let hyperlink = hyperlink_template
-                                    .iter()
-                                    .find(|(col, _)| *col == c.col)
-                                    .map(|(_, url)| url.as_str());
-                                let cost = c
-                                    .text
-                                    .len()
-                                    .saturating_add(hyperlink.map(str::len).unwrap_or(0))
-                                    .saturating_add(CELL_COST);
-                                if cost > budget {
-                                    budget = 0;
+                                // Per-clone budget charge (full retained cell cost +
+                                // CELL_COST floor) so neither a large-text, formula,
+                                // styled, nor empty-text repeated row can amplify.
+                                let hyperlink = hyperlink_template.get(&c.col).map(String::as_str);
+                                let cost = CELL_COST
+                                    .saturating_add(c.text.len())
+                                    .saturating_add(crate::limits::retained_cell_value_heap_bytes(
+                                        &c.value,
+                                    ))
+                                    .saturating_add(crate::limits::retained_style_heap_bytes(
+                                        c.style.as_ref(),
+                                    ))
+                                    .saturating_add(hyperlink.map(str::len).unwrap_or(0));
+                                if !wb_budget.charge_cell(cost) {
                                     break 'rep;
                                 }
-                                budget -= cost;
                                 let out_row = row.saturating_add(r);
                                 cells.push(CellEntry {
                                     row: out_row,
                                     ..c.clone()
                                 });
                                 if let Some(url) = hyperlink {
-                                    read_hyperlinks.push((out_row, c.col, url.to_string()));
+                                    if wb_budget.hyperlinks < crate::limits::MAX_WORKBOOK_HYPERLINKS
+                                    {
+                                        wb_budget.hyperlinks += 1;
+                                        read_hyperlinks.push((out_row, c.col, url.to_string()));
+                                    }
                                 }
                             }
                             for (col, text, author) in &comment_template {
@@ -2004,11 +2234,9 @@ fn parse_content(xml: &str, styles: &OdsResolvedStyles, image_parts: &ImageParts
                                     .len()
                                     .saturating_add(author.as_deref().map(str::len).unwrap_or(0))
                                     .saturating_add(CELL_COST);
-                                if cost > budget {
-                                    budget = 0;
+                                if !wb_budget.try_push_comment(cost) {
                                     break 'rep;
                                 }
-                                budget -= cost;
                                 read_comments.push(Comment {
                                     row: row.saturating_add(r),
                                     col: *col,
@@ -2018,11 +2246,9 @@ fn parse_content(xml: &str, styles: &OdsResolvedStyles, image_parts: &ImageParts
                             }
                             for validation in &validation_template {
                                 let cost = data_validation_cost(validation);
-                                if cost > budget {
-                                    budget = 0;
+                                if !wb_budget.try_push_data_validation(cost) {
                                     break 'rep;
                                 }
-                                budget -= cost;
                                 let mut cloned = validation.clone();
                                 cloned.sqref.0 = cloned.sqref.0.saturating_add(r);
                                 cloned.sqref.2 = cloned.sqref.2.saturating_add(r);
@@ -2031,12 +2257,16 @@ fn parse_content(xml: &str, styles: &OdsResolvedStyles, image_parts: &ImageParts
                             for (image, metadata) in
                                 image_template.iter().zip(&image_metadata_template)
                             {
-                                let cost = image.data.len().saturating_add(CELL_COST);
-                                if cost > budget {
-                                    budget = 0;
+                                if read_images.len() >= MAX_ODS_DRAWINGS
+                                    || !wb_budget.charge_image(image.data.len())
+                                {
+                                    add_ods_style_loss(
+                                        &mut style_losses,
+                                        StyleLossKind::LimitExceeded,
+                                        1,
+                                    );
                                     break 'rep;
                                 }
-                                budget -= cost;
                                 let mut cloned = image.clone();
                                 cloned.from.0 = cloned.from.0.saturating_add(r);
                                 if let Some((row, col)) = cloned.to {
@@ -2049,6 +2279,10 @@ fn parse_content(xml: &str, styles: &OdsResolvedStyles, image_parts: &ImageParts
                                 drawing_metadata.push(metadata);
                             }
                             for (col, runs) in &rich_template {
+                                let run_cost = crate::limits::retained_runs_cost(runs);
+                                if !wb_budget.charge_metadata(run_cost) {
+                                    break;
+                                }
                                 rich.insert((row.saturating_add(r), *col), runs.clone());
                             }
                         }
@@ -2165,19 +2399,19 @@ fn parse_content(xml: &str, styles: &OdsResolvedStyles, image_parts: &ImageParts
             .iter()
             .filter(|database_range| database_range.sheet == sheet.name)
         {
-            if let Some(table) = table_from_database_range(sheet, db) {
+            if let Some(table) = table_from_database_range(sheet, db, &mut wb_budget) {
                 sheet.tables.push(table);
             }
         }
     }
-    Workbook {
+    Ok(Workbook {
         sheets,
         defined_names,
         date1904: false,
-        text_truncated: budget == 0,
+        text_truncated: wb_budget.is_text_truncated(),
         container_parse_mode: crate::ContainerParseMode::Primary,
         ..Default::default()
-    }
+    })
 }
 
 struct CellSink<'a> {
@@ -2190,7 +2424,7 @@ struct CellSink<'a> {
     drawing_metadata: &'a mut Vec<DrawingMetadata>,
     blank_styles: &'a mut BTreeMap<(u32, u16), CellStyle>,
     style_losses: &'a mut Vec<StyleLoss>,
-    budget: &'a mut usize,
+    wb_budget: &'a mut crate::limits::WorkbookBudget,
 }
 
 fn finish_cell(
@@ -2200,19 +2434,25 @@ fn finish_cell(
     a: &CellAttrs,
     text: &str,
     metadata: CellMetadata<'_>,
-) {
+    image_parts: &ImageParts,
+) -> u32 {
     let rep = a.col_rep.min(u32::from(u16::MAX));
+    let mut stored_rep = 0u32;
     if let Some((value, fallback_display)) = build_cell(a, text) {
         // A merged cell spans col_span × row_span; record the range.
         if a.col_span > 1 || a.row_span > 1 {
             let r1 = row.saturating_add(a.row_span.saturating_sub(1));
             let c1 = col.saturating_add(a.col_span.saturating_sub(1));
-            sink.merges.push((row, *col, r1, c1));
+            if sink.wb_budget.try_push_merge(sink.merges.len()) {
+                sink.merges.push((row, *col, r1, c1));
+            }
         }
+        let value_heap = crate::limits::retained_cell_value_heap_bytes(&value);
+        let style_heap = crate::limits::retained_style_heap_bytes(metadata.style);
         // Replicate a *valued* cell across the full repeat run, bounded by the
         // allocation budget (an empty cell has no value and just advances the
-        // column cursor). Each clone costs its text length plus a per-cell charge,
-        // so even empty-text valued cells consume budget and cannot amplify.
+        // column cursor). Each clone costs its full retained heap footprint
+        // plus a per-cell floor, so repeated cells cannot amplify.
         for k in 0..rep {
             let out_col = col.saturating_add(k as u16);
             let number_format = ods_cell_number_format(
@@ -2241,15 +2481,15 @@ fn finish_cell(
                     fallback_display.clone()
                 }
             };
-            let cost = display
-                .len()
-                .saturating_add(metadata.hyperlink.map(str::len).unwrap_or(0))
-                .saturating_add(CELL_COST);
-            if cost > *sink.budget {
-                *sink.budget = 0;
+            let cost = CELL_COST
+                .saturating_add(display.len())
+                .saturating_add(value_heap)
+                .saturating_add(style_heap)
+                .saturating_add(metadata.hyperlink.map(str::len).unwrap_or(0));
+            if !sink.wb_budget.charge_cell(cost) {
                 break;
             }
-            *sink.budget -= cost;
+            stored_rep += 1;
             sink.cells.push(CellEntry {
                 row,
                 col: out_col,
@@ -2260,12 +2500,19 @@ fn finish_cell(
                 hyperlink: None,
             });
             if let Some(url) = metadata.hyperlink {
-                sink.read_hyperlinks.push((row, out_col, url.to_string()));
+                if sink.wb_budget.hyperlinks < crate::limits::MAX_WORKBOOK_HYPERLINKS {
+                    sink.wb_budget.hyperlinks += 1;
+                    sink.read_hyperlinks.push((row, out_col, url.to_string()));
+                }
             }
         }
     } else if let Some(style) = metadata.style {
+        let style_cost = crate::limits::retained_style_cost(style);
         for k in 0..rep {
-            if sink.blank_styles.len() >= MAX_ODS_LAYOUT_ENTRIES {
+            if sink.blank_styles.len() >= MAX_ODS_LAYOUT_ENTRIES
+                || !sink.wb_budget.try_push_ods_layout()
+                || !sink.wb_budget.charge_style(style_cost)
+            {
                 add_ods_style_loss(sink.style_losses, StyleLossKind::LimitExceeded, 1);
                 break;
             }
@@ -2274,17 +2521,15 @@ fn finish_cell(
         }
     }
     if let Some(comment) = metadata.comment {
+        let cost = comment
+            .text
+            .len()
+            .saturating_add(comment.author.as_deref().map(str::len).unwrap_or(0))
+            .saturating_add(CELL_COST);
         for k in 0..rep {
-            let cost = comment
-                .text
-                .len()
-                .saturating_add(comment.author.as_deref().map(str::len).unwrap_or(0))
-                .saturating_add(CELL_COST);
-            if cost > *sink.budget {
-                *sink.budget = 0;
+            if !sink.wb_budget.try_push_comment(cost) {
                 break;
             }
-            *sink.budget -= cost;
             sink.read_comments.push(Comment {
                 row,
                 col: col.saturating_add(k as u16),
@@ -2297,26 +2542,33 @@ fn finish_cell(
         push_data_validation(sink, validation, row, *col, rep);
     }
     for image in metadata.images {
-        push_image(sink, image, row, *col, rep);
+        push_image(sink, image, image_parts, row, *col, rep);
     }
     *col = col.saturating_add(rep as u16);
+    stored_rep
 }
 
-fn push_image(sink: &mut CellSink<'_>, image: &PendingImage, row: u32, col: u16, rep: u32) {
+fn push_image(
+    sink: &mut CellSink<'_>,
+    image: &PendingImage,
+    image_parts: &ImageParts,
+    row: u32,
+    col: u16,
+    rep: u32,
+) {
+    let Some((_, image_data)) = image_parts.get(&image.path) else {
+        return;
+    };
     for k in 0..rep {
-        if sink.read_images.len() >= MAX_ODS_DRAWINGS {
+        if sink.read_images.len() >= MAX_ODS_DRAWINGS
+            || !sink.wb_budget.charge_image(image_data.len())
+        {
             add_ods_style_loss(sink.style_losses, StyleLossKind::LimitExceeded, 1);
             break;
         }
-        let cost = image.data.len().saturating_add(CELL_COST);
-        if cost > *sink.budget {
-            *sink.budget = 0;
-            break;
-        }
-        *sink.budget -= cost;
         let object_index = sink.read_images.len();
         sink.read_images.push(Image {
-            data: image.data.clone(),
+            data: image_data.clone(),
             format: image.format,
             from: (row, col.saturating_add(k as u16)),
             to: image
@@ -2352,11 +2604,9 @@ fn push_data_validation(
         col.saturating_add(rep.saturating_sub(1) as u16),
     );
     let cost = data_validation_cost(&cloned);
-    if cost > *sink.budget {
-        *sink.budget = 0;
+    if !sink.wb_budget.try_push_data_validation(cost) {
         return;
     }
-    *sink.budget -= cost;
     sink.read_data_validations.push(cloned);
 }
 
