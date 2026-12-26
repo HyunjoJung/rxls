@@ -5,8 +5,8 @@ Scope:
 - Manifest: bindings/wasm/Cargo.toml
 - Target: wasm32-unknown-unknown
 - Dependency edges: Cargo normal edges for the production target
-- Cargo lock SHA-256: c133bd3a067c6b0f963c06af9747d59a8030bfaa6ef833ee9c06277e188df859
-- Third-party packages: 50
+- Cargo lock SHA-256: 6895f4ed03cd418ee5031dc896a1d3ac9a61e3a33294f8673b5951d976deae11
+- Third-party packages: 49
 - Unique legal texts: 43
 
 The npm package has no npm runtime dependencies. This notice conservatively
@@ -162,10 +162,10 @@ Legal files:
 - LICENSE-MIT: ecc269ef87fd38a1d98e30bfac9ba964a9dbd9315c3770fed98d4d7cb5882055
 
 ===============================================================================
-PACKAGE: js-sys 0.3.106
+PACKAGE: js-sys 0.3.108
 Cargo source: registry+https://github.com/rust-lang/crates.io-index
 Declared license expression: MIT OR Apache-2.0
-Registry archive SHA-256: 7883d941dae510fb2d978fc3fe018c71c9e2892fd38854de3e8b92c2e5ad9cc5
+Registry archive SHA-256: 33915f1f0a132c7128a9498205a2a52446ad796544e3e3b95dda059c48b7a849
 Legal files:
 - LICENSE-APACHE: a60eea817514531668d7e00765731449fe14d059d3249e0bc93b36de45f759f2
 - LICENSE-MIT: 378f5840b258e2779c39418f3f2d7b2ba96f1c7917dd6be0713f88305dbda397
@@ -207,15 +207,6 @@ Registry archive SHA-256: 071dfc062690e90b734c0b2273ce72ad0ffa95f0c74596bc250dcf
 Legal files:
 - LICENSE-APACHE: a60eea817514531668d7e00765731449fe14d059d3249e0bc93b36de45f759f2
 - LICENSE-MIT: 6485b8ed310d3f0340bf1ad1f47645069ce4069dcc6bb46c7d5c6faf41de1fdb
-
-===============================================================================
-PACKAGE: once_cell 1.21.4
-Cargo source: registry+https://github.com/rust-lang/crates.io-index
-Declared license expression: MIT OR Apache-2.0
-Registry archive SHA-256: 9f7c3e4beb33f85d45ae3e3a1792185706c8e16d043238c593331cc7cd313b50
-Legal files:
-- LICENSE-APACHE: a60eea817514531668d7e00765731449fe14d059d3249e0bc93b36de45f759f2
-- LICENSE-MIT: 23f18e03dc49df91622fe2a76176497404e46ced8a715d9d2b67a7446571cca3
 
 ===============================================================================
 PACKAGE: pin-project-lite 0.2.19
@@ -377,37 +368,37 @@ Legal files:
 - LICENSE-MIT: 436bc5a105d8e57dcd8778730f3754f7bf39c14d2f530e4cde4bd2d17a83ec3d
 
 ===============================================================================
-PACKAGE: wasm-bindgen 0.2.129
+PACKAGE: wasm-bindgen 0.2.131
 Cargo source: registry+https://github.com/rust-lang/crates.io-index
 Declared license expression: MIT OR Apache-2.0
-Registry archive SHA-256: 9bb54f33acc68fd454578d9820b0bde1a1a3d17aa17bb7b6595806d02886d409
+Registry archive SHA-256: 18e5f814917065b8ddd19846d13f505774b4a5467eecb0bbe8d4b09212855868
 Legal files:
 - LICENSE-APACHE: a60eea817514531668d7e00765731449fe14d059d3249e0bc93b36de45f759f2
 - LICENSE-MIT: 378f5840b258e2779c39418f3f2d7b2ba96f1c7917dd6be0713f88305dbda397
 
 ===============================================================================
-PACKAGE: wasm-bindgen-macro 0.2.129
+PACKAGE: wasm-bindgen-macro 0.2.131
 Cargo source: registry+https://github.com/rust-lang/crates.io-index
 Declared license expression: MIT OR Apache-2.0
-Registry archive SHA-256: 2e29d0c35b16e224a7eeb5cd2d25e3e1968fbd65604117b44d3b789d00ee8535
+Registry archive SHA-256: d872aa2e0562d356030319721e531a8ed7d9a5993665fdbec34164f39b91b1a8
 Legal files:
 - LICENSE-APACHE: a60eea817514531668d7e00765731449fe14d059d3249e0bc93b36de45f759f2
 - LICENSE-MIT: 378f5840b258e2779c39418f3f2d7b2ba96f1c7917dd6be0713f88305dbda397
 
 ===============================================================================
-PACKAGE: wasm-bindgen-macro-support 0.2.129
+PACKAGE: wasm-bindgen-macro-support 0.2.131
 Cargo source: registry+https://github.com/rust-lang/crates.io-index
 Declared license expression: MIT OR Apache-2.0
-Registry archive SHA-256: 6f501a8bc3719dba86ef8ae4728879c08001bea749eb1333ac5b91e040e2a6b7
+Registry archive SHA-256: 7ee02243e690d838d8614750216a99a50c90d06273916bfe0fc863c708b95fe1
 Legal files:
 - LICENSE-APACHE: a60eea817514531668d7e00765731449fe14d059d3249e0bc93b36de45f759f2
 - LICENSE-MIT: 378f5840b258e2779c39418f3f2d7b2ba96f1c7917dd6be0713f88305dbda397
 
 ===============================================================================
-PACKAGE: wasm-bindgen-shared 0.2.129
+PACKAGE: wasm-bindgen-shared 0.2.131
 Cargo source: registry+https://github.com/rust-lang/crates.io-index
 Declared license expression: MIT OR Apache-2.0
-Registry archive SHA-256: 23f0c9c52aa7cd7d77769a4cfe2a9adb1b331f489a41d912ce14513d5ab995c6
+Registry archive SHA-256: dade1fafdb9d96e4fe7a4797eab844745770c213fed7782d44f9315167bc87b4
 Legal files:
 - LICENSE-APACHE: a60eea817514531668d7e00765731449fe14d059d3249e0bc93b36de45f759f2
 - LICENSE-MIT: 378f5840b258e2779c39418f3f2d7b2ba96f1c7917dd6be0713f88305dbda397
@@ -955,7 +946,6 @@ designated (see the individual files for PD/CC0-dedicated sections).
 ===============================================================================
 LEGAL TEXT SHA-256: 23f18e03dc49df91622fe2a76176497404e46ced8a715d9d2b67a7446571cca3
 Referenced by:
-- once_cell 1.21.4/LICENSE-MIT
 - pin-project-lite 0.2.19/LICENSE-MIT
 - proc-macro2 1.0.106/LICENSE-MIT
 - quote 1.0.46/LICENSE-MIT
@@ -1209,11 +1199,11 @@ limitations under the License.
 LEGAL TEXT SHA-256: 378f5840b258e2779c39418f3f2d7b2ba96f1c7917dd6be0713f88305dbda397
 Referenced by:
 - cfg-if 1.0.4/LICENSE-MIT
-- js-sys 0.3.106/LICENSE-MIT
-- wasm-bindgen 0.2.129/LICENSE-MIT
-- wasm-bindgen-macro 0.2.129/LICENSE-MIT
-- wasm-bindgen-macro-support 0.2.129/LICENSE-MIT
-- wasm-bindgen-shared 0.2.129/LICENSE-MIT
+- js-sys 0.3.108/LICENSE-MIT
+- wasm-bindgen 0.2.131/LICENSE-MIT
+- wasm-bindgen-macro 0.2.131/LICENSE-MIT
+- wasm-bindgen-macro-support 0.2.131/LICENSE-MIT
+- wasm-bindgen-shared 0.2.131/LICENSE-MIT
 ----- BEGIN LEGAL TEXT -----
 Copyright (c) 2014 Alex Crichton
 
@@ -2555,16 +2545,15 @@ Referenced by:
 - fnv 1.0.7/LICENSE-APACHE
 - hashbrown 0.17.1/LICENSE-APACHE
 - indexmap 2.14.0/LICENSE-APACHE
-- js-sys 0.3.106/LICENSE-APACHE
+- js-sys 0.3.108/LICENSE-APACHE
 - log 0.4.33/LICENSE-APACHE
 - num-traits 0.2.19/LICENSE-APACHE
-- once_cell 1.21.4/LICENSE-APACHE
 - scopeguard 1.2.0/LICENSE-APACHE
 - uuid 1.26.1/LICENSE-APACHE
-- wasm-bindgen 0.2.129/LICENSE-APACHE
-- wasm-bindgen-macro 0.2.129/LICENSE-APACHE
-- wasm-bindgen-macro-support 0.2.129/LICENSE-APACHE
-- wasm-bindgen-shared 0.2.129/LICENSE-APACHE
+- wasm-bindgen 0.2.131/LICENSE-APACHE
+- wasm-bindgen-macro 0.2.131/LICENSE-APACHE
+- wasm-bindgen-macro-support 0.2.131/LICENSE-APACHE
+- wasm-bindgen-shared 0.2.131/LICENSE-APACHE
 ----- BEGIN LEGAL TEXT -----
                               Apache License
                         Version 2.0, January 2004
