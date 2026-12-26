@@ -62,7 +62,7 @@ pub(super) fn parse_comments_bounded(
                 }
             }
             Ok(Event::Text(t)) if in_t => {
-                if cur_text.len() < 65_536 {
+                if cur_text.len() < crate::limits::MAX_COMMENT_TEXT_BYTES {
                     cur_text.push_str(&text_of(&t));
                 }
             }
@@ -72,12 +72,12 @@ pub(super) fn parse_comments_bounded(
                 }
             }
             Ok(Event::GeneralRef(reference)) if in_t => {
-                if cur_text.len() < 65_536 {
+                if cur_text.len() < crate::limits::MAX_COMMENT_TEXT_BYTES {
                     append_general_ref(&mut cur_text, &reference);
                 }
             }
             Ok(Event::CData(t)) if in_t => {
-                if cur_text.len() < 65_536 {
+                if cur_text.len() < crate::limits::MAX_COMMENT_TEXT_BYTES {
                     cur_text.push_str(t.as_ref());
                 }
             }
@@ -98,8 +98,10 @@ pub(super) fn parse_comments_bounded(
                 b"comment" => {
                     if let Some((row, col)) = cur_rc.take() {
                         let author = authors.get(cur_author_id).filter(|a| !a.is_empty());
-                        let text =
-                            crate::limits::truncate_utf8(std::mem::take(&mut cur_text), 65_536);
+                        let text = crate::limits::truncate_utf8(
+                            std::mem::take(&mut cur_text),
+                            crate::limits::MAX_COMMENT_TEXT_BYTES,
+                        );
                         let cost = std::mem::size_of::<Comment>()
                             .saturating_add(text.len())
                             .saturating_add(author.map_or(0, String::len));

@@ -27,7 +27,7 @@ use crate::{
 };
 
 use self::style::{
-    add_ods_style_loss, apply_ods_column_style, apply_ods_row_style, flush_ods_run,
+    add_ods_style_loss, apply_ods_column_style, apply_ods_row_style_attrs, flush_ods_run,
     ods_cell_base_font, ods_cell_number_format, ods_frame, ods_named_cell_number_format_state,
     ods_named_cell_style, ods_number_format_state, ods_table_default_cell_style, ods_text_font,
     read_ods_style_definitions, record_missing_ods_style, record_ods_cell_style_reference,
@@ -60,6 +60,9 @@ const MAX_ODS_DRAWING_TEXT: usize = 4_096;
 /// Detect `.ods` by the ODF spreadsheet mimetype (or an `office:spreadsheet`
 /// `content.xml`).
 pub(crate) fn is_ods(bytes: &[u8]) -> bool {
+    if crate::ziputil::check_zip_entry_budget(bytes, crate::ziputil::MAX_ZIP_ENTRIES).is_err() {
+        return false;
+    }
     let Ok(mut zip) = zip::ZipArchive::new(std::io::Cursor::new(bytes)) else {
         return false;
     };
@@ -970,18 +973,31 @@ fn parse_a1_cell(cell: &str) -> Option<(u32, u16)> {
     Some((row - 1, col as u16))
 }
 
+enum OdsTableBuild {
+    Added(Table),
+    Skipped,
+    Exhausted,
+}
+
 fn table_from_database_range(
     sheet: &Sheet,
     db: &DatabaseRange,
     wb_budget: &mut crate::limits::WorkbookBudget,
-) -> Option<Table> {
+) -> OdsTableBuild {
     let (r0, c0, r1, c1) = db.range;
     if db.name.is_empty() || c0 > c1 || r0 > r1 {
-        return None;
+        return OdsTableBuild::Skipped;
     }
     let width = usize::from(c1 - c0) + 1;
     if width > MAX_TABLE_COLUMNS {
-        return None;
+        return OdsTableBuild::Skipped;
+    }
+    // Pre-check workbook table count, column budget, and minimum byte cost
+    // before scanning sheet cells or allocating column header strings.
+    let min_cost = std::mem::size_of::<Table>()
+        .saturating_add(width.saturating_mul(std::mem::size_of::<String>().saturating_add(7)));
+    if !wb_budget.can_add_table(width, min_cost) {
+        return OdsTableBuild::Exhausted;
     }
     let mut header_row: HashMap<u16, &str> = HashMap::new();
     for cell in &sheet.cells {
@@ -1005,9 +1021,9 @@ fn table_from_database_range(
     let name = crate::limits::truncate_utf8(db.name.clone(), crate::limits::MAX_NAME_BYTES);
     let cost = crate::limits::table_cost(&name, &columns, None);
     if !wb_budget.try_push_table(columns.len(), cost) {
-        return None;
+        return OdsTableBuild::Exhausted;
     }
-    Some(Table {
+    OdsTableBuild::Added(Table {
         range: db.range,
         name,
         columns,
@@ -1265,6 +1281,20 @@ fn parse_content(
     let mut row_validation_start = 0usize;
     let mut row_image_start = 0usize;
     let mut row_drawing_start = 0usize;
+    let mut row_blank_start = 0usize;
+    // Defer large repeated empty row layouts until a later non-empty row proves
+    // they are not trailing end-of-sheet spacers (which Calc emits with
+    // `number-rows-repeated="1048xxx"` on every worksheet).
+    struct DeferredRowLayout {
+        first: u32,
+        repeat: u32,
+        style_name: Option<String>,
+        default_cell_name: Option<String>,
+        directly_hidden: bool,
+        outline_level: u8,
+    }
+    let mut deferred_row_layouts: Vec<DeferredRowLayout> = Vec::new();
+    let mut pending_row_repeat: Option<DeferredRowLayout> = None;
     let mut in_table = false;
     let mut row_group_depth: u8 = 0;
     let mut col_group_depth: u8 = 0;
@@ -1399,6 +1429,8 @@ fn parse_content(
                     rich = BTreeMap::new();
                     row = 0;
                     table_column = 0;
+                    deferred_row_layouts.clear();
+                    pending_row_repeat = None;
                     in_table = true;
                     row_group_depth = 0;
                     col_group_depth = 0;
@@ -1467,23 +1499,31 @@ fn parse_content(
                     row_validation_start = read_data_validations.len();
                     row_image_start = read_images.len();
                     row_drawing_start = drawing_metadata.len();
+                    row_blank_start = blank_styles.len();
                     row_rep = attr(&e, b"number-rows-repeated")
                         .and_then(|s| s.parse().ok())
                         .unwrap_or(1)
                         .min(MAX_ROW_REPEAT);
-                    record_ods_manual_breaks(&e, styles, row, row_rep, true, &mut print_metadata);
-                    record_row_outline(
-                        &mut row_outline,
-                        row,
-                        row_rep,
-                        row_group_depth,
-                        &mut wb_budget,
+                    let style_name = attr(&e, b"style-name");
+                    let default_cell_name = attr(&e, b"default-cell-style-name");
+                    let directly_hidden = matches!(
+                        attr(&e, b"visibility").as_deref(),
+                        Some("collapse" | "filter")
                     );
-                    apply_ods_row_style(
-                        &e,
+                    record_ods_manual_breaks(&e, styles, row, row_rep, true, &mut print_metadata);
+                    // Always apply the first row immediately so cells inside
+                    // the row observe its style/format; defer any repeat tail
+                    // until `</table:table-row>` shows whether the row carries
+                    // content or is a trailing empty spacer.
+                    record_row_outline(&mut row_outline, row, 1, row_group_depth, &mut wb_budget);
+                    apply_ods_row_style_attrs(
+                        style_name.as_deref(),
+                        default_cell_name.as_deref(),
+                        directly_hidden,
+                        true,
                         styles,
                         row,
-                        row_rep,
+                        1,
                         &mut row_formats,
                         &mut row_number_format_states,
                         &mut row_heights,
@@ -1493,6 +1533,14 @@ fn parse_content(
                         &mut style_losses,
                         &mut wb_budget,
                     );
+                    pending_row_repeat = (row_rep > 1).then_some(DeferredRowLayout {
+                        first: row.saturating_add(1),
+                        repeat: row_rep - 1,
+                        style_name,
+                        default_cell_name,
+                        directly_hidden,
+                        outline_level: row_group_depth,
+                    });
                 }
                 b"table-cell" | b"covered-table-cell" if in_table => {
                     let cell = read_cell_attrs(&e);
@@ -1627,7 +1675,9 @@ fn parse_content(
                     });
                 }
                 b"s" | b"tab" | b"line-break" if in_annotation_p => {
-                    let cap = wb_budget.text_remaining.min(65_536);
+                    let cap = wb_budget
+                        .text_remaining
+                        .min(crate::limits::MAX_COMMENT_TEXT_BYTES);
                     append_odf_text_empty(&e, &mut cell_comment_text, cap);
                 }
                 b"s" | b"tab" | b"line-break" if in_p => {
@@ -1641,7 +1691,9 @@ fn parse_content(
             // Self-closing elements (no End): an empty/spacer cell or empty row.
             Ok(Event::Empty(e)) => match local(e.name().as_ref()) {
                 b"s" | b"tab" | b"line-break" if in_annotation_p => {
-                    let cap = wb_budget.text_remaining.min(65_536);
+                    let cap = wb_budget
+                        .text_remaining
+                        .min(crate::limits::MAX_COMMENT_TEXT_BYTES);
                     append_odf_text_empty(&e, &mut cell_comment_text, cap);
                 }
                 b"s" | b"tab" | b"line-break" if in_p => {
@@ -1892,22 +1944,70 @@ fn parse_content(
                         .and_then(|s| s.parse().ok())
                         .unwrap_or(1)
                         .min(MAX_ROW_REPEAT);
-                    record_ods_manual_breaks(&e, styles, row, rep, true, &mut print_metadata);
-                    record_row_outline(&mut row_outline, row, rep, row_group_depth, &mut wb_budget);
-                    apply_ods_row_style(
-                        &e,
-                        styles,
-                        row,
-                        rep,
-                        &mut row_formats,
-                        &mut row_number_format_states,
-                        &mut row_heights,
-                        &mut automatic_row_height_candidates,
-                        &mut imported_row_axis_measures,
-                        &mut hidden_rows,
-                        &mut style_losses,
-                        &mut wb_budget,
+                    let style_name = attr(&e, b"style-name");
+                    let default_cell_name = attr(&e, b"default-cell-style-name");
+                    let directly_hidden = matches!(
+                        attr(&e, b"visibility").as_deref(),
+                        Some("collapse" | "filter")
                     );
+                    record_ods_manual_breaks(&e, styles, row, rep, true, &mut print_metadata);
+                    if rep <= 1 {
+                        record_row_outline(
+                            &mut row_outline,
+                            row,
+                            rep,
+                            row_group_depth,
+                            &mut wb_budget,
+                        );
+                        apply_ods_row_style_attrs(
+                            style_name.as_deref(),
+                            default_cell_name.as_deref(),
+                            directly_hidden,
+                            true,
+                            styles,
+                            row,
+                            rep,
+                            &mut row_formats,
+                            &mut row_number_format_states,
+                            &mut row_heights,
+                            &mut automatic_row_height_candidates,
+                            &mut imported_row_axis_measures,
+                            &mut hidden_rows,
+                            &mut style_losses,
+                            &mut wb_budget,
+                        );
+                    } else {
+                        // Record any missing style references immediately, then
+                        // defer expansion in case this empty row is a trailing
+                        // spacer at the end of the sheet.
+                        apply_ods_row_style_attrs(
+                            style_name.as_deref(),
+                            default_cell_name.as_deref(),
+                            directly_hidden,
+                            true,
+                            styles,
+                            row,
+                            0,
+                            &mut row_formats,
+                            &mut row_number_format_states,
+                            &mut row_heights,
+                            &mut automatic_row_height_candidates,
+                            &mut imported_row_axis_measures,
+                            &mut hidden_rows,
+                            &mut style_losses,
+                            &mut wb_budget,
+                        );
+                        if deferred_row_layouts.len() < 65_536 {
+                            deferred_row_layouts.push(DeferredRowLayout {
+                                first: row,
+                                repeat: rep,
+                                style_name,
+                                default_cell_name,
+                                directly_hidden,
+                                outline_level: row_group_depth,
+                            });
+                        }
+                    }
                     row = row.saturating_add(rep);
                 }
                 _ => {}
@@ -1920,7 +2020,9 @@ fn parse_content(
                 );
             }
             Ok(Event::Text(t)) if in_annotation_p => {
-                let cap = wb_budget.text_remaining.min(65_536);
+                let cap = wb_budget
+                    .text_remaining
+                    .min(crate::limits::MAX_COMMENT_TEXT_BYTES);
                 push_text_bounded(&mut cell_comment_text, &text_of(&t), cap);
             }
             Ok(Event::Text(t)) if in_frame_description => {
@@ -1942,7 +2044,9 @@ fn parse_content(
                 );
             }
             Ok(Event::GeneralRef(reference)) if in_annotation_p => {
-                let cap = wb_budget.text_remaining.min(65_536);
+                let cap = wb_budget
+                    .text_remaining
+                    .min(crate::limits::MAX_COMMENT_TEXT_BYTES);
                 append_general_ref_bounded(&mut cell_comment_text, &reference, cap);
             }
             Ok(Event::GeneralRef(reference)) if in_frame_description => {
@@ -2160,6 +2264,70 @@ fn parse_content(
                     }
                 }
                 b"table-row" => {
+                    let row_has_content = cells.len() > row_start
+                        || read_comments.len() > row_comment_start
+                        || read_data_validations.len() > row_validation_start
+                        || read_images.len() > row_image_start
+                        || drawing_metadata.len() > row_drawing_start
+                        || blank_styles.len() > row_blank_start;
+                    if row_has_content {
+                        for deferred in deferred_row_layouts.drain(..) {
+                            record_row_outline(
+                                &mut row_outline,
+                                deferred.first,
+                                deferred.repeat,
+                                deferred.outline_level,
+                                &mut wb_budget,
+                            );
+                            apply_ods_row_style_attrs(
+                                deferred.style_name.as_deref(),
+                                deferred.default_cell_name.as_deref(),
+                                deferred.directly_hidden,
+                                false,
+                                styles,
+                                deferred.first,
+                                deferred.repeat,
+                                &mut row_formats,
+                                &mut row_number_format_states,
+                                &mut row_heights,
+                                &mut automatic_row_height_candidates,
+                                &mut imported_row_axis_measures,
+                                &mut hidden_rows,
+                                &mut style_losses,
+                                &mut wb_budget,
+                            );
+                        }
+                        if let Some(pending) = pending_row_repeat.take() {
+                            record_row_outline(
+                                &mut row_outline,
+                                pending.first,
+                                pending.repeat,
+                                pending.outline_level,
+                                &mut wb_budget,
+                            );
+                            apply_ods_row_style_attrs(
+                                pending.style_name.as_deref(),
+                                pending.default_cell_name.as_deref(),
+                                pending.directly_hidden,
+                                false,
+                                styles,
+                                pending.first,
+                                pending.repeat,
+                                &mut row_formats,
+                                &mut row_number_format_states,
+                                &mut row_heights,
+                                &mut automatic_row_height_candidates,
+                                &mut imported_row_axis_measures,
+                                &mut hidden_rows,
+                                &mut style_losses,
+                                &mut wb_budget,
+                            );
+                        }
+                    } else if let Some(pending) = pending_row_repeat.take() {
+                        if deferred_row_layouts.len() < 65_536 {
+                            deferred_row_layouts.push(pending);
+                        }
+                    }
                     // A `number-rows-repeated` row that carries values must be
                     // replicated, not just skipped (a common bug). Empty repeated
                     // rows have no cells, so this is a no-op spacer for them.
@@ -2198,6 +2366,10 @@ fn parse_content(
                             .range((row, 0)..=(row, u16::MAX))
                             .map(|((_, col), runs)| (*col, runs.clone()))
                             .collect();
+                        let mut comments_full = comment_template.is_empty();
+                        let mut validations_full = validation_template.is_empty();
+                        let mut images_full = image_template.is_empty();
+                        let mut rich_full = rich_template.is_empty();
                         'rep: for r in 1..row_rep {
                             for c in &template {
                                 // Per-clone budget charge (full retained cell cost +
@@ -2229,61 +2401,83 @@ fn parse_content(
                                     }
                                 }
                             }
-                            for (col, text, author) in &comment_template {
-                                let cost = text
-                                    .len()
-                                    .saturating_add(author.as_deref().map(str::len).unwrap_or(0))
-                                    .saturating_add(CELL_COST);
-                                if !wb_budget.try_push_comment(cost) {
-                                    break 'rep;
+                            if !comments_full {
+                                for (col, text, author) in &comment_template {
+                                    let cost = text
+                                        .len()
+                                        .saturating_add(
+                                            author.as_deref().map(str::len).unwrap_or(0),
+                                        )
+                                        .saturating_add(CELL_COST);
+                                    if !wb_budget.try_push_comment(cost) {
+                                        comments_full = true;
+                                        break;
+                                    }
+                                    read_comments.push(Comment {
+                                        row: row.saturating_add(r),
+                                        col: *col,
+                                        text: text.clone(),
+                                        author: author.clone(),
+                                    });
                                 }
-                                read_comments.push(Comment {
-                                    row: row.saturating_add(r),
-                                    col: *col,
-                                    text: text.clone(),
-                                    author: author.clone(),
-                                });
                             }
-                            for validation in &validation_template {
-                                let cost = data_validation_cost(validation);
-                                if !wb_budget.try_push_data_validation(cost) {
-                                    break 'rep;
+                            if !validations_full {
+                                for validation in &validation_template {
+                                    let cost = data_validation_cost(validation);
+                                    if !wb_budget.try_push_data_validation(cost) {
+                                        validations_full = true;
+                                        break;
+                                    }
+                                    let mut cloned = validation.clone();
+                                    cloned.sqref.0 = cloned.sqref.0.saturating_add(r);
+                                    cloned.sqref.2 = cloned.sqref.2.saturating_add(r);
+                                    read_data_validations.push(cloned);
                                 }
-                                let mut cloned = validation.clone();
-                                cloned.sqref.0 = cloned.sqref.0.saturating_add(r);
-                                cloned.sqref.2 = cloned.sqref.2.saturating_add(r);
-                                read_data_validations.push(cloned);
                             }
-                            for (image, metadata) in
-                                image_template.iter().zip(&image_metadata_template)
-                            {
-                                if read_images.len() >= MAX_ODS_DRAWINGS
-                                    || !wb_budget.charge_image(image.data.len())
+                            if !images_full {
+                                for (image, metadata) in
+                                    image_template.iter().zip(&image_metadata_template)
                                 {
-                                    add_ods_style_loss(
-                                        &mut style_losses,
-                                        StyleLossKind::LimitExceeded,
-                                        1,
-                                    );
-                                    break 'rep;
+                                    if read_images.len() >= MAX_ODS_DRAWINGS
+                                        || !wb_budget.charge_image(image.data.len())
+                                    {
+                                        add_ods_style_loss(
+                                            &mut style_losses,
+                                            StyleLossKind::LimitExceeded,
+                                            1,
+                                        );
+                                        images_full = true;
+                                        break;
+                                    }
+                                    let mut cloned = image.clone();
+                                    cloned.from.0 = cloned.from.0.saturating_add(r);
+                                    if let Some((row, col)) = cloned.to {
+                                        cloned.to = Some((row.saturating_add(r), col));
+                                    }
+                                    let object_index = read_images.len();
+                                    read_images.push(cloned);
+                                    let mut metadata = metadata.clone();
+                                    metadata.object_index = object_index;
+                                    drawing_metadata.push(metadata);
                                 }
-                                let mut cloned = image.clone();
-                                cloned.from.0 = cloned.from.0.saturating_add(r);
-                                if let Some((row, col)) = cloned.to {
-                                    cloned.to = Some((row.saturating_add(r), col));
-                                }
-                                let object_index = read_images.len();
-                                read_images.push(cloned);
-                                let mut metadata = metadata.clone();
-                                metadata.object_index = object_index;
-                                drawing_metadata.push(metadata);
                             }
-                            for (col, runs) in &rich_template {
-                                let run_cost = crate::limits::retained_runs_cost(runs);
-                                if !wb_budget.charge_metadata(run_cost) {
-                                    break;
+                            if !rich_full {
+                                for (col, runs) in &rich_template {
+                                    let run_cost = crate::limits::retained_runs_cost(runs);
+                                    if !wb_budget.charge_metadata(run_cost) {
+                                        rich_full = true;
+                                        break;
+                                    }
+                                    rich.insert((row.saturating_add(r), *col), runs.clone());
                                 }
-                                rich.insert((row.saturating_add(r), *col), runs.clone());
+                            }
+                            if template.is_empty()
+                                && comments_full
+                                && validations_full
+                                && images_full
+                                && rich_full
+                            {
+                                break 'rep;
                             }
                         }
                     }
@@ -2377,6 +2571,8 @@ fn parse_content(
                         print_headings,
                         ..Default::default()
                     });
+                    deferred_row_layouts.clear();
+                    pending_row_repeat = None;
                     in_table = false;
                     row_group_depth = 0;
                     col_group_depth = 0;
@@ -2391,16 +2587,25 @@ fn parse_content(
             _ => {}
         }
     }
+    let mut tables_exhausted = false;
     for sheet in &mut sheets {
         if let Some(range) = autofilters.get(&sheet.name) {
             sheet.autofilter = Some(*range);
+        }
+        if tables_exhausted {
+            continue;
         }
         for db in database_ranges
             .iter()
             .filter(|database_range| database_range.sheet == sheet.name)
         {
-            if let Some(table) = table_from_database_range(sheet, db, &mut wb_budget) {
-                sheet.tables.push(table);
+            match table_from_database_range(sheet, db, &mut wb_budget) {
+                OdsTableBuild::Added(table) => sheet.tables.push(table),
+                OdsTableBuild::Skipped => {}
+                OdsTableBuild::Exhausted => {
+                    tables_exhausted = true;
+                    break;
+                }
             }
         }
     }

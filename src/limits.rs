@@ -44,6 +44,7 @@ pub(crate) const MAX_COMMENT_AUTHOR_BYTES: usize = 1_024;
 
 /// Maximum UTF-8 byte length for a retained comment body (accommodates Excel's
 /// 32,767-character limit even for 3-byte CJK text).
+#[cfg(any(feature = "xlsx", feature = "ods"))]
 pub(crate) const MAX_COMMENT_TEXT_BYTES: usize = 131_072;
 
 /// Maximum UTF-8 byte length for a data-validation prompt, error, or formula.
@@ -199,7 +200,7 @@ impl WorkbookBudget {
     /// Charge a retained cell against the workbook text budget. Sets
     /// `text_remaining = 0` on exhaustion so `Workbook.text_truncated` reflects
     /// omitted cells.
-    #[cfg(any(feature = "xlsb", feature = "ods"))]
+    #[cfg(any(feature = "xlsx", feature = "ods"))]
     pub(crate) fn charge_cell(&mut self, cost: usize) -> bool {
         if cost > self.text_remaining {
             self.text_remaining = 0;
@@ -300,7 +301,7 @@ impl WorkbookBudget {
         true
     }
 
-    #[cfg(any(feature = "xlsx", feature = "ods"))]
+    #[cfg(feature = "ods")]
     pub(crate) fn can_add_table(&self, column_count: usize, min_cost: usize) -> bool {
         self.tables < MAX_WORKBOOK_TABLES
             && self.table_columns.saturating_add(column_count) <= MAX_WORKBOOK_TABLE_COLUMNS

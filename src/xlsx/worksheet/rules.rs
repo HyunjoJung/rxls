@@ -1,3 +1,5 @@
+use std::rc::Rc;
+
 use quick_xml::events::BytesStart;
 
 use super::super::refs::{parse_range, SheetRange};
@@ -40,7 +42,7 @@ enum PendingCfKind {
 
 #[derive(Debug)]
 pub(super) struct PendingCfRule {
-    pub(super) ranges: Vec<SheetRange>,
+    pub(super) ranges: Rc<[SheetRange]>,
     kind: PendingCfKind,
     pub(super) formulas: Vec<String>,
     pub(super) colors: Vec<Color>,
@@ -148,7 +150,7 @@ fn conditional_compatibility_fill(metadata: &ConditionalFormatMetadata) -> Color
 
 pub(super) fn parse_conditional_rule(
     e: &quick_xml::events::BytesStart<'_>,
-    ranges: &[SheetRange],
+    ranges: &Rc<[SheetRange]>,
     styles: &Styles,
 ) -> Option<PendingCfRule> {
     if ranges.is_empty() {
@@ -193,7 +195,7 @@ pub(super) fn parse_conditional_rule(
         _ => return None,
     };
     Some(PendingCfRule {
-        ranges: ranges.to_vec(),
+        ranges: Rc::clone(ranges),
         kind,
         formulas: Vec::new(),
         colors: Vec::new(),
@@ -217,7 +219,7 @@ pub(super) fn push_current_conditional_format(
         rule: rule.clone(),
     };
     let cost = crate::limits::cond_format_cost(&probe);
-    for sqref in current.ranges.into_iter().take(1 << 16) {
+    for &sqref in current.ranges.iter().take(1 << 16) {
         if !wb_budget.try_push_cond_format(cost) {
             break;
         }

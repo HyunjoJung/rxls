@@ -2505,8 +2505,11 @@ pub(super) fn apply_ods_column_style(
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(super) fn apply_ods_row_style(
-    e: &quick_xml::events::BytesStart<'_>,
+pub(super) fn apply_ods_row_style_attrs(
+    style_name: Option<&str>,
+    default_cell_name: Option<&str>,
+    directly_hidden: bool,
+    record_missing: bool,
     styles: &OdsResolvedStyles,
     first: u32,
     repeat: u32,
@@ -2519,18 +2522,18 @@ pub(super) fn apply_ods_row_style(
     losses: &mut Vec<StyleLoss>,
     wb_budget: &mut crate::limits::WorkbookBudget,
 ) {
-    let style_name = attr(e, b"style-name");
-    let default_cell_name = attr(e, b"default-cell-style-name");
-    record_missing_ods_style(styles, "table-row", style_name.as_deref(), losses);
-    record_missing_ods_style(styles, "table-cell", default_cell_name.as_deref(), losses);
+    if record_missing {
+        record_missing_ods_style(styles, "table-row", style_name, losses);
+        record_missing_ods_style(styles, "table-cell", default_cell_name, losses);
+    }
+    if repeat == 0 {
+        return;
+    }
     let layout = style_name
-        .as_deref()
         .and_then(|name| styles.row.get(name))
         .or(styles.default_row.as_ref());
-    let default_cell_props = default_cell_name
-        .as_deref()
-        .and_then(|name| styles.cell.get(name));
-    let default_cell_state = default_cell_name.as_deref().map(|name| {
+    let default_cell_props = default_cell_name.and_then(|name| styles.cell.get(name));
+    let default_cell_state = default_cell_name.map(|name| {
         styles
             .cell
             .get(name)
@@ -2540,10 +2543,6 @@ pub(super) fn apply_ods_row_style(
     let default_cell = default_cell_props.map(OdsStyleProps::to_cell_style);
     let cell_style = merge_layout_cell_style(default_cell, layout);
     let number_format_state = default_cell_state;
-    let directly_hidden = matches!(
-        attr(e, b"visibility").as_deref(),
-        Some("collapse" | "filter")
-    );
     let row_height = layout.and_then(|style| style.row_height_pt);
     let optimal_height = layout.and_then(|style| style.use_optimal_row_height) == Some(true);
     let axis_measure = layout.and_then(|style| style.row_axis_measure);

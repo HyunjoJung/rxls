@@ -2,6 +2,7 @@ mod cells;
 mod rules;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::rc::Rc;
 
 use quick_xml::events::Event;
 use quick_xml::Reader;
@@ -81,6 +82,7 @@ pub(super) struct ParsedSheet {
     pub(super) show_headers: Option<bool>,
     pub(super) right_to_left: bool,
     pub(super) tab_selected: bool,
+    pub(super) style_limit_losses: u32,
 }
 
 fn scaled_ratio_u32(numerator: u64, denominator: u64, scale: u32) -> Option<u32> {
@@ -176,8 +178,11 @@ pub(super) fn parse_sheet_bounded(
     let mut shared_masters: HashMap<u32, (String, u32, u16)> = HashMap::new();
     // Array-formula state indexed by row so cells without formulas avoid O(N) scans.
     let mut array_formulas: Vec<(SheetRange, String)> = Vec::new();
-    let mut small_arrays_by_row: HashMap<u32, Vec<usize>> = HashMap::new();
-    let mut large_arrays: Vec<usize> = Vec::new();
+    let mut array_blocks: HashMap<u32, Vec<usize>> = HashMap::new();
+    let mut array_block_entries = 0usize;
+    let mut large_arrays_by_col: HashMap<u16, Vec<usize>> = HashMap::new();
+    let mut large_col_entries = 0usize;
+    let mut huge_arrays: Vec<usize> = Vec::new();
     let mut array_min_row = u32::MAX;
     let mut array_max_row = 0u32;
     let mut col_records_seen = 0usize;
@@ -192,7 +197,8 @@ pub(super) fn parse_sheet_bounded(
     let mut current_dv_extra_ranges: Vec<SheetRange> = Vec::new();
     let mut in_dv_formula1 = false;
     let mut in_dv_formula2 = false;
-    let mut current_cf_ranges: Vec<SheetRange> = Vec::new();
+    let empty_cf_ranges: Rc<[SheetRange]> = Rc::from([]);
+    let mut current_cf_ranges: Rc<[SheetRange]> = Rc::clone(&empty_cf_ranges);
     let mut current_cf: Option<PendingCfRule> = None;
     let mut in_cf_formula = false;
     let mut header_footer_capture: Option<HeaderFooterCapture> = None;
@@ -252,12 +258,16 @@ pub(super) fn parse_sheet_bounded(
             }
             Ok(Event::Empty(e)) if local(e.name().as_ref()) == b"conditionalFormatting" => {
                 push_current_conditional_format(&mut parsed, current_cf.take(), wb_budget);
-                current_cf_ranges.clear();
+                current_cf_ranges = Rc::clone(&empty_cf_ranges);
             }
             Ok(Event::Empty(e)) if local(e.name().as_ref()) == b"cfRule" => {
                 push_current_conditional_format(&mut parsed, current_cf.take(), wb_budget);
-                let current = parse_conditional_rule(&e, &current_cf_ranges, styles);
-                push_current_conditional_format(&mut parsed, current, wb_budget);
+                if !current_cf_ranges.is_empty()
+                    && wb_budget.cond_formats < crate::limits::MAX_WORKBOOK_COND_FORMATS
+                {
+                    let current = parse_conditional_rule(&e, &current_cf_ranges, styles);
+                    push_current_conditional_format(&mut parsed, current, wb_budget);
+                }
             }
             Ok(Event::Start(e)) | Ok(Event::Empty(e)) => match local(e.name().as_ref()) {
                 b"row" => {
@@ -316,6 +326,9 @@ pub(super) fn parse_sheet_bounded(
                             let cost = crate::limits::retained_style_cost(style);
                             if wb_budget.charge_style(cost) {
                                 parsed.row_formats.insert(cur_row, style.clone());
+                            } else {
+                                parsed.style_limit_losses =
+                                    parsed.style_limit_losses.saturating_add(1);
                             }
                         }
                     }
@@ -452,6 +465,9 @@ pub(super) fn parse_sheet_bounded(
                                     let cost = crate::limits::retained_style_cost(style);
                                     if wb_budget.charge_style(cost) {
                                         parsed.col_formats.insert(col, style.clone());
+                                    } else {
+                                        parsed.style_limit_losses =
+                                            parsed.style_limit_losses.saturating_add(1);
                                     }
                                 }
                                 if let Some(level) = outline_level {
@@ -810,19 +826,31 @@ pub(super) fn parse_sheet_bounded(
                 }
                 b"conditionalFormatting" => {
                     push_current_conditional_format(&mut parsed, current_cf.take(), wb_budget);
-                    current_cf_ranges = attr(&e, b"sqref")
-                        .map(|sqref| {
-                            sqref
-                                .split_whitespace()
-                                .filter_map(parse_range)
-                                .take(1 << 16)
-                                .collect()
-                        })
-                        .unwrap_or_default();
+                    current_cf_ranges =
+                        if wb_budget.cond_formats < crate::limits::MAX_WORKBOOK_COND_FORMATS {
+                            attr(&e, b"sqref")
+                                .map(|sqref| {
+                                    let ranges: Vec<SheetRange> = sqref
+                                        .split_whitespace()
+                                        .filter_map(parse_range)
+                                        .take(1 << 16)
+                                        .collect();
+                                    Rc::from(ranges)
+                                })
+                                .unwrap_or_else(|| Rc::clone(&empty_cf_ranges))
+                        } else {
+                            Rc::clone(&empty_cf_ranges)
+                        };
                 }
                 b"cfRule" => {
                     push_current_conditional_format(&mut parsed, current_cf.take(), wb_budget);
-                    current_cf = parse_conditional_rule(&e, &current_cf_ranges, styles);
+                    current_cf = if !current_cf_ranges.is_empty()
+                        && wb_budget.cond_formats < crate::limits::MAX_WORKBOOK_COND_FORMATS
+                    {
+                        parse_conditional_rule(&e, &current_cf_ranges, styles)
+                    } else {
+                        None
+                    };
                 }
                 b"formula" if current_cf.is_some() => {
                     if let Some(cf) = current_cf.as_mut() {
@@ -1033,7 +1061,7 @@ pub(super) fn parse_sheet_bounded(
                 }
                 b"conditionalFormatting" => {
                     push_current_conditional_format(&mut parsed, current_cf.take(), wb_budget);
-                    current_cf_ranges.clear();
+                    current_cf_ranges = Rc::clone(&empty_cf_ranges);
                 }
                 b"formula1" => in_dv_formula1 = false,
                 b"formula2" => in_dv_formula2 = false,
@@ -1080,7 +1108,7 @@ pub(super) fn parse_sheet_bounded(
                             && row <= array_max_row
                         {
                             let mut best: Option<usize> = None;
-                            if let Some(bucket) = small_arrays_by_row.get(&row) {
+                            if let Some(bucket) = array_blocks.get(&(row >> 6)) {
                                 for &idx in bucket.iter().rev() {
                                     let (r0, c0, r1, c1) = array_formulas[idx].0;
                                     if row >= r0 && row <= r1 && col >= c0 && col <= c1 {
@@ -1089,7 +1117,19 @@ pub(super) fn parse_sheet_bounded(
                                     }
                                 }
                             }
-                            for &idx in large_arrays.iter().rev() {
+                            if let Some(bucket) = large_arrays_by_col.get(&col) {
+                                for &idx in bucket.iter().rev() {
+                                    if best.is_some_and(|b| b > idx) {
+                                        break;
+                                    }
+                                    let (r0, c0, r1, c1) = array_formulas[idx].0;
+                                    if row >= r0 && row <= r1 && col >= c0 && col <= c1 {
+                                        best = Some(idx);
+                                        break;
+                                    }
+                                }
+                            }
+                            for &idx in huge_arrays.iter().rev() {
                                 if best.is_some_and(|b| b > idx) {
                                     break;
                                 }
@@ -1108,18 +1148,36 @@ pub(super) fn parse_sheet_bounded(
                                 if array_formulas.len()
                                     < crate::limits::MAX_ARRAY_FORMULAS_PER_SHEET
                                 {
-                                    let (r0, _c0, r1, _c1) = array_ref;
+                                    let (r0, c0, r1, c1) = array_ref;
                                     let idx = array_formulas.len();
                                     array_formulas.push((array_ref, resolved.clone()));
                                     array_min_row = array_min_row.min(r0);
                                     array_max_row = array_max_row.max(r1);
-                                    if r1.saturating_sub(r0) <= 64 {
-                                        for r in r0..=r1 {
-                                            small_arrays_by_row.entry(r).or_default().push(idx);
+                                    let b0 = r0 >> 6;
+                                    let b1 = r1 >> 6;
+                                    let blocks = b1.saturating_sub(b0).saturating_add(1) as usize;
+                                    let cols = usize::from(c1.saturating_sub(c0)).saturating_add(1);
+                                    if blocks <= 256
+                                        && array_block_entries.saturating_add(blocks) <= 262_144
+                                    {
+                                        for block in b0..=b1 {
+                                            array_blocks.entry(block).or_default().push(idx);
                                         }
-                                    } else if large_arrays.len() < 256 {
-                                        large_arrays.push(idx);
+                                        array_block_entries += blocks;
+                                    } else if cols <= 64
+                                        && large_col_entries.saturating_add(cols) <= 65_536
+                                    {
+                                        for c in c0..=c1 {
+                                            large_arrays_by_col.entry(c).or_default().push(idx);
+                                        }
+                                        large_col_entries += cols;
+                                    } else if huge_arrays.len() < 256 {
+                                        huge_arrays.push(idx);
+                                    } else {
+                                        wb_budget.mark_truncated();
                                     }
+                                } else {
+                                    wb_budget.mark_truncated();
                                 }
                             }
                         } else {
@@ -1174,6 +1232,9 @@ pub(super) fn parse_sheet_bounded(
                                         parsed
                                             .direct_cell_formats
                                             .insert((row, col), overlay.clone());
+                                    } else {
+                                        parsed.style_limit_losses =
+                                            parsed.style_limit_losses.saturating_add(1);
                                     }
                                 }
                             }

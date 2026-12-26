@@ -310,6 +310,7 @@ pub(crate) fn open(bytes: &[u8]) -> Result<Workbook> {
             show_headers,
             right_to_left,
             tab_selected,
+            style_limit_losses,
         } = parsed_sheet;
         let ooxml_implicit_col_width = if !is_worksheet || default_col_width.is_some() {
             OoxmlImplicitColumnWidth::None
@@ -426,6 +427,13 @@ pub(crate) fn open(bytes: &[u8]) -> Result<Workbook> {
         );
         for loss in table_style_losses {
             add_drawing_loss(&mut drawing_losses, loss.kind, loss.occurrences);
+        }
+        if style_limit_losses > 0 {
+            add_drawing_loss(
+                &mut drawing_losses,
+                crate::StyleLossKind::LimitExceeded,
+                style_limit_losses,
+            );
         }
         apply_sheet_defined_names(
             &mut page_setup,
