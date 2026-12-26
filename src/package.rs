@@ -1469,66 +1469,12 @@ fn parse_rels(bytes: &[u8]) -> Option<Vec<Rel>> {
 /// EOCD can't be located/parsed, the check is silently skipped — it's
 /// backstopped by the post-construction `zip.len() > max_entries()` check.
 fn check_zip_entry_budget(bytes: &[u8]) -> Result<()> {
-    if let Some(count) = eocd_entry_count(bytes) {
+    if let Some(count) = crate::ziputil::eocd_entry_count(bytes) {
         if count > max_entries() as u64 {
             return Err(Error::Zip("OOXML package has too many entries"));
         }
     }
     Ok(())
-}
-
-/// Hand-parse the ZIP End-Of-Central-Directory record (falling back to the
-/// ZIP64 EOCD when the classic record signals `0xFFFF`, meaning "see ZIP64")
-/// to read the declared total entry count, without using the `zip` crate
-/// (which would itself allocate central-directory state for every entry).
-fn eocd_entry_count(bytes: &[u8]) -> Option<u64> {
-    const EOCD_SIG: [u8; 4] = [0x50, 0x4B, 0x05, 0x06];
-    const EOCD_MIN: usize = 22;
-    if bytes.len() < EOCD_MIN {
-        return None;
-    }
-    let max_comment = 65_535usize;
-    let search_start = bytes.len().saturating_sub(EOCD_MIN + max_comment);
-    let window = &bytes[search_start..];
-    let sig_pos = window.windows(4).rposition(|w| w == EOCD_SIG)?;
-    let eocd_off = search_start + sig_pos;
-    if eocd_off + EOCD_MIN > bytes.len() {
-        return None;
-    }
-    let entries16 = u16::from_le_bytes([bytes[eocd_off + 10], bytes[eocd_off + 11]]) as u64;
-    if entries16 != 0xFFFF {
-        return Some(entries16);
-    }
-
-    // ZIP64: the classic EOCD is a stub; the real count lives in the ZIP64
-    // EOCD record, located via the ZIP64 EOCD Locator immediately preceding
-    // the classic EOCD.
-    const ZIP64_LOC_SIG: [u8; 4] = [0x50, 0x4B, 0x06, 0x07];
-    const ZIP64_LOC_LEN: usize = 20;
-    if eocd_off < ZIP64_LOC_LEN {
-        return None;
-    }
-    let loc_off = eocd_off - ZIP64_LOC_LEN;
-    if bytes.get(loc_off..loc_off + 4)? != ZIP64_LOC_SIG {
-        return None;
-    }
-    let zip64_eocd_off = u64::from_le_bytes(bytes.get(loc_off + 8..loc_off + 16)?.try_into().ok()?);
-    let zip64_eocd_off = usize::try_from(zip64_eocd_off).ok()?;
-
-    const ZIP64_EOCD_SIG: [u8; 4] = [0x50, 0x4B, 0x06, 0x06];
-    if zip64_eocd_off.checked_add(56)? > bytes.len() {
-        return None;
-    }
-    if bytes.get(zip64_eocd_off..zip64_eocd_off + 4)? != ZIP64_EOCD_SIG {
-        return None;
-    }
-    let entries64 = u64::from_le_bytes(
-        bytes
-            .get(zip64_eocd_off + 32..zip64_eocd_off + 40)?
-            .try_into()
-            .ok()?,
-    );
-    Some(entries64)
 }
 
 #[cfg(test)]

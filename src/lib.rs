@@ -74,6 +74,7 @@ mod eval;
 mod export;
 mod format;
 mod ftab;
+mod limits;
 mod model;
 #[cfg(feature = "ods")]
 mod ods;
