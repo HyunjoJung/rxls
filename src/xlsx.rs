@@ -20,6 +20,7 @@ mod workbook;
 mod worksheet;
 
 use std::collections::{BTreeSet, HashMap, HashSet};
+#[cfg(test)]
 use std::io::Read;
 
 use quick_xml::events::{BytesRef, Event};
@@ -108,11 +109,14 @@ pub(crate) fn open(bytes: &[u8]) -> Result<Workbook> {
     let workbook_path = discovered_workbook_path
         .clone()
         .unwrap_or_else(|| "xl/workbook.xml".to_string());
-    let workbook_xml =
-        part_with_budget(&mut zip, &workbook_path, &mut inflate_budget).ok_or(Error::MissingWorkbook)?;
-    let workbook_rels_xml =
-        part_with_budget(&mut zip, &sheet_rels_path(&workbook_path), &mut inflate_budget)
-            .unwrap_or_default();
+    let workbook_xml = part_with_budget(&mut zip, &workbook_path, &mut inflate_budget)
+        .ok_or(Error::MissingWorkbook)?;
+    let workbook_rels_xml = part_with_budget(
+        &mut zip,
+        &sheet_rels_path(&workbook_path),
+        &mut inflate_budget,
+    )
+    .unwrap_or_default();
     let workbook_relationships = parse_ooxml_relationships(&workbook_rels_xml);
     let shared_xml = match workbook_related_part(
         &mut zip,
@@ -336,38 +340,37 @@ pub(crate) fn open(bytes: &[u8]) -> Result<Workbook> {
         let sheet_relationships = sheet_rels_xml
             .as_deref()
             .and_then(parse_ooxml_relationships);
-        let read_hyperlinks = if hyperlink_refs.is_empty() {
-            Vec::new()
-        } else {
-            let mut rel_map: HashMap<&str, &str> = HashMap::new();
-            if let Some(relationships) = sheet_relationships.as_deref() {
-                for relationship in relationships {
-                    if relationship
-                        .rel_type
-                        .as_deref()
-                        .is_some_and(|rel_type| relationship_type_matches(rel_type, "hyperlink"))
-                    {
-                        rel_map
-                            .entry(relationship.id.as_str())
-                            .or_insert(relationship.target.as_str());
+        let read_hyperlinks =
+            if hyperlink_refs.is_empty() {
+                Vec::new()
+            } else {
+                let mut rel_map: HashMap<&str, &str> = HashMap::new();
+                if let Some(relationships) = sheet_relationships.as_deref() {
+                    for relationship in relationships {
+                        if relationship.rel_type.as_deref().is_some_and(|rel_type| {
+                            relationship_type_matches(rel_type, "hyperlink")
+                        }) {
+                            rel_map
+                                .entry(relationship.id.as_str())
+                                .or_insert(relationship.target.as_str());
+                        }
                     }
                 }
-            }
-            let mut resolved = Vec::new();
-            for (row, col, rid) in hyperlink_refs {
-                if let Some(&target) = rel_map.get(rid.as_str()) {
-                    let target = crate::limits::truncate_utf8(
-                        target.to_string(),
-                        crate::limits::MAX_HYPERLINK_URL_BYTES,
-                    );
-                    let extra = target.len().saturating_sub(rid.len());
-                    if wb_budget.charge_metadata(extra) {
-                        resolved.push((row, col, target));
+                let mut resolved = Vec::new();
+                for (row, col, rid) in hyperlink_refs {
+                    if let Some(&target) = rel_map.get(rid.as_str()) {
+                        let target = crate::limits::truncate_utf8(
+                            target.to_string(),
+                            crate::limits::MAX_HYPERLINK_URL_BYTES,
+                        );
+                        let extra = target.len().saturating_sub(rid.len());
+                        if wb_budget.charge_metadata(extra) {
+                            resolved.push((row, col, target));
+                        }
                     }
                 }
-            }
-            resolved
-        };
+                resolved
+            };
         // Resolve a `comments{N}.xml` part (relationship Type `.../comments`) and
         // parse it into the authoring `comments` storage (round-trip friendly).
         let comments = sheet_rels_xml
@@ -536,13 +539,13 @@ fn part_raw_with_budget(
 
 /// Read a ZIP entry to a UTF-8 string, if present. Capped to guard against a
 /// zip bomb (a tiny entry that decompresses to gigabytes).
-#[cfg(any(feature = "xlsb", test))]
+#[cfg(test)]
 fn part(zip: &mut zip::ZipArchive<std::io::Cursor<&[u8]>>, name: &str) -> Option<String> {
     let text = part_raw(zip, name)?;
     crate::xml_reference_work_within_budget(&text).then_some(text)
 }
 
-#[cfg(any(feature = "xlsb", test))]
+#[cfg(test)]
 fn part_raw(zip: &mut zip::ZipArchive<std::io::Cursor<&[u8]>>, name: &str) -> Option<String> {
     const MAX_PART: u64 = 256 << 20; // 256 MiB per entry
     let idx = part_index(zip, name)?;

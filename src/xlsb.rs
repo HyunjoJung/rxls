@@ -326,8 +326,10 @@ pub(crate) fn open(bytes: &[u8]) -> Result<Workbook> {
     let styles = part_with_budget(&mut zip, "xl/styles.bin", &mut inflate_budget)
         .map(|b| parse_styles(&b, &theme))
         .unwrap_or_default();
-    let core_xml = crate::xlsx::part_str_with_budget(&mut zip, "docProps/core.xml", &mut inflate_budget);
-    let app_xml = crate::xlsx::part_str_with_budget(&mut zip, "docProps/app.xml", &mut inflate_budget);
+    let core_xml =
+        crate::xlsx::part_str_with_budget(&mut zip, "docProps/core.xml", &mut inflate_budget);
+    let app_xml =
+        crate::xlsx::part_str_with_budget(&mut zip, "docProps/app.xml", &mut inflate_budget);
     let properties = crate::xlsx::parse_doc_properties(core_xml.as_deref(), app_xml.as_deref());
     let workbook_bin = part_with_budget(&mut zip, "xl/workbook.bin", &mut inflate_budget)
         .ok_or(Error::MissingWorkbook)?;
@@ -392,8 +394,12 @@ pub(crate) fn open(bytes: &[u8]) -> Result<Workbook> {
             }
         }
         let sheet_rels_xml = if is_worksheet {
-            crate::xlsx::part_str_with_budget(&mut zip, &sheet_rels_path(&path), &mut inflate_budget)
-                .unwrap_or_default()
+            crate::xlsx::part_str_with_budget(
+                &mut zip,
+                &sheet_rels_path(&path),
+                &mut inflate_budget,
+            )
+            .unwrap_or_default()
         } else {
             String::new()
         };
@@ -1676,8 +1682,10 @@ fn parse_table_column(p: &[u8]) -> Option<String> {
 
 fn parse_table_style_client(p: &[u8]) -> Option<String> {
     let (style, _) = wide_string(p, 2)?;
-    (!style.is_empty())
-        .then_some(crate::limits::truncate_utf8(style, crate::limits::MAX_NAME_BYTES))
+    (!style.is_empty()).then_some(crate::limits::truncate_utf8(
+        style,
+        crate::limits::MAX_NAME_BYTES,
+    ))
 }
 
 fn page_setup_mut(metadata: &mut SheetReadMetadata) -> &mut PageSetup {
@@ -1912,9 +1920,8 @@ fn parse_dval_bounded(
     if formula1.is_empty() {
         return;
     }
-    let formula2 = (!parsed_formula2.is_empty()).then(|| {
-        crate::limits::truncate_utf8(parsed_formula2, crate::limits::MAX_DV_STRING_BYTES)
-    });
+    let formula2 = (!parsed_formula2.is_empty())
+        .then(|| crate::limits::truncate_utf8(parsed_formula2, crate::limits::MAX_DV_STRING_BYTES));
     let Some((&sqref, rest)) = ranges.split_first() else {
         return;
     };

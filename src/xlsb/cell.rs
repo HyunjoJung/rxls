@@ -97,6 +97,7 @@ fn decompile_brt_formula_source(
     (!formula.is_empty()).then_some(formula)
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn apply_brt_formula_definition_indexed(
     definition: &BrtFormulaDefinition,
     cells: &mut [CellEntry],
@@ -281,21 +282,20 @@ pub(super) fn decode_cell_bounded(
         xlsb_cell_font_sizes_pt.push(styles.xlsb_cell_font_size_pt(style_idx));
         true
     };
-    let mut number = |f: f64,
-                      cells: &mut Vec<CellEntry>,
-                      wb_budget: &mut crate::limits::WorkbookBudget| {
-        let kind = styles.kind(style_idx);
-        let display = styles.custom_format(style_idx).map_or_else(
-            || format::render_indexed(f, styles.format_id(style_idx), date1904),
-            |code| format::render_format(f, code, date1904),
-        );
-        let cell = if kind.is_datetime() {
-            Cell::Date(f)
-        } else {
-            Cell::Number(f)
+    let mut number =
+        |f: f64, cells: &mut Vec<CellEntry>, wb_budget: &mut crate::limits::WorkbookBudget| {
+            let kind = styles.kind(style_idx);
+            let display = styles.custom_format(style_idx).map_or_else(
+                || format::render_indexed(f, styles.format_id(style_idx), date1904),
+                |code| format::render_format(f, code, date1904),
+            );
+            let cell = if kind.is_datetime() {
+                Cell::Date(f)
+            } else {
+                Cell::Number(f)
+            };
+            let _ = push(cells, wb_budget, cell, display);
         };
-        let _ = push(cells, wb_budget, cell, display);
-    };
     match rt {
         BRT_CELL_REAL => {
             if let Some(s) = p.get(8..16) {

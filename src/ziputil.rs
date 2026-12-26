@@ -6,7 +6,6 @@ pub(crate) const MAX_ZIP_ENTRIES: usize = 65_536;
 
 /// Pre-flight check on the ZIP End-Of-Central-Directory declared entry count
 /// before `ZipArchive::new` allocates central-directory state.
-#[allow(dead_code)]
 pub(crate) fn check_zip_entry_budget(bytes: &[u8], max_entries: usize) -> Result<()> {
     if let Some(count) = eocd_entry_count(bytes) {
         if count > max_entries as u64 {
@@ -67,7 +66,6 @@ pub(crate) fn eocd_entry_count(bytes: &[u8]) -> Option<u64> {
 }
 
 /// Workbook-wide cumulative inflated-byte budget across all ZIP part reads.
-#[allow(dead_code)]
 pub(crate) struct ZipInflateBudget {
     remaining: u64,
 }
@@ -81,6 +79,7 @@ impl Default for ZipInflateBudget {
 }
 
 impl ZipInflateBudget {
+    #[cfg(any(feature = "xlsb", feature = "ods"))]
     pub(crate) fn read_bytes<R: Read + Seek>(
         &mut self,
         zip: &mut zip::ZipArchive<R>,

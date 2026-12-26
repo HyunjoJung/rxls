@@ -1105,7 +1105,8 @@ pub(super) fn parse_sheet_bounded(
                         }
                         if !formula.is_empty() {
                             if let Some(array_ref) = f_array_ref.take() {
-                                if array_formulas.len() < crate::limits::MAX_ARRAY_FORMULAS_PER_SHEET
+                                if array_formulas.len()
+                                    < crate::limits::MAX_ARRAY_FORMULAS_PER_SHEET
                                 {
                                     let (r0, _c0, r1, _c1) = array_ref;
                                     let idx = array_formulas.len();

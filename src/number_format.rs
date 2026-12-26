@@ -1450,4 +1450,49 @@ mod tests {
         let overlong = "0".repeat(MAX_FORMAT_BYTES + 1);
         assert!(render_number(1.0, &overlong, false).is_none());
     }
+
+    #[test]
+    fn best_fraction_matches_exhaustive_search() {
+        let samples = [
+            0.0,
+            0.5,
+            1.0 / 3.0,
+            2.0 / 7.0,
+            std::f64::consts::PI - 3.0,
+            0.9999,
+            0.0001,
+            355.0 / 113.0 - 3.0,
+            0.142857142857,
+            0.87654321,
+        ];
+        for max_denom in [9u64, 99, 999, 9999] {
+            for &value in &samples {
+                let (got_n, got_d) = best_fraction(value, max_denom);
+                let mut best_n = 0u64;
+                let mut best_d = 1u64;
+                let mut best_err = value.abs();
+                for d in 1..=max_denom {
+                    let n = (value * d as f64).round() as u64;
+                    let err = (value - n as f64 / d as f64).abs();
+                    if err + 1e-12 < best_err {
+                        best_err = err;
+                        best_n = n;
+                        best_d = d;
+                    }
+                }
+                let got_err = (value - got_n as f64 / got_d as f64).abs();
+                assert!(
+                    (got_err - best_err).abs() <= 1e-12,
+                    "value={value} max_denom={max_denom}: got {got_n}/{got_d} (err {got_err}), expected {best_n}/{best_d} (err {best_err})"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn repeated_ampm_datetime_format_renders_linearly() {
+        let fmt = format!("h:mm {}", "AM/PM ".repeat(120));
+        let rendered = render_number(45366.5, &fmt, false).expect("valid datetime format");
+        assert!(rendered.starts_with("12:00 PM PM"));
+    }
 }

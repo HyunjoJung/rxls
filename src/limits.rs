@@ -4,11 +4,15 @@
 //! retained cells, styles, images, metadata collections, and decompiled
 //! formulas remain bounded proportionally across the whole workbook.
 
-#![allow(dead_code)]
-
+#[cfg(any(feature = "xlsb", feature = "ods"))]
+use crate::model::Cell;
+#[cfg(feature = "xlsb")]
+use crate::model::CellEntry;
+#[cfg(any(feature = "xlsx", feature = "ods"))]
+use crate::model::CellStyle;
 #[cfg(feature = "xlsx")]
 use crate::model::CondFormat;
-use crate::model::{Cell, CellEntry, CellStyle, Comment, DataValidation, TextRun};
+use crate::model::{Comment, DataValidation, TextRun};
 
 /// Maximum sheets accepted in one workbook across all container formats.
 pub(crate) const MAX_SHEETS: usize = 4_096;
@@ -25,12 +29,8 @@ pub(crate) const MAX_IMAGE_BYTES: usize = crate::MAX_TEXT_BYTES;
 pub(crate) const MAX_WORKBOOK_INFLATED_BYTES: u64 = 512 << 20;
 
 /// Maximum UTF-8 byte length for font family names across all formats.
-#[cfg(any(feature = "xlsx", feature = "ods"))]
+#[cfg(feature = "xlsx")]
 pub(crate) const MAX_FONT_NAME_BYTES: usize = 1_024;
-
-/// Maximum UTF-8 byte length for custom number format codes.
-#[cfg(any(feature = "xlsx", feature = "ods"))]
-pub(crate) const MAX_FORMAT_CODE_BYTES: usize = 4_096;
 
 /// Maximum UTF-8 byte length for sheet names, defined names, external names,
 /// and table column names.
@@ -109,9 +109,13 @@ pub(crate) const MAX_ARRAY_FORMULAS_PER_SHEET: usize = 16_384;
 pub(crate) const MAX_ODS_LAYOUT_ENTRIES_WORKBOOK: usize = 1 << 18;
 
 // Architecture-neutral retained-allocation allowances matching `xlsx::worksheet::cells`.
+#[cfg(feature = "xlsb")]
 pub(crate) const RETAINED_CELL_RECORD_BYTES: usize = 256;
+#[cfg(any(feature = "xlsb", feature = "ods"))]
 const RETAINED_BOXED_CELL_BYTES: usize = 64;
+#[cfg(feature = "xlsb")]
 const _: () = assert!(std::mem::size_of::<CellEntry>() <= RETAINED_CELL_RECORD_BYTES);
+#[cfg(any(feature = "xlsb", feature = "ods"))]
 const _: () = assert!(std::mem::size_of::<Cell>() <= RETAINED_BOXED_CELL_BYTES);
 
 /// Workbook-wide shared resource budget for retained allocations and metadata.
@@ -173,6 +177,7 @@ impl WorkbookBudget {
     /// Charge a retained cell against the workbook text budget. Sets
     /// `text_remaining = 0` on exhaustion so `Workbook.text_truncated` reflects
     /// omitted cells.
+    #[cfg(any(feature = "xlsb", feature = "ods"))]
     pub(crate) fn charge_cell(&mut self, cost: usize) -> bool {
         if cost > self.text_remaining {
             self.text_remaining = 0;
@@ -195,6 +200,7 @@ impl WorkbookBudget {
         }
     }
 
+    #[cfg(any(feature = "xlsx", feature = "ods"))]
     pub(crate) fn charge_style(&mut self, cost: usize) -> bool {
         if cost > self.style_remaining {
             self.style_remaining = 0;
@@ -215,6 +221,7 @@ impl WorkbookBudget {
         }
     }
 
+    #[cfg(feature = "xlsb")]
     pub(crate) fn charge_formula_work(&mut self, bytes: usize) -> bool {
         if bytes > self.formula_work_remaining {
             self.formula_work_remaining = 0;
@@ -327,6 +334,7 @@ impl WorkbookBudget {
     }
 }
 
+#[cfg(any(feature = "xlsb", feature = "ods"))]
 pub(crate) fn retained_cell_value_heap_bytes(mut value: &Cell) -> usize {
     let mut bytes = 0usize;
     loop {
@@ -345,6 +353,7 @@ pub(crate) fn retained_cell_value_heap_bytes(mut value: &Cell) -> usize {
     }
 }
 
+#[cfg(any(feature = "xlsx", feature = "ods"))]
 pub(crate) fn retained_style_heap_bytes(style: Option<&CellStyle>) -> usize {
     style.map_or(0, |style| {
         style
@@ -356,10 +365,12 @@ pub(crate) fn retained_style_heap_bytes(style: Option<&CellStyle>) -> usize {
     })
 }
 
+#[cfg(any(feature = "xlsx", feature = "ods"))]
 pub(crate) fn retained_style_cost(style: &CellStyle) -> usize {
     std::mem::size_of::<CellStyle>().saturating_add(retained_style_heap_bytes(Some(style)))
 }
 
+#[cfg(feature = "xlsb")]
 pub(crate) fn retained_cell_cost(entry: &CellEntry) -> usize {
     RETAINED_CELL_RECORD_BYTES
         .saturating_add(entry.text.len())
@@ -370,12 +381,9 @@ pub(crate) fn retained_cell_cost(entry: &CellEntry) -> usize {
 pub(crate) fn retained_runs_cost(runs: &[TextRun]) -> usize {
     let mut bytes = runs.len().saturating_mul(std::mem::size_of::<TextRun>());
     for run in runs {
-        bytes = bytes.saturating_add(run.text.len()).saturating_add(
-            run.font
-                .name
-                .as_deref()
-                .map_or(0, str::len),
-        );
+        bytes = bytes
+            .saturating_add(run.text.len())
+            .saturating_add(run.font.name.as_deref().map_or(0, str::len));
     }
     bytes
 }
@@ -446,4 +454,36 @@ pub(crate) fn truncate_utf8(mut s: String, max_bytes: usize) -> String {
     }
     s.truncate(end);
     s
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn merge_budget_enforces_per_sheet_and_workbook_caps() {
+        let mut budget = WorkbookBudget::new();
+        let start_text = budget.text_remaining;
+        assert!(budget.try_push_merge(0));
+        assert_eq!(budget.merges, 1);
+        assert!(budget.text_remaining < start_text);
+
+        // Per-sheet cap rejects further merges on that sheet even when
+        // workbook-wide budget remains.
+        assert!(!budget.try_push_merge(MAX_SHEET_MERGES));
+        assert_eq!(budget.merges, 1);
+
+        // Workbook-wide cap rejects merges across sheets.
+        budget.merges = MAX_WORKBOOK_MERGES;
+        assert!(!budget.try_push_merge(0));
+    }
+
+    #[test]
+    fn truncate_utf8_respects_char_boundaries() {
+        let s = "a한글b".to_string();
+        assert_eq!(truncate_utf8(s.clone(), 1), "a");
+        assert_eq!(truncate_utf8(s.clone(), 2), "a");
+        assert_eq!(truncate_utf8(s.clone(), 4), "a한");
+        assert_eq!(truncate_utf8(s, 100), "a한글b");
+    }
 }

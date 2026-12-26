@@ -97,10 +97,9 @@ pub(super) fn parse_comments_bounded(
                 b"t" => in_t = false,
                 b"comment" => {
                     if let Some((row, col)) = cur_rc.take() {
-                        let author = authors
-                            .get(cur_author_id)
-                            .filter(|a| !a.is_empty());
-                        let text = crate::limits::truncate_utf8(std::mem::take(&mut cur_text), 65_536);
+                        let author = authors.get(cur_author_id).filter(|a| !a.is_empty());
+                        let text =
+                            crate::limits::truncate_utf8(std::mem::take(&mut cur_text), 65_536);
                         let cost = std::mem::size_of::<Comment>()
                             .saturating_add(text.len())
                             .saturating_add(author.map_or(0, String::len));

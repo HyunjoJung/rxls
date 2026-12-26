@@ -42,7 +42,9 @@ use crate::model::{
 use crate::model::{Comment, Sheet, SheetType, StyleFidelity};
 #[cfg(test)]
 use crate::rk_to_f64;
-use crate::{Error, Result, Workbook, MAX_TEXT_BYTES};
+#[cfg(test)]
+use crate::MAX_TEXT_BYTES;
+use crate::{Error, Result, Workbook};
 
 use encoding_rs::{
     Encoding, BIG5, EUC_KR, GBK, SHIFT_JIS, UTF_8, WINDOWS_1251, WINDOWS_1252, WINDOWS_1253,
@@ -125,6 +127,7 @@ const DEFAULT_XOR_PASSWORD: &[u8] = b"VelvetSweatshop";
 const MAX_HLINK_ANCHORS: usize = 4096;
 const MAX_DV_RANGES: usize = 8192;
 const MAX_XLS_STYLE_RECORDS: usize = 4096;
+#[cfg(test)]
 const MAX_XLS_RETAINED_STYLE_BYTES: usize = 64 << 20;
 // Valid BIFF8 FONT records are at most 78 bytes (31 UTF-16 code units); XF is
 // fixed at 20 bytes. Retain no hostile tail that the style decoder cannot use.
@@ -658,9 +661,11 @@ impl Workbook {
                     if depth == 1 {
                         if let Some(si) = cur_sheet {
                             if si < sheets.len() {
-                                sheets[si]
-                                    .data_validations
-                                    .extend(parse_dv(data, ctx, &mut wb_budget));
+                                sheets[si].data_validations.extend(parse_dv(
+                                    data,
+                                    ctx,
+                                    &mut wb_budget,
+                                ));
                             }
                         }
                     }
@@ -690,8 +695,7 @@ impl Workbook {
                     if depth == 1 {
                         if let Some(si) = cur_sheet {
                             if si < sheets.len()
-                                && sheet_note_texts[si].len()
-                                    + sheet_unkeyed_note_texts[si].len()
+                                && sheet_note_texts[si].len() + sheet_unkeyed_note_texts[si].len()
                                     < crate::limits::MAX_WORKBOOK_COMMENTS
                             {
                                 let keyed_note_id = match pending_note_obj.take() {

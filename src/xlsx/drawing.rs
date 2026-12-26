@@ -705,8 +705,9 @@ pub(super) fn read_sheet_drawings_bounded(
     };
     let mut losses = Vec::new();
     let refs = parse_drawing_refs_bounded(&drawing_xml, &mut losses);
-    let drawing_rels = super::part_with_budget(zip, &sheet_rels_path(&drawing_path), inflate_budget)
-        .and_then(|xml| parse_ooxml_relationships(&xml));
+    let drawing_rels =
+        super::part_with_budget(zip, &sheet_rels_path(&drawing_path), inflate_budget)
+            .and_then(|xml| parse_ooxml_relationships(&xml));
     let mut images = Vec::new();
     let mut charts = Vec::new();
     let mut metadata = Vec::new();

@@ -410,7 +410,12 @@ fn decompile_impl(rgce: &[u8], rgb_extra: &[u8], context: &Context<'_>) -> (Stri
                 if let Some(a) = stack.pop() {
                     let old_len = a.len();
                     stack_bytes = stack_bytes.saturating_sub(old_len);
-                    if !push_item(&mut stack, &mut stack_bytes, &mut work_bytes, format!("-{a}")) {
+                    if !push_item(
+                        &mut stack,
+                        &mut stack_bytes,
+                        &mut work_bytes,
+                        format!("-{a}"),
+                    ) {
                         return (String::new(), used_relative_ref);
                     }
                 }
@@ -644,7 +649,12 @@ fn decompile_impl(rgce: &[u8], rgb_extra: &[u8], context: &Context<'_>) -> (Stri
                     return (joined(&stack), used_relative_ref);
                 }
                 i += bytes;
-                if !push_item(&mut stack, &mut stack_bytes, &mut work_bytes, "#REF!".into()) {
+                if !push_item(
+                    &mut stack,
+                    &mut stack_bytes,
+                    &mut work_bytes,
+                    "#REF!".into(),
+                ) {
                     return (String::new(), used_relative_ref);
                 }
             }
@@ -654,7 +664,12 @@ fn decompile_impl(rgce: &[u8], rgb_extra: &[u8], context: &Context<'_>) -> (Stri
                     return (joined(&stack), used_relative_ref);
                 }
                 i += bytes;
-                if !push_item(&mut stack, &mut stack_bytes, &mut work_bytes, "#REF!".into()) {
+                if !push_item(
+                    &mut stack,
+                    &mut stack_bytes,
+                    &mut work_bytes,
+                    "#REF!".into(),
+                ) {
                     return (String::new(), used_relative_ref);
                 }
             }

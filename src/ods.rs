@@ -231,12 +231,12 @@ pub(crate) fn open(bytes: &[u8]) -> Result<Workbook> {
     let mut inflate_budget = crate::ziputil::ZipInflateBudget::default();
     let content = read_ods_xml_part(&mut zip, "content.xml", 256 << 20, &mut inflate_budget)
         .ok_or(Error::MissingWorkbook)?;
-    let styles_xml =
-        read_ods_xml_part(&mut zip, "styles.xml", 256 << 20, &mut inflate_budget).unwrap_or_default();
+    let styles_xml = read_ods_xml_part(&mut zip, "styles.xml", 256 << 20, &mut inflate_budget)
+        .unwrap_or_default();
     let meta_xml =
         read_ods_xml_part(&mut zip, "meta.xml", 16 << 20, &mut inflate_budget).unwrap_or_default();
-    let settings_xml =
-        read_ods_xml_part(&mut zip, "settings.xml", 16 << 20, &mut inflate_budget).unwrap_or_default();
+    let settings_xml = read_ods_xml_part(&mut zip, "settings.xml", 16 << 20, &mut inflate_budget)
+        .unwrap_or_default();
     if [&content, &styles_xml, &meta_xml, &settings_xml]
         .into_iter()
         .any(|xml| !crate::xml_reference_work_within_budget(xml))
@@ -416,7 +416,11 @@ fn append_general_ref_bounded(out: &mut String, reference: &BytesRef<'_>, max_by
     }
 }
 
-fn append_odf_text_empty(e: &quick_xml::events::BytesStart<'_>, out: &mut String, max_bytes: usize) {
+fn append_odf_text_empty(
+    e: &quick_xml::events::BytesStart<'_>,
+    out: &mut String,
+    max_bytes: usize,
+) {
     let rem = max_bytes.saturating_sub(out.len());
     if rem == 0 {
         return;
@@ -2019,13 +2023,9 @@ fn parse_content(
                                             1,
                                         );
                                     }
-                                } else if read_images.len() >= MAX_ODS_DRAWINGS {
-                                    add_ods_style_loss(
-                                        &mut style_losses,
-                                        StyleLossKind::LimitExceeded,
-                                        1,
-                                    );
-                                } else if !wb_budget.charge_image(image_data.len()) {
+                                } else if read_images.len() >= MAX_ODS_DRAWINGS
+                                    || !wb_budget.charge_image(image_data.len())
+                                {
                                     add_ods_style_loss(
                                         &mut style_losses,
                                         StyleLossKind::LimitExceeded,
