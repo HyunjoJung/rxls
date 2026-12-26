@@ -1,8 +1,8 @@
 use std::collections::{BTreeMap, HashMap};
 
-use crate::{format, rk_to_f64, Cell, CellEntry};
+use crate::{format, rk_to_f64, Cell, CellEntry, StyleLoss, StyleLossKind};
 
-use super::style::Styles;
+use super::style::{add_style_loss, Styles};
 use super::{
     u32le, wide_string, BrtFormulaDefinition, BrtFormulaDefinitions, SharedString, BRT_ARR_FMLA,
     BRT_CELL_BOOL, BRT_CELL_ERROR, BRT_CELL_ISST, BRT_CELL_REAL, BRT_CELL_RK, BRT_CELL_ST,
@@ -12,10 +12,16 @@ use super::{
 
 pub(super) fn parse_brt_parsed_formula(p: &[u8], offset: usize) -> Option<(&[u8], &[u8])> {
     let cce = usize::try_from(u32le(p, offset)?).ok()?;
+    if cce > crate::limits::MAX_PTG_RGCE_BYTES {
+        return None;
+    }
     let rgce_start = offset.checked_add(4)?;
     let rgce_end = rgce_start.checked_add(cce)?;
     let rgce = p.get(rgce_start..rgce_end)?;
     let cb = usize::try_from(u32le(p, rgce_end)?).ok()?;
+    if cb > crate::limits::MAX_PTG_RGCE_BYTES {
+        return None;
+    }
     let extra_start = rgce_end.checked_add(4)?;
     let extra_end = extra_start.checked_add(cb)?;
     Some((rgce, p.get(extra_start..extra_end)?))
@@ -62,17 +68,19 @@ fn decompile_brt_formula_source(
     rgb_extra: &[u8],
     context: &crate::ptg::Context<'_>,
     definitions: &BrtFormulaDefinitions,
-) -> Option<String> {
+) -> (Option<String>, usize) {
     let (tokens, extra, base_row, base_col) =
         if let Some(anchor) = crate::ptg::exp_anchor(rgce, rgb_extra, true) {
-            let definition = definitions.get(&anchor)?;
+            let Some(definition) = definitions.get(&anchor) else {
+                return (None, 0);
+            };
             let (row_first, col_first, row_last, col_last) = definition.range;
             if context.base_row < row_first
                 || context.base_row > row_last
                 || context.base_col < col_first
                 || context.base_col > col_last
             {
-                return None;
+                return (None, 0);
             }
             let base = if definition.is_array {
                 definition.anchor
@@ -93,8 +101,9 @@ fn decompile_brt_formula_source(
         base_col,
         ..*context
     };
-    let formula = crate::ptg::decompile_parsed_with_context(tokens, extra, &resolved);
-    (!formula.is_empty()).then_some(formula)
+    let (formula, _, work_bytes) = crate::ptg::decompile_parsed_with_meta(tokens, extra, &resolved);
+    let cost = work_bytes.max(formula.len()).max(tokens.len()).max(16);
+    ((!formula.is_empty()).then_some(formula), cost)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -122,12 +131,15 @@ pub(super) fn apply_brt_formula_definition_indexed(
         external_names,
         defined_names,
     };
-    let formula = crate::ptg::decompile_parsed_with_context(
+    let (formula, _, work_bytes) = crate::ptg::decompile_parsed_with_meta(
         &definition.rgce,
         &definition.rgb_extra,
         &context,
     );
-    let work_cost = formula.len().max(definition.rgce.len()).max(16);
+    let work_cost = work_bytes
+        .max(formula.len())
+        .max(definition.rgce.len())
+        .max(16);
     if !wb_budget.charge_formula_work(work_cost) || formula.is_empty() {
         return;
     }
@@ -191,6 +203,7 @@ pub(super) fn decode_cell(
     let mut wb_budget = crate::limits::WorkbookBudget::new();
     wb_budget.text_remaining = *budget;
     let mut indices = HashMap::new();
+    let mut style_losses = Vec::new();
     decode_cell_bounded(
         rt,
         p,
@@ -204,6 +217,7 @@ pub(super) fn decode_cell(
         &mut indices,
         xlsb_cell_font_sizes_pt,
         rich,
+        &mut style_losses,
         &mut wb_budget,
         sheet_names,
         extern_sheets,
@@ -228,6 +242,7 @@ pub(super) fn decode_cell_bounded(
     formula_cell_indices: &mut HashMap<(u32, u16), usize>,
     xlsb_cell_font_sizes_pt: &mut Vec<Option<u16>>,
     rich: &mut BTreeMap<(u32, u16), Vec<crate::TextRun>>,
+    style_losses: &mut Vec<StyleLoss>,
     wb_budget: &mut crate::limits::WorkbookBudget,
     sheet_names: &[String],
     extern_sheets: &[crate::ptg::ExternSheet],
@@ -260,7 +275,12 @@ pub(super) fn decode_cell_bounded(
             .flatten()
             .and_then(|st| {
                 let cost = crate::limits::retained_style_cost(st);
-                wb_budget.charge_style(cost).then(|| st.clone())
+                if wb_budget.charge_style(cost) {
+                    Some(st.clone())
+                } else {
+                    add_style_loss(style_losses, StyleLossKind::LimitExceeded, 1);
+                    None
+                }
             });
         let entry = CellEntry {
             row,
@@ -431,17 +451,16 @@ fn wrap_fmla(
     let Some((rgce, rgb_extra)) = parse_brt_parsed_formula(p, value_end.saturating_add(2)) else {
         return cached;
     };
-    let Some(f) = decompile_brt_formula_source(rgce, rgb_extra, context, formula_definitions)
-    else {
+    let (formula, work_cost) =
+        decompile_brt_formula_source(rgce, rgb_extra, context, formula_definitions);
+    if !wb_budget.charge_formula_work(work_cost) {
         return cached;
-    };
-    let work_cost = f.len().max(rgce.len()).max(16);
-    if !wb_budget.charge_formula_work(work_cost) || f.is_empty() {
-        cached
-    } else {
-        Cell::Formula {
+    }
+    match formula {
+        Some(f) if !f.is_empty() => Cell::Formula {
             formula: f,
             cached: Box::new(cached),
-        }
+        },
+        _ => cached,
     }
 }

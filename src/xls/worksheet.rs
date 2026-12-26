@@ -836,8 +836,9 @@ fn decompile_formula_source(
         external_names,
         defined_names,
     );
-    let formula = crate::ptg::decompile_parsed_with_context(tokens, extra, &context);
-    let cost = formula.len().max(tokens.len()).max(16);
+    let (formula, _, work_bytes) =
+        crate::ptg::decompile_parsed_with_meta(tokens, extra, &context);
+    let cost = work_bytes.max(formula.len()).max(tokens.len()).max(16);
     if cost > *formula_work {
         *formula_work = 0;
         return None;
@@ -907,9 +908,12 @@ pub(super) fn apply_formula_definition_indexed(
         external_names,
         defined_names,
     );
-    let (formula, used_relative_ref) =
+    let (formula, used_relative_ref, work_bytes) =
         crate::ptg::decompile_parsed_with_meta(&definition.rgce, &definition.rgb_extra, &context);
-    let work_cost = formula.len().max(definition.rgce.len()).max(16);
+    let work_cost = work_bytes
+        .max(formula.len())
+        .max(definition.rgce.len())
+        .max(16);
     if work_cost > *formula_work {
         *formula_work = 0;
         return;

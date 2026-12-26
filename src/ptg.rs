@@ -288,13 +288,14 @@ pub(crate) fn decompile_parsed_with_context(
     result.formula
 }
 
-/// Decompile a parsed formula and report whether any relative-offset token
-/// depended on `context.base_row` / `context.base_col`.
+/// Decompile a parsed formula, reporting whether any relative-offset token
+/// depended on `context.base_row` / `context.base_col` and the cumulative
+/// decompilation work bytes consumed.
 pub(crate) fn decompile_parsed_with_meta(
     rgce: &[u8],
     rgb_extra: &[u8],
     context: &Context<'_>,
-) -> (String, bool) {
+) -> (String, bool, usize) {
     decompile_impl(rgce, rgb_extra, context)
 }
 
@@ -303,7 +304,7 @@ pub(crate) fn decompile_detailed(
     rgb_extra: &[u8],
     context: &Context<'_>,
 ) -> DecompileResult {
-    let (formula, _) = decompile_impl(rgce, rgb_extra, context);
+    let (formula, _, _) = decompile_impl(rgce, rgb_extra, context);
     let diagnostics = if formula.starts_with("_xlfn.RXLS_PARTIAL(") {
         vec![FormulaDiagnostic {
             kind: FormulaDiagnosticKind::IncompleteTokenStream,
@@ -317,8 +318,14 @@ pub(crate) fn decompile_detailed(
     }
 }
 
-fn decompile_impl(rgce: &[u8], rgb_extra: &[u8], context: &Context<'_>) -> (String, bool) {
-    use crate::limits::{MAX_FORMULA_DECOMPILE_BYTES, MAX_PTG_WORK_BYTES};
+fn decompile_impl(rgce: &[u8], rgb_extra: &[u8], context: &Context<'_>) -> (String, bool, usize) {
+    use crate::limits::{MAX_FORMULA_DECOMPILE_BYTES, MAX_PTG_RGCE_BYTES, MAX_PTG_WORK_BYTES};
+    const MAX_PTG_STACK_ITEMS: usize = 2_048;
+
+    if rgce.len() > MAX_PTG_RGCE_BYTES {
+        return (String::new(), false, rgce.len().min(MAX_PTG_WORK_BYTES));
+    }
+
     let mut stack: Vec<String> = Vec::new();
     let mut stack_bytes = 0usize;
     let mut work_bytes = 0usize;
@@ -330,13 +337,15 @@ fn decompile_impl(rgce: &[u8], rgb_extra: &[u8], context: &Context<'_>) -> (Stri
                      item: String|
      -> bool {
         let len = item.len();
-        if stack_bytes.saturating_add(len) > MAX_FORMULA_DECOMPILE_BYTES
-            || work_bytes.saturating_add(len) > MAX_PTG_WORK_BYTES
+        let item_work = len.max(std::mem::size_of::<String>());
+        if stack.len() >= MAX_PTG_STACK_ITEMS
+            || stack_bytes.saturating_add(len) > MAX_FORMULA_DECOMPILE_BYTES
+            || work_bytes.saturating_add(item_work) > MAX_PTG_WORK_BYTES
         {
             return false;
         }
         *stack_bytes += len;
-        *work_bytes += len;
+        *work_bytes += item_work;
         stack.push(item);
         true
     };
@@ -368,13 +377,13 @@ fn decompile_impl(rgce: &[u8], rgb_extra: &[u8], context: &Context<'_>) -> (Stri
                     _ => "?",
                 };
                 let (Some(b), Some(mut a)) = (stack.pop(), stack.pop()) else {
-                    return (joined(&stack), used_relative_ref);
+                    return (joined(&stack), used_relative_ref, work_bytes);
                 };
                 let added = op.len().saturating_add(b.len());
                 if stack_bytes.saturating_add(op.len()) > MAX_FORMULA_DECOMPILE_BYTES
                     || work_bytes.saturating_add(added) > MAX_PTG_WORK_BYTES
                 {
-                    return (String::new(), used_relative_ref);
+                    return (String::new(), used_relative_ref, work_bytes);
                 }
                 stack_bytes += op.len();
                 work_bytes += added;
@@ -391,13 +400,13 @@ fn decompile_impl(rgce: &[u8], rgb_extra: &[u8], context: &Context<'_>) -> (Stri
                     _ => "?",
                 };
                 let (Some(b), Some(mut a)) = (stack.pop(), stack.pop()) else {
-                    return (joined(&stack), used_relative_ref);
+                    return (joined(&stack), used_relative_ref, work_bytes);
                 };
                 let added = op.len().saturating_add(b.len());
                 if stack_bytes.saturating_add(op.len()) > MAX_FORMULA_DECOMPILE_BYTES
                     || work_bytes.saturating_add(added) > MAX_PTG_WORK_BYTES
                 {
-                    return (String::new(), used_relative_ref);
+                    return (String::new(), used_relative_ref, work_bytes);
                 }
                 stack_bytes += op.len();
                 work_bytes += added;
@@ -416,7 +425,7 @@ fn decompile_impl(rgce: &[u8], rgb_extra: &[u8], context: &Context<'_>) -> (Stri
                         &mut work_bytes,
                         format!("-{a}"),
                     ) {
-                        return (String::new(), used_relative_ref);
+                        return (String::new(), used_relative_ref, work_bytes);
                     }
                 }
             }
@@ -425,7 +434,7 @@ fn decompile_impl(rgce: &[u8], rgb_extra: &[u8], context: &Context<'_>) -> (Stri
                     if stack_bytes.saturating_add(1) > MAX_FORMULA_DECOMPILE_BYTES
                         || work_bytes.saturating_add(1) > MAX_PTG_WORK_BYTES
                     {
-                        return (String::new(), used_relative_ref);
+                        return (String::new(), used_relative_ref, work_bytes);
                     }
                     stack_bytes += 1;
                     work_bytes += 1;
@@ -443,13 +452,13 @@ fn decompile_impl(rgce: &[u8], rgb_extra: &[u8], context: &Context<'_>) -> (Stri
                         &mut work_bytes,
                         format!("({a})"),
                     ) {
-                        return (String::new(), used_relative_ref);
+                        return (String::new(), used_relative_ref, work_bytes);
                     }
                 }
             }
             0x16 => {
                 if !push_item(&mut stack, &mut stack_bytes, &mut work_bytes, String::new()) {
-                    return (String::new(), used_relative_ref);
+                    return (String::new(), used_relative_ref, work_bytes);
                 }
             } // PtgMissArg
             0x17 => {
@@ -489,13 +498,13 @@ fn decompile_impl(rgce: &[u8], rgb_extra: &[u8], context: &Context<'_>) -> (Stri
                     &mut work_bytes,
                     format!("\"{}\"", text.replace('"', "\"\"")),
                 ) {
-                    return (String::new(), used_relative_ref);
+                    return (String::new(), used_relative_ref, work_bytes);
                 }
                 i += used;
             }
             0x1C => {
                 if !push_item(&mut stack, &mut stack_bytes, &mut work_bytes, "#ERR".into()) {
-                    return (String::new(), used_relative_ref);
+                    return (String::new(), used_relative_ref, work_bytes);
                 }
                 i += 1;
             }
@@ -507,7 +516,7 @@ fn decompile_impl(rgce: &[u8], rgb_extra: &[u8], context: &Context<'_>) -> (Stri
                     &mut work_bytes,
                     if b { "TRUE" } else { "FALSE" }.into(),
                 ) {
-                    return (String::new(), used_relative_ref);
+                    return (String::new(), used_relative_ref, work_bytes);
                 }
                 i += 1;
             }
@@ -518,7 +527,7 @@ fn decompile_impl(rgce: &[u8], rgb_extra: &[u8], context: &Context<'_>) -> (Stri
                     &mut work_bytes,
                     u16le(rgce, i).unwrap_or(0).to_string(),
                 ) {
-                    return (String::new(), used_relative_ref);
+                    return (String::new(), used_relative_ref, work_bytes);
                 }
                 i += 2;
             }
@@ -533,7 +542,7 @@ fn decompile_impl(rgce: &[u8], rgb_extra: &[u8], context: &Context<'_>) -> (Stri
                     &mut work_bytes,
                     crate::format_number(f),
                 ) {
-                    return (String::new(), used_relative_ref);
+                    return (String::new(), used_relative_ref, work_bytes);
                 }
                 i += 8;
             }
@@ -546,13 +555,13 @@ fn decompile_impl(rgce: &[u8], rgb_extra: &[u8], context: &Context<'_>) -> (Stri
                         u32le(rgce, i),
                         u32le(rgb_extra, extra_i).and_then(|col| u16::try_from(col).ok()),
                     ) else {
-                        return (joined(&stack), used_relative_ref);
+                        return (joined(&stack), used_relative_ref, work_bytes);
                     };
                     extra_i += 4;
                     (row, col, 4)
                 } else {
                     let (Some(row), Some(col)) = (u16le(rgce, i), u16le(rgce, i + 2)) else {
-                        return (joined(&stack), used_relative_ref);
+                        return (joined(&stack), used_relative_ref, work_bytes);
                     };
                     (u32::from(row), col, 4)
                 };
@@ -563,27 +572,27 @@ fn decompile_impl(rgce: &[u8], rgb_extra: &[u8], context: &Context<'_>) -> (Stri
                     &mut work_bytes,
                     format!("_xlfn.RXLS_SHARED({})", absolute_a1(row, col)),
                 ) {
-                    return (String::new(), used_relative_ref);
+                    return (String::new(), used_relative_ref, work_bytes);
                 }
             }
             // PtgAttr control/display tokens. Most do not alter the RPN stack;
             // PtgAttrSum is the compact SUM(one-argument) encoding.
             0x19 => {
                 let (Some(flags), Some(value)) = (rgce.get(i).copied(), u16le(rgce, i + 1)) else {
-                    return (joined(&stack), used_relative_ref);
+                    return (joined(&stack), used_relative_ref, work_bytes);
                 };
                 i += 3;
                 if flags & 0x04 != 0 {
                     let offsets = usize::from(value).saturating_add(1);
                     let bytes = offsets.saturating_mul(2);
                     if rgce.get(i..i.saturating_add(bytes)).is_none() {
-                        return (joined(&stack), used_relative_ref);
+                        return (joined(&stack), used_relative_ref, work_bytes);
                     }
                     i += bytes;
                 }
                 if flags & 0x10 != 0 {
                     let Some(arg) = stack.pop() else {
-                        return (joined(&stack), used_relative_ref);
+                        return (joined(&stack), used_relative_ref, work_bytes);
                     };
                     stack_bytes = stack_bytes.saturating_sub(arg.len());
                     if !push_item(
@@ -592,7 +601,7 @@ fn decompile_impl(rgce: &[u8], rgb_extra: &[u8], context: &Context<'_>) -> (Stri
                         &mut work_bytes,
                         format!("SUM({arg})"),
                     ) {
-                        return (String::new(), used_relative_ref);
+                        return (String::new(), used_relative_ref, work_bytes);
                     }
                 }
             }
@@ -601,19 +610,19 @@ fn decompile_impl(rgce: &[u8], rgb_extra: &[u8], context: &Context<'_>) -> (Stri
             0x20 | 0x40 | 0x60 => {
                 let bytes = if context.biff12 { 14 } else { 7 };
                 if rgce.get(i..i + bytes).is_none() {
-                    return (joined(&stack), used_relative_ref);
+                    return (joined(&stack), used_relative_ref, work_bytes);
                 }
                 i += bytes;
                 let item = parse_array_constant(rgb_extra, &mut extra_i, context.biff12)
                     .unwrap_or_else(|| "{#ARRAY!}".to_string());
                 if !push_item(&mut stack, &mut stack_bytes, &mut work_bytes, item) {
-                    return (String::new(), used_relative_ref);
+                    return (String::new(), used_relative_ref, work_bytes);
                 }
             }
             // PtgName (class 0x23/0x43/0x63): defined-name index + reserved.
             0x23 | 0x43 | 0x63 => {
                 let Some(index) = u32le(rgce, i) else {
-                    return (joined(&stack), used_relative_ref);
+                    return (joined(&stack), used_relative_ref, work_bytes);
                 };
                 let name = index
                     .checked_sub(1)
@@ -622,14 +631,14 @@ fn decompile_impl(rgce: &[u8], rgb_extra: &[u8], context: &Context<'_>) -> (Stri
                     .map(|name| bounded_name(name).to_string())
                     .unwrap_or_else(|| format!("Name{index}"));
                 if !push_item(&mut stack, &mut stack_bytes, &mut work_bytes, name) {
-                    return (String::new(), used_relative_ref);
+                    return (String::new(), used_relative_ref, work_bytes);
                 }
                 i += 4;
             }
             // PtgRef (class 0x24/0x44/0x64): a RgceLoc (row, packed col).
             0x24 | 0x44 | 0x64 => {
                 let Some((row, col, n)) = read_loc(rgce, i, context.biff12) else {
-                    return (joined(&stack), used_relative_ref);
+                    return (joined(&stack), used_relative_ref, work_bytes);
                 };
                 if !push_item(
                     &mut stack,
@@ -637,7 +646,7 @@ fn decompile_impl(rgce: &[u8], rgb_extra: &[u8], context: &Context<'_>) -> (Stri
                     &mut work_bytes,
                     ref_a1(row, col, context, false),
                 ) {
-                    return (String::new(), used_relative_ref);
+                    return (String::new(), used_relative_ref, work_bytes);
                 }
                 i += n;
             }
@@ -646,7 +655,7 @@ fn decompile_impl(rgce: &[u8], rgb_extra: &[u8], context: &Context<'_>) -> (Stri
             0x2A | 0x4A | 0x6A => {
                 let bytes = if context.biff12 { 6 } else { 4 };
                 if rgce.get(i..i + bytes).is_none() {
-                    return (joined(&stack), used_relative_ref);
+                    return (joined(&stack), used_relative_ref, work_bytes);
                 }
                 i += bytes;
                 if !push_item(
@@ -655,13 +664,13 @@ fn decompile_impl(rgce: &[u8], rgb_extra: &[u8], context: &Context<'_>) -> (Stri
                     &mut work_bytes,
                     "#REF!".into(),
                 ) {
-                    return (String::new(), used_relative_ref);
+                    return (String::new(), used_relative_ref, work_bytes);
                 }
             }
             0x2B | 0x4B | 0x6B => {
                 let bytes = if context.biff12 { 12 } else { 8 };
                 if rgce.get(i..i + bytes).is_none() {
-                    return (joined(&stack), used_relative_ref);
+                    return (joined(&stack), used_relative_ref, work_bytes);
                 }
                 i += bytes;
                 if !push_item(
@@ -670,14 +679,14 @@ fn decompile_impl(rgce: &[u8], rgb_extra: &[u8], context: &Context<'_>) -> (Stri
                     &mut work_bytes,
                     "#REF!".into(),
                 ) {
-                    return (String::new(), used_relative_ref);
+                    return (String::new(), used_relative_ref, work_bytes);
                 }
             }
             // PtgRefN / PtgAreaN use the same packed relative coordinate
             // structures and are valid in shared/name formula definitions.
             0x2C | 0x4C | 0x6C => {
                 let Some((row, col, n)) = read_loc(rgce, i, context.biff12) else {
-                    return (joined(&stack), used_relative_ref);
+                    return (joined(&stack), used_relative_ref, work_bytes);
                 };
                 used_relative_ref = true;
                 if !push_item(
@@ -686,13 +695,13 @@ fn decompile_impl(rgce: &[u8], rgb_extra: &[u8], context: &Context<'_>) -> (Stri
                     &mut work_bytes,
                     ref_a1(row, col, context, true),
                 ) {
-                    return (String::new(), used_relative_ref);
+                    return (String::new(), used_relative_ref, work_bytes);
                 }
                 i += n;
             }
             0x2D | 0x4D | 0x6D => {
                 let Some((r0, r1, c0, c1, n)) = read_area(rgce, i, context.biff12) else {
-                    return (joined(&stack), used_relative_ref);
+                    return (joined(&stack), used_relative_ref, work_bytes);
                 };
                 used_relative_ref = true;
                 if !push_item(
@@ -705,7 +714,7 @@ fn decompile_impl(rgce: &[u8], rgb_extra: &[u8], context: &Context<'_>) -> (Stri
                         ref_a1(r1, c1, context, true)
                     ),
                 ) {
-                    return (String::new(), used_relative_ref);
+                    return (String::new(), used_relative_ref, work_bytes);
                 }
                 i += n;
             }
@@ -714,7 +723,7 @@ fn decompile_impl(rgce: &[u8], rgb_extra: &[u8], context: &Context<'_>) -> (Stri
             // indices diagnostically when the source table is absent/damaged.
             0x39 | 0x59 | 0x79 => {
                 let (Some(ixti), Some(index)) = (u16le(rgce, i), u32le(rgce, i + 2)) else {
-                    return (joined(&stack), used_relative_ref);
+                    return (joined(&stack), used_relative_ref, work_bytes);
                 };
                 i += 6;
                 let resolved = context
@@ -731,13 +740,13 @@ fn decompile_impl(rgce: &[u8], rgb_extra: &[u8], context: &Context<'_>) -> (Stri
                     None => format!("[ixti:{ixti}]!ExternalName{index}"),
                 };
                 if !push_item(&mut stack, &mut stack_bytes, &mut work_bytes, item) {
-                    return (String::new(), used_relative_ref);
+                    return (String::new(), used_relative_ref, work_bytes);
                 }
             }
             // PtgArea (class 0x25/0x45/0x65): a RgceArea (rowFirst/Last, colFirst/Last).
             0x25 | 0x45 | 0x65 => {
                 let Some((r0, r1, c0, c1, n)) = read_area(rgce, i, context.biff12) else {
-                    return (joined(&stack), used_relative_ref);
+                    return (joined(&stack), used_relative_ref, work_bytes);
                 };
                 if !push_item(
                     &mut stack,
@@ -749,7 +758,7 @@ fn decompile_impl(rgce: &[u8], rgb_extra: &[u8], context: &Context<'_>) -> (Stri
                         ref_a1(r1, c1, context, false)
                     ),
                 ) {
-                    return (String::new(), used_relative_ref);
+                    return (String::new(), used_relative_ref, work_bytes);
                 }
                 i += n;
             }
@@ -758,11 +767,11 @@ fn decompile_impl(rgce: &[u8], rgb_extra: &[u8], context: &Context<'_>) -> (Stri
             // surface yet, so expose the coordinate best-effort.
             0x1A | 0x3A | 0x5A | 0x7A => {
                 let Some(ixti) = u16le(rgce, i) else {
-                    return (joined(&stack), used_relative_ref);
+                    return (joined(&stack), used_relative_ref, work_bytes);
                 };
                 i += 2;
                 let Some((row, col, n)) = read_loc(rgce, i, context.biff12) else {
-                    return (joined(&stack), used_relative_ref);
+                    return (joined(&stack), used_relative_ref, work_bytes);
                 };
                 if context.name_formula {
                     used_relative_ref = true;
@@ -777,17 +786,17 @@ fn decompile_impl(rgce: &[u8], rgb_extra: &[u8], context: &Context<'_>) -> (Stri
                         ref_a1(row, col, context, context.name_formula)
                     ),
                 ) {
-                    return (String::new(), used_relative_ref);
+                    return (String::new(), used_relative_ref, work_bytes);
                 }
                 i += n;
             }
             0x1B | 0x3B | 0x5B | 0x7B => {
                 let Some(ixti) = u16le(rgce, i) else {
-                    return (joined(&stack), used_relative_ref);
+                    return (joined(&stack), used_relative_ref, work_bytes);
                 };
                 i += 2;
                 let Some((r0, r1, c0, c1, n)) = read_area(rgce, i, context.biff12) else {
-                    return (joined(&stack), used_relative_ref);
+                    return (joined(&stack), used_relative_ref, work_bytes);
                 };
                 if context.name_formula {
                     used_relative_ref = true;
@@ -803,17 +812,17 @@ fn decompile_impl(rgce: &[u8], rgb_extra: &[u8], context: &Context<'_>) -> (Stri
                         ref_a1(r1, c1, context, context.name_formula)
                     ),
                 ) {
-                    return (String::new(), used_relative_ref);
+                    return (String::new(), used_relative_ref, work_bytes);
                 }
                 i += n;
             }
             0x3C | 0x5C | 0x7C => {
                 let Some(ixti) = u16le(rgce, i) else {
-                    return (joined(&stack), used_relative_ref);
+                    return (joined(&stack), used_relative_ref, work_bytes);
                 };
                 let bytes = if context.biff12 { 6 } else { 4 };
                 if rgce.get(i + 2..i + 2 + bytes).is_none() {
-                    return (joined(&stack), used_relative_ref);
+                    return (joined(&stack), used_relative_ref, work_bytes);
                 }
                 i += 2 + bytes;
                 if !push_item(
@@ -822,16 +831,16 @@ fn decompile_impl(rgce: &[u8], rgb_extra: &[u8], context: &Context<'_>) -> (Stri
                     &mut work_bytes,
                     format!("{}#REF!", sheet_prefix(ixti, context)),
                 ) {
-                    return (String::new(), used_relative_ref);
+                    return (String::new(), used_relative_ref, work_bytes);
                 }
             }
             0x3D | 0x5D | 0x7D => {
                 let Some(ixti) = u16le(rgce, i) else {
-                    return (joined(&stack), used_relative_ref);
+                    return (joined(&stack), used_relative_ref, work_bytes);
                 };
                 let bytes = if context.biff12 { 12 } else { 8 };
                 if rgce.get(i + 2..i + 2 + bytes).is_none() {
-                    return (joined(&stack), used_relative_ref);
+                    return (joined(&stack), used_relative_ref, work_bytes);
                 }
                 i += 2 + bytes;
                 if !push_item(
@@ -840,23 +849,23 @@ fn decompile_impl(rgce: &[u8], rgb_extra: &[u8], context: &Context<'_>) -> (Stri
                     &mut work_bytes,
                     format!("{}#REF!", sheet_prefix(ixti, context)),
                 ) {
-                    return (String::new(), used_relative_ref);
+                    return (String::new(), used_relative_ref, work_bytes);
                 }
             }
             // PtgFunc (0x21/0x41/0x61): iftab:u16, fixed args.
             0x21 | 0x41 | 0x61 => {
                 let Some(id) = u16le(rgce, i) else {
-                    return (joined(&stack), used_relative_ref);
+                    return (joined(&stack), used_relative_ref, work_bytes);
                 };
                 i += 2;
                 let Some(function) = crate::ftab::function(id) else {
-                    return (joined(&stack), used_relative_ref);
+                    return (joined(&stack), used_relative_ref, work_bytes);
                 };
                 let Some(arity) = function.fixed_arity else {
-                    return (joined(&stack), used_relative_ref);
+                    return (joined(&stack), used_relative_ref, work_bytes);
                 };
                 if stack.len() < arity {
-                    return (joined(&stack), used_relative_ref);
+                    return (joined(&stack), used_relative_ref, work_bytes);
                 }
                 let args = pop_args(&mut stack, arity);
                 let popped_bytes: usize = args.iter().map(String::len).sum();
@@ -867,21 +876,21 @@ fn decompile_impl(rgce: &[u8], rgb_extra: &[u8], context: &Context<'_>) -> (Stri
                     &mut work_bytes,
                     format!("{}({})", function.name, args.join(",")),
                 ) {
-                    return (String::new(), used_relative_ref);
+                    return (String::new(), used_relative_ref, work_bytes);
                 }
             }
             // PtgFuncVar (0x22/0x42/0x62): cArgs:u8, iftab:u16.
             0x22 | 0x42 | 0x62 => {
                 let Some(cargs) = rgce.get(i).copied().map(usize::from) else {
-                    return (joined(&stack), used_relative_ref);
+                    return (joined(&stack), used_relative_ref, work_bytes);
                 };
                 let Some(raw_id) = u16le(rgce, i + 1) else {
-                    return (joined(&stack), used_relative_ref);
+                    return (joined(&stack), used_relative_ref, work_bytes);
                 };
                 i += 3;
                 if raw_id & 0x8000 != 0 {
                     if stack.len() < cargs {
-                        return (joined(&stack), used_relative_ref);
+                        return (joined(&stack), used_relative_ref, work_bytes);
                     }
                     let args = pop_args(&mut stack, cargs);
                     let popped_bytes: usize = args.iter().map(String::len).sum();
@@ -892,16 +901,16 @@ fn decompile_impl(rgce: &[u8], rgb_extra: &[u8], context: &Context<'_>) -> (Stri
                         &mut work_bytes,
                         format!("_xlfn.CETAB{}({})", raw_id & 0x7FFF, args.join(",")),
                     ) {
-                        return (String::new(), used_relative_ref);
+                        return (String::new(), used_relative_ref, work_bytes);
                     }
                     continue;
                 }
                 let id = raw_id;
                 let Some(function) = crate::ftab::function(id) else {
-                    return (joined(&stack), used_relative_ref);
+                    return (joined(&stack), used_relative_ref, work_bytes);
                 };
                 if stack.len() < cargs {
-                    return (joined(&stack), used_relative_ref);
+                    return (joined(&stack), used_relative_ref, work_bytes);
                 }
                 let args = pop_args(&mut stack, cargs);
                 let popped_bytes: usize = args.iter().map(String::len).sum();
@@ -912,13 +921,13 @@ fn decompile_impl(rgce: &[u8], rgb_extra: &[u8], context: &Context<'_>) -> (Stri
                     &mut work_bytes,
                     format!("{}({})", function.name, args.join(",")),
                 ) {
-                    return (String::new(), used_relative_ref);
+                    return (String::new(), used_relative_ref, work_bytes);
                 }
             }
-            _ => return (joined(&stack), used_relative_ref), // unknown Ptg — best-effort prefix
+            _ => return (joined(&stack), used_relative_ref, work_bytes), // unknown Ptg — best-effort prefix
         }
     }
-    (completed(&stack), used_relative_ref)
+    (completed(&stack), used_relative_ref, work_bytes)
 }
 
 fn parse_array_constant(extra: &[u8], offset: &mut usize, biff12: bool) -> Option<String> {

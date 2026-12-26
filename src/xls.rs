@@ -987,28 +987,11 @@ impl Workbook {
         }
         apply_sheet_page_setups(&mut sheets, sheet_page_setups);
         apply_sheet_builtin_names(&mut sheets, sheet_builtin_names);
-        defined_names.extend(raw_defined_names.into_iter().map(|name| {
-            let context = formula_context(
-                ctx,
-                0,
-                0,
-                &formula_sheet_names,
-                &extern_sheets,
-                &external_names,
-                &formula_names,
-            );
-            let context = crate::ptg::Context {
-                name_formula: true,
-                ..context
-            };
-            let refers_to =
-                crate::ptg::decompile_parsed_with_context(&name.rgce, &name.rgb_extra, &context);
-            (name.name, refers_to)
-        }));
-        let local_defined_names = raw_local_defined_names
-            .into_iter()
-            .filter_map(|(sheet_index, name)| {
-                let sheet = formula_sheet_names.get(sheet_index)?.clone();
+        if wb_budget.formula_work_remaining == 0 {
+            wb_budget.mark_truncated();
+        }
+        for name in raw_defined_names {
+            let refers_to = if wb_budget.formula_work_remaining > 0 {
                 let context = formula_context(
                     ctx,
                     0,
@@ -1022,11 +1005,58 @@ impl Workbook {
                     name_formula: true,
                     ..context
                 };
-                let refers_to = crate::ptg::decompile_parsed_with_context(
+                let (s, _, work_bytes) = crate::ptg::decompile_parsed_with_meta(
                     &name.rgce,
                     &name.rgb_extra,
                     &context,
                 );
+                let work_cost = work_bytes.max(name.rgce.len()).max(16);
+                if wb_budget.charge_formula_work(work_cost) && wb_budget.charge_metadata(s.len()) {
+                    s
+                } else {
+                    wb_budget.mark_truncated();
+                    String::new()
+                }
+            } else {
+                String::new()
+            };
+            defined_names.push((name.name, refers_to));
+        }
+        let local_defined_names = raw_local_defined_names
+            .into_iter()
+            .filter_map(|(sheet_index, name)| {
+                let sheet = formula_sheet_names.get(sheet_index)?.clone();
+                let refers_to = if wb_budget.formula_work_remaining > 0 {
+                    let context = formula_context(
+                        ctx,
+                        0,
+                        0,
+                        &formula_sheet_names,
+                        &extern_sheets,
+                        &external_names,
+                        &formula_names,
+                    );
+                    let context = crate::ptg::Context {
+                        name_formula: true,
+                        ..context
+                    };
+                    let (s, _, work_bytes) = crate::ptg::decompile_parsed_with_meta(
+                        &name.rgce,
+                        &name.rgb_extra,
+                        &context,
+                    );
+                    let work_cost = work_bytes.max(name.rgce.len()).max(16);
+                    if wb_budget.charge_formula_work(work_cost)
+                        && wb_budget.charge_metadata(s.len())
+                    {
+                        s
+                    } else {
+                        wb_budget.mark_truncated();
+                        String::new()
+                    }
+                } else {
+                    String::new()
+                };
                 Some(crate::LocalDefinedName {
                     sheet,
                     name: name.name,

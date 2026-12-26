@@ -13,10 +13,31 @@ use super::{
 /// defined names, workbook structure protection from `BrtBookProtection`, and
 /// selected sheet-local built-in names used by sheet metadata facades.
 /// `hsState` is the sheet visibility (0 = visible, 1 = hidden, 2 = veryHidden).
+#[cfg(test)]
 #[allow(clippy::type_complexity)]
 pub(super) fn parse_workbook(
     b: &[u8],
     external_names: &[Vec<String>],
+) -> (
+    WorkbookSheets,
+    bool,
+    Option<usize>,
+    DefinedNames,
+    bool,
+    Vec<SheetBuiltinName>,
+    Vec<crate::ptg::ExternSheet>,
+    Vec<String>,
+    Vec<crate::LocalDefinedName>,
+) {
+    let mut wb_budget = crate::limits::WorkbookBudget::new();
+    parse_workbook_bounded(b, external_names, &mut wb_budget)
+}
+
+#[allow(clippy::type_complexity)]
+pub(super) fn parse_workbook_bounded(
+    b: &[u8],
+    external_names: &[Vec<String>],
+    wb_budget: &mut crate::limits::WorkbookBudget,
 ) -> (
     WorkbookSheets,
     bool,
@@ -92,7 +113,6 @@ pub(super) fn parse_workbook(
         }
     }
     let sheet_names: Vec<String> = out.iter().map(|(name, _, _)| name.clone()).collect();
-    let mut formula_work = crate::limits::MAX_WORKBOOK_FORMULA_DECOMPILE_BYTES;
     for name in raw_defined_names {
         let context = crate::ptg::Context {
             biff12: true,
@@ -105,12 +125,16 @@ pub(super) fn parse_workbook(
             external_names,
             defined_names: &formula_names,
         };
-        let refers_to = if formula_work > 0 {
-            let s =
-                crate::ptg::decompile_parsed_with_context(&name.rgce, &name.rgb_extra, &context);
-            let cost = s.len().max(name.rgce.len()).max(16);
-            formula_work = formula_work.saturating_sub(cost);
-            s
+        let refers_to = if wb_budget.formula_work_remaining > 0 {
+            let (s, _, work_bytes) =
+                crate::ptg::decompile_parsed_with_meta(&name.rgce, &name.rgb_extra, &context);
+            let cost = work_bytes.max(s.len()).max(name.rgce.len()).max(16);
+            if wb_budget.charge_formula_work(cost) && wb_budget.charge_metadata(s.len()) {
+                s
+            } else {
+                wb_budget.mark_truncated();
+                String::new()
+            }
         } else {
             String::new()
         };
@@ -131,15 +155,19 @@ pub(super) fn parse_workbook(
                 external_names,
                 defined_names: &formula_names,
             };
-            let refers_to = if formula_work > 0 {
-                let s = crate::ptg::decompile_parsed_with_context(
+            let refers_to = if wb_budget.formula_work_remaining > 0 {
+                let (s, _, work_bytes) = crate::ptg::decompile_parsed_with_meta(
                     &name.rgce,
                     &name.rgb_extra,
                     &context,
                 );
-                let cost = s.len().max(name.rgce.len()).max(16);
-                formula_work = formula_work.saturating_sub(cost);
-                s
+                let cost = work_bytes.max(s.len()).max(name.rgce.len()).max(16);
+                if wb_budget.charge_formula_work(cost) && wb_budget.charge_metadata(s.len()) {
+                    s
+                } else {
+                    wb_budget.mark_truncated();
+                    String::new()
+                }
             } else {
                 String::new()
             };

@@ -30,8 +30,8 @@ use style::{add_style_loss, parse_styles, parse_xlsb_theme, Styles, XlsbTheme};
 #[cfg(test)]
 use style::{built_in_xlsb_num_fmt, verified_xlsb_collection_count};
 #[cfg(test)]
-use workbook::parse_brt_extern_sheets;
-use workbook::{apply_xlsb_sheet_builtin_names, nullable_wide, parse_workbook};
+use workbook::{parse_brt_extern_sheets, parse_workbook};
+use workbook::{apply_xlsb_sheet_builtin_names, nullable_wide, parse_workbook_bounded};
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 #[cfg(test)]
@@ -230,6 +230,9 @@ fn wide_string(b: &[u8], o: usize) -> Option<(String, usize)> {
 
 /// Detect `.xlsb` by the presence of `xl/workbook.bin` in the ZIP.
 pub(crate) fn is_xlsb(bytes: &[u8]) -> bool {
+    if crate::ziputil::check_zip_entry_budget(bytes, crate::ziputil::MAX_ZIP_ENTRIES).is_err() {
+        return false;
+    }
     zip::ZipArchive::new(std::io::Cursor::new(bytes))
         .map(|mut z| part_index(&mut z, "xl/workbook.bin").is_some())
         .unwrap_or(false)
@@ -349,7 +352,7 @@ pub(crate) fn open(bytes: &[u8]) -> Result<Workbook> {
         extern_sheets,
         formula_names,
         local_defined_names,
-    ) = parse_workbook(&workbook_bin, &external_names);
+    ) = parse_workbook_bounded(&workbook_bin, &external_names, &mut wb_budget);
     if names.len() > crate::limits::MAX_SHEETS {
         return Err(Error::Zip("workbook has too many sheets"));
     }
@@ -918,7 +921,6 @@ fn parse_sheet_comments(
 }
 
 fn parse_comments(b: &[u8], wb_budget: &mut crate::limits::WorkbookBudget) -> Vec<Comment> {
-    const MAX_COMMENT_TEXT_BYTES: usize = 65_536;
     struct PendingComment {
         row: u32,
         col: u16,
@@ -959,7 +961,8 @@ fn parse_comments(b: &[u8], wb_budget: &mut crate::limits::WorkbookBudget) -> Ve
             }
             BRT_COMMENT_TEXT => {
                 if let (Some(comment), Some(text)) = (pending.as_mut(), rich_string_text(p)) {
-                    let rem = MAX_COMMENT_TEXT_BYTES.saturating_sub(comment.text.len());
+                    let rem = crate::limits::MAX_COMMENT_TEXT_BYTES
+                        .saturating_sub(comment.text.len());
                     if rem > 0 {
                         comment
                             .text
@@ -1272,6 +1275,7 @@ fn parse_sheet_bounded(
                     &mut formula_cell_indices,
                     &mut metadata.xlsb_cell_font_sizes_pt,
                     &mut metadata.rich,
+                    &mut metadata.style_losses,
                     wb_budget,
                     sheet_names,
                     extern_sheets,
