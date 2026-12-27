@@ -1248,7 +1248,7 @@ fn worksheet_outline_levels_are_bounded_to_the_ooxml_depth() {
 
 #[test]
 fn worksheet_rows_and_implicit_cells_fail_closed_outside_the_ooxml_grid() {
-    let xml = r#"<worksheet><sheetData>
+    let xml = r#"<worksheet><sheetFormatPr zeroHeight="1"/><sheetData>
             <row r="1048576" ht="18" hidden="1" outlineLevel="1" collapsed="1" s="1"><c t="inlineStr"><is><t>last</t></is></c></row>
             <row ht="19" outlineLevel="2" collapsed="1" s="1"><c r="A1" t="inlineStr"><is><t>invalid-explicit-cell</t></is></c><c t="inlineStr"><is><t>invalid-implicit-cell</t></is></c></row>
             <row ht="20"><c t="inlineStr"><is><t>still-invalid-implicit-row</t></is></c></row>
@@ -1338,6 +1338,48 @@ fn sheet_format_zero_height_retains_explicit_visible_row_exceptions() {
         [1, 4]
     );
     assert_eq!(parsed.hidden_rows.iter().copied().collect::<Vec<_>>(), [2]);
+}
+
+#[test]
+fn sheet_without_zero_height_skips_explicit_visible_row_tracking() {
+    let xml = r#"<worksheet><sheetFormatPr defaultRowHeight="15"/><sheetData><row r="1"/><row r="2" hidden="1"/><row r="3"/></sheetData></worksheet>"#;
+    let mut budget = crate::MAX_TEXT_BYTES;
+    let parsed = parse_sheet(
+        xml,
+        &[],
+        &Styles::default(),
+        &ThemeColors::default(),
+        false,
+        &mut budget,
+    );
+
+    assert!(!parsed.default_rows_hidden);
+    assert!(parsed.explicit_visible_rows.is_empty());
+    assert_eq!(parsed.hidden_rows.iter().copied().collect::<Vec<_>>(), [1]);
+}
+
+#[test]
+fn worksheet_general_ref_budget_stops_streaming_excessive_entities() {
+    // Emit MAX_XML_GENERAL_REFS + 1 entity references inside one inlineStr cell.
+    let entity_count = crate::MAX_XML_GENERAL_REFS + 1;
+    let mut xml = String::with_capacity(128 + entity_count * 5);
+    xml.push_str(r#"<worksheet><sheetData><row r="1"><c r="A1" t="inlineStr"><is><t>"#);
+    for _ in 0..entity_count {
+        xml.push_str("&amp;");
+    }
+    xml.push_str("</t></is></c></row></sheetData></worksheet>");
+    let mut budget = crate::MAX_TEXT_BYTES;
+    let parsed = parse_sheet(
+        &xml,
+        &[],
+        &Styles::default(),
+        &ThemeColors::default(),
+        false,
+        &mut budget,
+    );
+
+    assert!(parsed.cells.is_empty());
+    assert_eq!(budget, 0);
 }
 
 #[test]

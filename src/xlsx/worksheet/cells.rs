@@ -2,11 +2,79 @@ use super::super::style::Styles;
 use super::super::SharedString;
 use crate::{format, Cell, CellEntry, CellStyle};
 
+/// Parsed OOXML `<c t="…">` cell type (ECMA-376 §18.18.11 `ST_CellType`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) enum CellType {
+    /// Numeric cell (`t="n"`, omitted, or unrecognized fallback).
+    #[default]
+    Number,
+    /// Shared-string table index (`t="s"`).
+    SharedString,
+    /// Inline string (`t="inlineStr"`).
+    InlineString,
+    /// Formula string result (`t="str"`).
+    FormulaString,
+    /// Boolean cell (`t="b"`).
+    Bool,
+    /// Error cell (`t="e"`).
+    Error,
+    /// ISO-8601 date/time cell (`t="d"`).
+    IsoDate,
+}
+
+impl CellType {
+    pub(super) fn from_attr(value: &str) -> Self {
+        match value {
+            "s" => Self::SharedString,
+            "inlineStr" => Self::InlineString,
+            "str" => Self::FormulaString,
+            "b" => Self::Bool,
+            "e" => Self::Error,
+            "d" => Self::IsoDate,
+            _ => Self::Number,
+        }
+    }
+}
+
+/// Fast path for signed ASCII integers up to 15 digits (all of which are
+/// exactly representable in IEEE-754 `f64`'s 53-bit significand, since
+/// `2^53 = 9_007_199_254_740_992 > 10^15`). Decimals, exponents, and longer
+/// values delegate to `str::parse::<f64>()`.
+#[inline]
+fn parse_xlsx_number(raw: &str) -> Option<f64> {
+    let s = raw.trim();
+    let bytes = s.as_bytes();
+    if !bytes.is_empty() {
+        let (neg, digits) = match bytes[0] {
+            b'-' => (true, &bytes[1..]),
+            b'+' => (false, &bytes[1..]),
+            _ => (false, bytes),
+        };
+        if !digits.is_empty() && digits.len() <= 15 {
+            let mut acc = 0u64;
+            let mut all_digits = true;
+            for &b in digits {
+                if b.is_ascii_digit() {
+                    acc = acc * 10 + u64::from(b - b'0');
+                } else {
+                    all_digits = false;
+                    break;
+                }
+            }
+            if all_digits {
+                let value = acc as f64;
+                return Some(if neg { -value } else { value });
+            }
+        }
+    }
+    s.parse::<f64>().ok()
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) fn build_cell(
     row: u32,
     col: u16,
-    ctype: &str,
+    ctype: CellType,
     style_idx: usize,
     value: &str,
     formula: &str,
@@ -16,7 +84,7 @@ pub(super) fn build_cell(
 ) -> Option<CellEntry> {
     // The cached value (the displayed result), if one is present and parseable.
     let cached: Option<(Cell, String)> = match ctype {
-        "s" => value
+        CellType::SharedString => value
             .trim()
             .parse::<usize>()
             .ok()
@@ -27,17 +95,19 @@ pub(super) fn build_cell(
                     styles.render_text(style_idx, &shared.text),
                 )
             }),
-        "str" | "inlineStr" if !value.is_empty() => Some((
+        CellType::FormulaString | CellType::InlineString if !value.is_empty() => Some((
             Cell::Text(value.to_string()),
             styles.render_text(style_idx, value),
         )),
-        "b" if !value.trim().is_empty() => {
+        CellType::Bool if !value.trim().is_empty() => {
             let b = value.trim() == "1";
             Some((Cell::Bool(b), if b { "TRUE" } else { "FALSE" }.to_string()))
         }
-        "e" if !value.is_empty() => Some((Cell::Error(value.to_string()), value.to_string())),
+        CellType::Error if !value.is_empty() => {
+            Some((Cell::Error(value.to_string()), value.to_string()))
+        }
         // ISO-8601 date/time cell (`t="d"`, emitted by some non-Excel writers).
-        "d" if !value.is_empty() => format::iso_date_to_serial(value).map(|serial| {
+        CellType::IsoDate if !value.is_empty() => format::iso_date_to_serial(value).map(|serial| {
             // The shared parser uses Gregorian days since 1899-12-30. Adapt
             // calendar dates to this workbook's serial system, including the
             // 1900 system's fictitious leap day. Time-only values have no epoch.
@@ -61,9 +131,13 @@ pub(super) fn build_cell(
             };
             (Cell::Date(serial), display)
         }),
-        "str" | "inlineStr" | "b" | "e" | "d" => None,
+        CellType::FormulaString
+        | CellType::InlineString
+        | CellType::Bool
+        | CellType::Error
+        | CellType::IsoDate => None,
         // "" or "n" → number.
-        _ => value.trim().parse::<f64>().ok().map(|f| {
+        CellType::Number => parse_xlsx_number(value).map(|f| {
             let kind = styles.kind(style_idx);
             let display = styles.custom_format(style_idx).map_or_else(
                 || format::render_indexed(f, styles.format_id(style_idx), date1904),
@@ -159,4 +233,48 @@ fn retained_cell_style_heap_bytes(style: Option<&CellStyle>) -> usize {
             .unwrap_or(0)
             .saturating_add(style.num_fmt.as_deref().map(str::len).unwrap_or(0))
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_xlsx_number;
+
+    #[test]
+    fn parse_xlsx_number_matches_std_parse_bit_for_bit() {
+        let cases = [
+            "0",
+            "-0",
+            "+0",
+            "42",
+            "-42",
+            "+123456789012345",
+            "-999999999999999",
+            "999999999999999",
+            "1000000000000000",
+            "9007199254740992",
+            "9007199254740993",
+            " 12345 ",
+            "4.234",
+            "8.234999999999999",
+            "-1.23456789E-05",
+            "1.2345678E142",
+            "",
+            "   ",
+            "-",
+            "+",
+            "abc",
+            "12a",
+        ];
+        for raw in cases {
+            let actual = parse_xlsx_number(raw);
+            let expected = raw.trim().parse::<f64>().ok();
+            match (actual, expected) {
+                (Some(a), Some(b)) => {
+                    assert_eq!(a.to_bits(), b.to_bits(), "bit mismatch for {raw:?}");
+                }
+                (None, None) => {}
+                (a, b) => panic!("mismatch for {raw:?}: actual={a:?} expected={b:?}"),
+            }
+        }
+    }
 }
