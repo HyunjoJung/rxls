@@ -1310,11 +1310,18 @@ fn rstring_cell_is_decoded_like_label() {
     let formats = Formats::default();
     let styles = XlsStyles::default();
     let mut style_budget = MAX_XLS_RETAINED_STYLE_BYTES;
+    let mut cell_styles = Vec::new();
+    let mut style_remap = HashMap::new();
+    let mut style_sink = super::XlsStyleSink {
+        cell_styles: &mut cell_styles,
+        remap: &mut style_remap,
+    };
     decode_string_cell(
         RSTRING,
         &[&data],
         0,
         &mut cells,
+        &mut style_sink,
         &mut rich,
         &mut lf,
         ctx8(),
@@ -2190,7 +2197,7 @@ fn late_formula_definition_growth_is_charged_and_atomic() {
             col: 0,
             value,
             text: "cached".to_string(),
-            style: None,
+            style_idx: None,
             xlsx_font_size_pt: None,
             hyperlink: None,
         }

@@ -428,7 +428,7 @@ fn compact_display_index_bounds_large_sparse_range_and_point_queries() {
             col: 1,
             value: Cell::Number(f64::from(row)),
             text: row.to_string(),
-            style: None,
+            style_idx: None,
             xlsx_font_size_pt: None,
             hyperlink: None,
         });
@@ -646,12 +646,13 @@ fn xlsx_cell_font_provenance_does_not_cross_inherited_font_layers() {
         let style = CellStyle::new().font_name("Source").set_font_size(14);
         let mut sheet = Sheet::new("provenance");
         sheet.default_format = Some(style.clone());
+        let style_idx = sheet.intern_cell_style(Some(style));
         sheet.cells.push(CellEntry {
             row: 0,
             col: 0,
             value: Cell::Text("value".to_string()),
             text: "value".to_string(),
-            style: Some(style),
+            style_idx,
             xlsx_font_size_pt: Some(14),
             hyperlink: None,
         });

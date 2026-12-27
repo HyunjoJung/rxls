@@ -1,6 +1,6 @@
 use super::super::style::Styles;
 use super::super::SharedString;
-use crate::{format, Cell, CellEntry, CellStyle};
+use crate::{format, Cell, CellEntry};
 
 /// Parsed OOXML `<c t="…">` cell type (ECMA-376 §18.18.11 `ST_CellType`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -76,6 +76,7 @@ pub(super) fn build_cell(
     col: u16,
     ctype: CellType,
     style_idx: usize,
+    interned_style_idx: Option<u32>,
     value: &str,
     formula: &str,
     shared: &[SharedString],
@@ -178,7 +179,7 @@ pub(super) fn build_cell(
         col,
         value,
         text,
-        style: styles.cell_style(style_idx).cloned(),
+        style_idx: interned_style_idx,
         xlsx_font_size_pt: styles.xlsx_cell_font_size_pt(style_idx),
         hyperlink: None,
     })
@@ -199,10 +200,6 @@ pub(in crate::xlsx) fn retained_cell_cost(entry: &CellEntry) -> usize {
     RETAINED_CELL_RECORD_BYTES
         .saturating_add(entry.text.len())
         .saturating_add(retained_cell_value_heap_bytes(&entry.value))
-        // Direct OOXML formats are retained both on the cell and in the
-        // cell-XF overlay map. Charge both variable string copies; the fixed
-        // record allowance covers their non-allocating structures.
-        .saturating_add(retained_cell_style_heap_bytes(entry.style.as_ref()).saturating_mul(2))
 }
 
 fn retained_cell_value_heap_bytes(mut value: &Cell) -> usize {
@@ -221,18 +218,6 @@ fn retained_cell_value_heap_bytes(mut value: &Cell) -> usize {
             Cell::Number(_) | Cell::Date(_) | Cell::Bool(_) => return bytes,
         }
     }
-}
-
-fn retained_cell_style_heap_bytes(style: Option<&CellStyle>) -> usize {
-    style.map_or(0, |style| {
-        style
-            .font
-            .as_ref()
-            .and_then(|font| font.name.as_deref())
-            .map(str::len)
-            .unwrap_or(0)
-            .saturating_add(style.num_fmt.as_deref().map(str::len).unwrap_or(0))
-    })
 }
 
 #[cfg(test)]

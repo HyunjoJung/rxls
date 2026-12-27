@@ -1295,6 +1295,8 @@ fn parse_content(
 
     // Per-sheet state.
     let mut cells: Vec<CellEntry> = Vec::new();
+    let mut cell_styles: Vec<CellStyle> = Vec::new();
+    let mut cell_style_intern: HashMap<CellStyle, u32> = HashMap::new();
     let mut merges: Merges = Vec::new();
     let mut read_hyperlinks: Hyperlinks = Vec::new();
     let mut read_comments: Comments = Vec::new();
@@ -1481,6 +1483,7 @@ fn parse_content(
                     row = 0;
                     table_column = 0;
                     deferred_row_layouts.clear();
+                    cell_style_intern.clear();
                     pending_row_repeat = None;
                     in_table = true;
                     row_group_depth = 0;
@@ -1872,6 +1875,8 @@ fn parse_content(
                         .and_then(|name| validation_rules.get(name));
                     let mut sink = CellSink {
                         cells: &mut cells,
+                        cell_styles: &mut cell_styles,
+                        cell_style_intern: &mut cell_style_intern,
                         merges: &mut merges,
                         read_hyperlinks: &mut read_hyperlinks,
                         read_comments: &mut read_comments,
@@ -2249,6 +2254,8 @@ fn parse_content(
                         };
                         let mut sink = CellSink {
                             cells: &mut cells,
+                            cell_styles: &mut cell_styles,
+                            cell_style_intern: &mut cell_style_intern,
                             merges: &mut merges,
                             read_hyperlinks: &mut read_hyperlinks,
                             read_comments: &mut read_comments,
@@ -2396,9 +2403,6 @@ fn parse_content(
                                     .saturating_add(c.text.len())
                                     .saturating_add(crate::limits::retained_cell_value_heap_bytes(
                                         &c.value,
-                                    ))
-                                    .saturating_add(crate::limits::retained_style_heap_bytes(
-                                        c.style.as_ref(),
                                     ))
                                     .saturating_add(hyperlink.map(str::len).unwrap_or(0));
                                 if !wb_budget.charge_cell(cost) {
@@ -2571,6 +2575,7 @@ fn parse_content(
                         ),
                         style_fidelity,
                         cells: std::mem::take(&mut cells),
+                        cell_styles: std::mem::take(&mut cell_styles),
                         default_format: default_format.take(),
                         row_formats: std::mem::take(&mut row_formats),
                         col_formats: std::mem::take(&mut col_formats),
@@ -2608,6 +2613,7 @@ fn parse_content(
                         ..Default::default()
                     });
                     deferred_row_layouts.clear();
+                    cell_style_intern.clear();
                     pending_row_repeat = None;
                     in_table = false;
                     row_group_depth = 0;
@@ -2657,6 +2663,8 @@ fn parse_content(
 
 struct CellSink<'a> {
     cells: &'a mut Vec<CellEntry>,
+    cell_styles: &'a mut Vec<CellStyle>,
+    cell_style_intern: &'a mut HashMap<CellStyle, u32>,
     merges: &'a mut Merges,
     read_hyperlinks: &'a mut Hyperlinks,
     read_comments: &'a mut Comments,
@@ -2689,7 +2697,21 @@ fn finish_cell(
             }
         }
         let value_heap = crate::limits::retained_cell_value_heap_bytes(&value);
-        let style_heap = crate::limits::retained_style_heap_bytes(metadata.style);
+        let style_idx = metadata.style.and_then(|style| {
+            if let Some(&idx) = sink.cell_style_intern.get(style) {
+                return Some(idx);
+            }
+            let cost = crate::limits::retained_style_cost(style);
+            if !sink.wb_budget.charge_style(cost) {
+                add_ods_style_loss(sink.style_losses, StyleLossKind::LimitExceeded, 1);
+                return None;
+            }
+            let idx = u32::try_from(sink.cell_styles.len()).ok()?;
+            let owned = style.clone();
+            sink.cell_styles.push(owned.clone());
+            sink.cell_style_intern.insert(owned, idx);
+            Some(idx)
+        });
         // Replicate a *valued* cell across the full repeat run, bounded by the
         // allocation budget (an empty cell has no value and just advances the
         // column cursor). Each clone costs its full retained heap footprint
@@ -2725,7 +2747,6 @@ fn finish_cell(
             let cost = CELL_COST
                 .saturating_add(display.len())
                 .saturating_add(value_heap)
-                .saturating_add(style_heap)
                 .saturating_add(metadata.hyperlink.map(str::len).unwrap_or(0));
             if !sink.wb_budget.charge_cell(cost) {
                 break;
@@ -2736,7 +2757,7 @@ fn finish_cell(
                 col: out_col,
                 value: value.clone(),
                 text: display,
-                style: metadata.style.cloned(),
+                style_idx,
                 xlsx_font_size_pt: None,
                 hyperlink: None,
             });

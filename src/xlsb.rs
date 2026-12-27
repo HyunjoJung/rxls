@@ -530,6 +530,7 @@ pub(crate) fn open(bytes: &[u8]) -> Result<Workbook> {
             style_fidelity,
             sheet_type: Some(sheet_type),
             cells,
+            cell_styles: metadata.cell_styles,
             default_format: styles.cell_styles.first().cloned(),
             col_formats: metadata.col_formats,
             row_formats: metadata.row_formats,
@@ -876,6 +877,7 @@ struct SheetReadMetadata {
     ooxml_base_col_width: Option<u16>,
     row_formats: BTreeMap<u32, CellStyle>,
     col_formats: BTreeMap<u16, CellStyle>,
+    cell_styles: Vec<CellStyle>,
     blank_styles: BTreeMap<(u32, u16), CellStyle>,
     style_losses: Vec<StyleLoss>,
     hidden_rows: BTreeSet<u32>,
@@ -1052,6 +1054,7 @@ fn parse_sheet_bounded(
     defined_names: &[String],
 ) -> (Vec<CellEntry>, Merges, Hyperlinks, SheetReadMetadata) {
     let mut cells = Vec::new();
+    let mut style_remap: Vec<Option<Option<u32>>> = Vec::new();
     let mut formula_cell_indices = HashMap::new();
     let mut merges = Vec::new();
     let mut hyperlinks = Vec::new();
@@ -1272,6 +1275,8 @@ fn parse_sheet_bounded(
                     styles,
                     date1904,
                     &mut cells,
+                    &mut metadata.cell_styles,
+                    &mut style_remap,
                     &mut formula_cell_indices,
                     &mut metadata.xlsb_cell_font_sizes_pt,
                     &mut metadata.rich,

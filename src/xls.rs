@@ -26,7 +26,7 @@ use worksheet::{
     formula_context, parse_dv, parse_formula_definition, parse_hlink, parse_mergecells,
     parse_note_obj_id, parse_note_sh, parse_pane_freeze, parse_sheet_ext_tab_color, parse_txo_text,
     parse_window2, retain_blank_cell_styles, FormulaDefinitions, PendingFormula,
-    StaticFormulaCache, XlsPageSetup, XlsSheetDefaults,
+    StaticFormulaCache, XlsPageSetup, XlsSheetDefaults, XlsStyleSink,
 };
 #[cfg(test)]
 use worksheet::{
@@ -373,6 +373,7 @@ impl Workbook {
         let mut sheet_note_texts: Vec<HashMap<u16, String>> = Vec::new();
         let mut sheet_unkeyed_note_texts: Vec<VecDeque<String>> = Vec::new();
         let mut sheet_formula_indices: Vec<HashMap<(u32, u16), usize>> = Vec::new();
+        let mut sheet_style_remaps: Vec<HashMap<u16, Option<u32>>> = Vec::new();
         let mut pending_note_obj: Option<(usize, u16)> = None;
         let mut pending_sst: Option<Vec<&[u8]>> = None;
         let mut active_sheet = None;
@@ -608,6 +609,7 @@ impl Workbook {
                         sheet_note_texts.push(HashMap::new());
                         sheet_unkeyed_note_texts.push(VecDeque::new());
                         sheet_formula_indices.push(HashMap::new());
+                        sheet_style_remaps.push(HashMap::new());
                     }
                 }
                 SST => pending_sst = Some(vec![data]),
@@ -920,11 +922,16 @@ impl Workbook {
                         if let Some(si) = cur_sheet {
                             if si < sheets.len() {
                                 let sheet = &mut sheets[si];
+                                let mut style_sink = XlsStyleSink {
+                                    cell_styles: &mut sheet.cell_styles,
+                                    remap: &mut sheet_style_remaps[si],
+                                };
                                 decode_string_cell(
                                     typ,
                                     &chunks,
                                     si,
                                     &mut sheet.cells,
+                                    &mut style_sink,
                                     &mut sheet.rich,
                                     &mut last_formula,
                                     ctx,
@@ -946,12 +953,18 @@ impl Workbook {
                     if depth == 1 {
                         if let Some(si) = cur_sheet {
                             if si < sheets.len() {
+                                let sheet = &mut sheets[si];
+                                let mut style_sink = XlsStyleSink {
+                                    cell_styles: &mut sheet.cell_styles,
+                                    remap: &mut sheet_style_remaps[si],
+                                };
                                 decode_cell_indexed(
                                     typ,
                                     data,
                                     &sst_strings,
                                     si,
-                                    &mut sheets[si].cells,
+                                    &mut sheet.cells,
+                                    &mut style_sink,
                                     &mut sheet_formula_indices[si],
                                     &mut last_formula,
                                     &formats,

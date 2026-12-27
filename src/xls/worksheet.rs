@@ -989,6 +989,26 @@ pub(super) fn apply_formula_definition_indexed(
     }
 }
 
+pub(super) struct XlsStyleSink<'a> {
+    pub(super) cell_styles: &'a mut Vec<CellStyle>,
+    pub(super) remap: &'a mut HashMap<u16, Option<u32>>,
+}
+
+impl XlsStyleSink<'_> {
+    fn intern(&mut self, ixfe: u16, styles: &XlsStyles, style_budget: &mut usize) -> Option<u32> {
+        if let Some(&mapped) = self.remap.get(&ixfe) {
+            return mapped;
+        }
+        let mapped = styles.clone_xf(ixfe, style_budget).and_then(|style| {
+            let idx = u32::try_from(self.cell_styles.len()).ok()?;
+            self.cell_styles.push(style);
+            Some(idx)
+        });
+        self.remap.insert(ixfe, mapped);
+        mapped
+    }
+}
+
 #[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 pub(super) fn decode_cell(
@@ -1012,12 +1032,19 @@ pub(super) fn decode_cell(
     let mut formula_work = crate::limits::MAX_WORKBOOK_FORMULA_DECOMPILE_BYTES;
     let static_cache = StaticFormulaCache::new();
     let mut indices = HashMap::new();
+    let mut cell_styles = Vec::new();
+    let mut style_remap = HashMap::new();
+    let mut style_sink = XlsStyleSink {
+        cell_styles: &mut cell_styles,
+        remap: &mut style_remap,
+    };
     decode_cell_indexed(
         typ,
         data,
         sst,
         sheet_idx,
         cells,
+        &mut style_sink,
         &mut indices,
         last_formula,
         formats,
@@ -1042,6 +1069,7 @@ pub(super) fn decode_cell_indexed(
     sst: &[String],
     sheet_idx: usize,
     cells: &mut Vec<CellEntry>,
+    style_sink: &mut XlsStyleSink<'_>,
     formula_cell_indices: &mut HashMap<(u32, u16), usize>,
     last_formula: &mut Option<PendingFormula>,
     formats: &Formats,
@@ -1072,6 +1100,7 @@ pub(super) fn decode_cell_indexed(
                 if let Some(s) = sst.get(isst as usize) {
                     push_text(
                         cells,
+                        style_sink,
                         row,
                         col,
                         s.clone(),
@@ -1092,6 +1121,7 @@ pub(super) fn decode_cell_indexed(
                 let f = f64::from_le_bytes(b.try_into().unwrap_or([0; 8]));
                 push_number(
                     cells,
+                    style_sink,
                     row,
                     col,
                     f,
@@ -1107,6 +1137,7 @@ pub(super) fn decode_cell_indexed(
             if let Some(rk) = u32le(data, 6) {
                 push_number(
                     cells,
+                    style_sink,
                     row,
                     col,
                     rk_to_f64(rk),
@@ -1130,6 +1161,7 @@ pub(super) fn decode_cell_indexed(
                 if let Some(rk) = u32le(data, base + 2) {
                     push_number(
                         cells,
+                        style_sink,
                         row,
                         col + k as u16,
                         rk_to_f64(rk),
@@ -1148,8 +1180,9 @@ pub(super) fn decode_cell_indexed(
                 if is_err == 0 {
                     let b = v != 0;
                     let text = if b { "TRUE" } else { "FALSE" }.to_string();
-                    push_cell(
+                    push_cell_interned(
                         cells,
+                        style_sink,
                         row,
                         col,
                         Cell::Bool(b),
@@ -1161,8 +1194,9 @@ pub(super) fn decode_cell_indexed(
                     );
                 } else {
                     let code = error_code(v).to_string();
-                    push_cell(
+                    push_cell_interned(
                         cells,
+                        style_sink,
                         row,
                         col,
                         Cell::Error(code.clone()),
@@ -1207,8 +1241,9 @@ pub(super) fn decode_cell_indexed(
                         0x01 => {
                             let b = res[2] != 0;
                             let text = if b { "TRUE" } else { "FALSE" }.to_string();
-                            push_cell(
+                            push_cell_interned(
                                 cells,
+                                style_sink,
                                 row,
                                 col,
                                 wrap_formula(&formula, Cell::Bool(b)),
@@ -1222,8 +1257,9 @@ pub(super) fn decode_cell_indexed(
                         0x02 => {
                             let code = error_code(res[2]).to_string();
                             let cell = wrap_formula(&formula, Cell::Error(code.clone()));
-                            push_cell(
+                            push_cell_interned(
                                 cells,
+                                style_sink,
                                 row,
                                 col,
                                 cell,
@@ -1240,8 +1276,9 @@ pub(super) fn decode_cell_indexed(
                             // allocation budget even though the display text is
                             // empty.
                             if let Some(fs) = formula {
-                                push_cell(
+                                push_cell_interned(
                                     cells,
+                                    style_sink,
                                     row,
                                     col,
                                     Cell::Formula {
@@ -1271,8 +1308,9 @@ pub(super) fn decode_cell_indexed(
                                 formula: fs,
                                 cached: Box::new(cached),
                             };
-                            push_cell(
+                            push_cell_interned(
                                 cells,
+                                style_sink,
                                 row,
                                 col,
                                 cell,
@@ -1285,6 +1323,7 @@ pub(super) fn decode_cell_indexed(
                         }
                         None => push_number(
                             cells,
+                            style_sink,
                             row,
                             col,
                             f,
@@ -1369,6 +1408,7 @@ pub(super) fn decode_string_cell(
     chunks: &[&[u8]],
     sheet_idx: usize,
     cells: &mut Vec<CellEntry>,
+    style_sink: &mut XlsStyleSink<'_>,
     rich: &mut BTreeMap<(u32, u16), Vec<crate::TextRun>>,
     last_formula: &mut Option<PendingFormula>,
     ctx: Ctx,
@@ -1404,6 +1444,7 @@ pub(super) fn decode_string_cell(
                 };
                 push_text(
                     cells,
+                    style_sink,
                     u32::from(row),
                     col,
                     s,
@@ -1436,8 +1477,9 @@ pub(super) fn decode_string_cell(
                                     formula: fstr,
                                     cached: Box::new(Cell::Text(s)),
                                 };
-                                push_cell(
+                                push_cell_interned(
                                     cells,
+                                    style_sink,
                                     r,
                                     c,
                                     cell,
@@ -1450,6 +1492,7 @@ pub(super) fn decode_string_cell(
                             }
                             None => push_text(
                                 cells,
+                                style_sink,
                                 r,
                                 c,
                                 s,
@@ -1884,6 +1927,7 @@ fn is_external_hlink_url(url: &str) -> bool {
 #[allow(clippy::too_many_arguments)]
 fn push_text(
     cells: &mut Vec<CellEntry>,
+    style_sink: &mut XlsStyleSink<'_>,
     row: u32,
     col: u16,
     s: String,
@@ -1894,8 +1938,9 @@ fn push_text(
     budget: &mut usize,
 ) {
     let text = formats.render_text(&s, ixfe);
-    push_cell(
+    push_cell_interned(
         cells,
+        style_sink,
         row,
         col,
         Cell::Text(s),
@@ -1910,6 +1955,7 @@ fn push_text(
 #[allow(clippy::too_many_arguments)]
 fn push_number(
     cells: &mut Vec<CellEntry>,
+    style_sink: &mut XlsStyleSink<'_>,
     row: u32,
     col: u16,
     value: f64,
@@ -1925,8 +1971,9 @@ fn push_number(
     } else {
         Cell::Number(value)
     };
-    push_cell(
+    push_cell_interned(
         cells,
+        style_sink,
         row,
         col,
         cell,
@@ -1938,9 +1985,43 @@ fn push_number(
     );
 }
 
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 pub(super) fn push_cell(
     cells: &mut Vec<CellEntry>,
+    row: u32,
+    col: u16,
+    value: Cell,
+    text: String,
+    ixfe: u16,
+    styles: &XlsStyles,
+    style_budget: &mut usize,
+    budget: &mut usize,
+) {
+    let mut cell_styles = Vec::new();
+    let mut remap = HashMap::new();
+    let mut style_sink = XlsStyleSink {
+        cell_styles: &mut cell_styles,
+        remap: &mut remap,
+    };
+    push_cell_interned(
+        cells,
+        &mut style_sink,
+        row,
+        col,
+        value,
+        text,
+        ixfe,
+        styles,
+        style_budget,
+        budget,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn push_cell_interned(
+    cells: &mut Vec<CellEntry>,
+    style_sink: &mut XlsStyleSink<'_>,
     row: u32,
     col: u16,
     value: Cell,
@@ -1967,12 +2048,13 @@ pub(super) fn push_cell(
         return;
     }
     *budget -= cost;
+    let style_idx = style_sink.intern(ixfe, styles, style_budget);
     cells.push(CellEntry {
         row,
         col,
         value,
         text,
-        style: styles.clone_xf(ixfe, style_budget),
+        style_idx,
         xlsx_font_size_pt: None,
         hyperlink: None,
     });

@@ -1,6 +1,6 @@
 use std::collections::{BTreeMap, HashMap};
 
-use crate::{format, rk_to_f64, Cell, CellEntry, StyleLoss, StyleLossKind};
+use crate::{format, rk_to_f64, Cell, CellEntry, CellStyle, StyleLoss, StyleLossKind};
 
 use super::style::{add_style_loss, Styles};
 use super::{
@@ -201,6 +201,8 @@ pub(super) fn decode_cell(
     wb_budget.text_remaining = *budget;
     let mut indices = HashMap::new();
     let mut style_losses = Vec::new();
+    let mut cell_styles = Vec::new();
+    let mut style_remap = Vec::new();
     decode_cell_bounded(
         rt,
         p,
@@ -211,6 +213,8 @@ pub(super) fn decode_cell(
         styles,
         date1904,
         cells,
+        &mut cell_styles,
+        &mut style_remap,
         &mut indices,
         xlsb_cell_font_sizes_pt,
         rich,
@@ -225,6 +229,38 @@ pub(super) fn decode_cell(
     *budget = wb_budget.text_remaining;
 }
 
+fn intern_xlsb_cell_style(
+    style_idx: usize,
+    styles: &Styles,
+    cell_styles: &mut Vec<CellStyle>,
+    style_remap: &mut Vec<Option<Option<u32>>>,
+    style_losses: &mut Vec<StyleLoss>,
+    wb_budget: &mut crate::limits::WorkbookBudget,
+) -> Option<u32> {
+    if style_idx == 0 {
+        return None;
+    }
+    let st = styles.cell_style(style_idx)?;
+    if style_idx >= style_remap.len() {
+        style_remap.resize(style_idx + 1, None);
+    }
+    if let Some(mapped) = style_remap[style_idx] {
+        return mapped;
+    }
+    let cost = crate::limits::retained_style_cost(st);
+    let mapped = if wb_budget.charge_style(cost) {
+        u32::try_from(cell_styles.len()).ok().map(|idx| {
+            cell_styles.push(st.clone());
+            idx
+        })
+    } else {
+        add_style_loss(style_losses, StyleLossKind::LimitExceeded, 1);
+        None
+    };
+    style_remap[style_idx] = Some(mapped);
+    mapped
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) fn decode_cell_bounded(
     rt: u32,
@@ -236,6 +272,8 @@ pub(super) fn decode_cell_bounded(
     styles: &Styles,
     date1904: bool,
     cells: &mut Vec<CellEntry>,
+    cell_styles: &mut Vec<CellStyle>,
+    style_remap: &mut Vec<Option<Option<u32>>>,
     formula_cell_indices: &mut HashMap<(u32, u16), usize>,
     xlsb_cell_font_sizes_pt: &mut Vec<Option<u16>>,
     rich: &mut BTreeMap<(u32, u16), Vec<crate::TextRun>>,
@@ -267,24 +305,20 @@ pub(super) fn decode_cell_bounded(
                     value: Cell,
                     text: String|
      -> bool {
-        let style = (style_idx != 0)
-            .then(|| styles.cell_style(style_idx))
-            .flatten()
-            .and_then(|st| {
-                let cost = crate::limits::retained_style_cost(st);
-                if wb_budget.charge_style(cost) {
-                    Some(st.clone())
-                } else {
-                    add_style_loss(style_losses, StyleLossKind::LimitExceeded, 1);
-                    None
-                }
-            });
+        let interned_style_idx = intern_xlsb_cell_style(
+            style_idx,
+            styles,
+            cell_styles,
+            style_remap,
+            style_losses,
+            wb_budget,
+        );
         let entry = CellEntry {
             row,
             col,
             value,
             text,
-            style,
+            style_idx: interned_style_idx,
             xlsx_font_size_pt: None,
             hyperlink: None,
         };

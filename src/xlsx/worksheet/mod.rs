@@ -37,6 +37,7 @@ use rules::{
 #[derive(Debug, Default)]
 pub(super) struct ParsedSheet {
     pub(super) cells: Vec<CellEntry>,
+    pub(super) cell_styles: Vec<CellStyle>,
     pub(super) direct_cell_formats: BTreeMap<(u32, u16), CellStyleOverlay>,
     pub(super) rich: BTreeMap<(u32, u16), Vec<crate::TextRun>>,
     pub(super) merges: Vec<(u32, u16, u32, u16)>,
@@ -169,6 +170,30 @@ fn consume_attr_refs(remaining: &mut usize, raw: &str) -> bool {
     consume_general_refs(remaining, count)
 }
 
+#[inline]
+fn intern_xlsx_cell_style(
+    style_idx: usize,
+    styles: &Styles,
+    cell_styles: &mut Vec<CellStyle>,
+    style_remap: &mut Vec<Option<Option<u32>>>,
+) -> Option<u32> {
+    if style_idx >= styles.cell_styles.len() {
+        return None;
+    }
+    if style_idx >= style_remap.len() {
+        style_remap.resize(style_idx + 1, None);
+    }
+    if let Some(mapped) = style_remap[style_idx] {
+        return mapped;
+    }
+    let mapped = u32::try_from(cell_styles.len()).ok().map(|idx| {
+        cell_styles.push(styles.cell_styles[style_idx].clone());
+        idx
+    });
+    style_remap[style_idx] = Some(mapped);
+    mapped
+}
+
 pub(super) fn parse_sheet_bounded(
     xml: &str,
     shared: &[SharedString],
@@ -179,6 +204,7 @@ pub(super) fn parse_sheet_bounded(
 ) -> ParsedSheet {
     let mut r = Reader::from_str(xml);
     let mut parsed = ParsedSheet::default();
+    let mut style_remap: Vec<Option<Option<u32>>> = Vec::new();
     let mut remaining_refs = crate::MAX_XML_GENERAL_REFS;
     // Current cell state.
     let mut rc: Option<(u32, u16)> = None;
@@ -1336,11 +1362,18 @@ pub(super) fn parse_sheet_bounded(
                         } else {
                             f_array_ref = None;
                         }
+                        let interned_style_idx = intern_xlsx_cell_style(
+                            style_idx,
+                            styles,
+                            &mut parsed.cell_styles,
+                            &mut style_remap,
+                        );
                         if let Some(entry) = build_cell(
                             row,
                             col,
                             ctype,
                             style_idx,
+                            interned_style_idx,
                             &cell_value,
                             &resolved,
                             shared,

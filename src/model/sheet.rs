@@ -17,10 +17,8 @@ pub(crate) struct CellEntry {
     pub(crate) value: Cell,
     /// Display text used by [`Sheet::to_text`] (e.g. `50%`, `TRUE`).
     pub(crate) text: String,
-    /// Inline authoring style (`None` for cells produced by the reader). Read
-    /// only by the `.xlsx` writer.
-    #[cfg_attr(not(feature = "xlsx"), allow(dead_code))]
-    pub(crate) style: Option<CellStyle>,
+    /// Index into [`Sheet::cell_styles`] for this cell's explicit style.
+    pub(crate) style_idx: Option<u32>,
     /// Exact integral XLSX source font size for this cell's retained XF.
     ///
     /// This private provenance is absent for authored cells, other container
@@ -150,6 +148,10 @@ pub struct Sheet {
     /// Parsed sheet type for metadata when the source format exposes it.
     pub(crate) sheet_type: Option<SheetType>,
     pub(crate) cells: Vec<CellEntry>,
+    /// Interned per-cell explicit styles indexed by [`CellEntry::style_idx`].
+    /// Keeps repeated cell styles out of each `CellEntry` so reader cells do
+    /// not clone `CellStyle` or font names per cell.
+    pub(crate) cell_styles: Vec<CellStyle>,
     /// Lazily built compact last-write-wins coordinate index used by whole-sheet,
     /// range, and point display access. Readers finish populating `cells` before
     /// any public access; authoring writes invalidate this cache before appending
@@ -594,6 +596,7 @@ impl Default for Sheet {
             display_date1904: false,
             sheet_type: None,
             cells: Vec::default(),
+            cell_styles: Vec::default(),
             display_cell_index: OnceLock::new(),
             col_widths: BTreeMap::default(),
             xlsb_col_widths_256: BTreeMap::default(),
@@ -876,6 +879,28 @@ impl Sheet {
         self.display_cell_from_index_with_read_hyperlink(entry_index, read_hyperlink_index)
     }
 
+    /// Resolve the interned explicit style attached to a cell entry, if any.
+    pub(crate) fn entry_style(&self, entry: &CellEntry) -> Option<&CellStyle> {
+        entry
+            .style_idx
+            .and_then(|idx| self.cell_styles.get(idx as usize))
+    }
+
+    /// Intern an explicit per-cell style into [`Self::cell_styles`].
+    pub(crate) fn intern_cell_style(&mut self, style: Option<CellStyle>) -> Option<u32> {
+        let style = style?;
+        if let Some(pos) = self
+            .cell_styles
+            .iter()
+            .position(|existing| existing == &style)
+        {
+            return u32::try_from(pos).ok();
+        }
+        let idx = u32::try_from(self.cell_styles.len()).ok()?;
+        self.cell_styles.push(style);
+        Some(idx)
+    }
+
     fn display_cell_from_index_with_read_hyperlink(
         &self,
         entry_index: usize,
@@ -888,7 +913,7 @@ impl Sheet {
             col: entry.col,
             value: &entry.value,
             formatted: &entry.text,
-            explicit_style: entry.style.as_ref(),
+            explicit_style: self.entry_style(entry),
             rich_text: self.rich.get(&coordinate).map(Vec::as_slice),
             hyperlink: entry.hyperlink.as_deref().or_else(|| {
                 read_hyperlink_index
@@ -927,7 +952,7 @@ impl Sheet {
     /// explicitly for authoring. A format-only blank cell is also surfaced.
     pub fn cell_style(&self, row: u32, col: u16) -> Option<&CellStyle> {
         self.effective_cell_entry(row, col)
-            .and_then(|entry| entry.style.as_ref())
+            .and_then(|entry| self.entry_style(entry))
             .or_else(|| self.blank_styles.get(&(row, col)))
     }
 
@@ -1279,7 +1304,9 @@ impl Sheet {
                 .as_ref()
                 .and_then(|style| style.font.as_ref())
             {
-                let retained_font = entry.style.as_ref().and_then(|style| style.font.as_ref());
+                let retained_font = self
+                    .entry_style(entry)
+                    .and_then(|style| style.font.as_ref());
                 if self.xlsx_normal_font_size_pt != Some(points)
                     || retained_font != Some(default_font)
                 {
@@ -1360,7 +1387,7 @@ impl Sheet {
         // Style index zero is represented by the worksheet default instead of
         // an explicit retained cell style. Do not transfer its source evidence
         // through a mutable row, column, or table font layer.
-        if entry.style.is_none() {
+        if entry.style_idx.is_none() {
             let inherited_points = if self.row_formats.contains_key(&row) {
                 self.xlsb_row_font_sizes_pt.get(&row).copied()
             } else if self.col_formats.contains_key(&col) {
@@ -1395,9 +1422,8 @@ impl Sheet {
             return None;
         }
 
-        let retained_font = entry
-            .style
-            .as_ref()
+        let retained_font = self
+            .entry_style(entry)
             .or_else(|| self.row_formats.get(&row))
             .or_else(|| self.col_formats.get(&col))
             .or(self.default_format.as_ref())
@@ -2285,13 +2311,14 @@ impl Sheet {
         self.blank_styles.remove(&(row, col));
         let num_fmt = self.effective_authored_num_fmt(row, col, style.as_ref());
         let text = display_text_with_num_fmt(&value, num_fmt, self.display_date1904);
+        let style_idx = self.intern_cell_style(style);
         self.display_cell_index.take();
         self.cells.push(CellEntry {
             row,
             col,
             value,
             text,
-            style,
+            style_idx,
             xlsx_font_size_pt: None,
             hyperlink,
         });
@@ -2340,7 +2367,7 @@ impl Sheet {
             .cells
             .iter()
             .map(|cell| {
-                self.effective_authored_num_fmt(cell.row, cell.col, cell.style.as_ref())
+                self.effective_authored_num_fmt(cell.row, cell.col, self.entry_style(cell))
                     .map(str::to_string)
             })
             .collect();

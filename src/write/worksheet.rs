@@ -147,9 +147,9 @@ impl<'a> GridEntry<'a> {
         }
     }
 
-    fn explicit_style(self) -> Option<&'a CellStyle> {
+    fn explicit_style(self, sheet: &'a Sheet) -> Option<&'a CellStyle> {
         match self {
-            GridEntry::Value(entry) => entry.style.as_ref(),
+            GridEntry::Value(entry) => sheet.entry_style(entry),
             GridEntry::Blank { style, .. } => Some(style),
         }
     }
@@ -782,7 +782,7 @@ pub(super) fn worksheet_xml(
                 col_style,
                 row_style,
                 header_style,
-                entry.explicit_style(),
+                entry.explicit_style(sheet),
             );
             match entry {
                 GridEntry::Value(e) => {

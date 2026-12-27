@@ -408,7 +408,6 @@ pub(crate) fn retained_cell_cost(entry: &CellEntry) -> usize {
     RETAINED_CELL_RECORD_BYTES
         .saturating_add(entry.text.len())
         .saturating_add(retained_cell_value_heap_bytes(&entry.value))
-        .saturating_add(retained_style_heap_bytes(entry.style.as_ref()))
 }
 
 pub(crate) fn retained_runs_cost(runs: &[TextRun]) -> usize {
