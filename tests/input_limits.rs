@@ -746,3 +746,116 @@ fn xlsx_array_formula_tile_lookup_and_search_budget_stay_bounded() {
         "exceeding per-sheet array lookup budget should record truncation"
     );
 }
+
+#[cfg(feature = "xlsx")]
+#[test]
+fn xlsx_empty_and_valued_styled_cells_across_sheets_respect_style_budget() {
+    let build_styled_workbook = |sheets: usize, xfs: usize, valued: bool| -> Vec<u8> {
+        let mut wb_xml = String::from(
+            r#"<?xml version="1.0"?><workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><sheets>"#,
+        );
+        let mut rels_xml = String::from(
+            r#"<?xml version="1.0"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">"#,
+        );
+        for i in 1..=sheets {
+            wb_xml.push_str(&format!(
+                r#"<sheet name="S{i}" sheetId="{i}" r:id="rId{i}"/>"#
+            ));
+            rels_xml.push_str(&format!(
+                r#"<Relationship Id="rId{i}" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet{i}.xml"/>"#
+            ));
+        }
+        wb_xml.push_str("</sheets></workbook>");
+        rels_xml.push_str(
+            r#"<Relationship Id="rs" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles" Target="styles.xml"/></Relationships>"#,
+        );
+
+        let font_name = "F".repeat(1_000);
+        let fmt_code = "0".repeat(4_000);
+        let mut styles_xml = format!(
+            r#"<?xml version="1.0"?><styleSheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><numFmts><numFmt numFmtId="200" formatCode="{fmt_code}"/></numFmts><fonts><font><sz val="11"/><name val="{font_name}"/></font></fonts><cellXfs>"#
+        );
+        for _ in 0..xfs {
+            styles_xml.push_str(r#"<xf numFmtId="200" fontId="0" applyFont="1"/>"#);
+        }
+        styles_xml.push_str("</cellXfs></styleSheet>");
+
+        let mut sheet_xml = String::from(
+            r#"<?xml version="1.0"?><worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData><row r="1">"#,
+        );
+        for i in 0..xfs {
+            if valued {
+                sheet_xml.push_str(&format!(r#"<c s="{i}"><v>1</v></c>"#));
+            } else {
+                sheet_xml.push_str(&format!(r#"<c s="{i}"></c>"#));
+            }
+        }
+        sheet_xml.push_str("</row></sheetData></worksheet>");
+
+        let mut parts: Vec<(String, Vec<u8>)> = vec![
+            ("xl/workbook.xml".to_string(), wb_xml.into_bytes()),
+            (
+                "xl/_rels/workbook.xml.rels".to_string(),
+                rels_xml.into_bytes(),
+            ),
+            ("xl/styles.xml".to_string(), styles_xml.into_bytes()),
+        ];
+        let sheet_bytes = sheet_xml.into_bytes();
+        for i in 1..=sheets {
+            parts.push((format!("xl/worksheets/sheet{i}.xml"), sheet_bytes.clone()));
+        }
+        let refs: Vec<(&str, &[u8])> = parts
+            .iter()
+            .map(|(name, data)| (name.as_str(), data.as_slice()))
+            .collect();
+        build_zip(&refs)
+    };
+
+    // 1) Empty styled cells (`<c s="i"></c>`) must never intern cell styles or
+    //    consume workbook budget across repeated sheets.
+    let empty_bytes = build_styled_workbook(30, 3_000, false);
+    let empty_wb = Workbook::open(&empty_bytes).expect("empty styled workbook should open");
+    assert_eq!(empty_wb.sheets.len(), 30);
+    assert!(!empty_wb.text_truncated);
+    assert!(empty_wb
+        .sheets
+        .iter()
+        .all(|sheet| sheet.cells().next().is_none() && sheet.style_losses().is_empty()));
+
+    // 2) Valued cells referencing many heavy XFs across many sheets must stay
+    //    within the workbook retained-memory budget instead of cloning styles
+    //    unboundedly.
+    let valued_bytes = build_styled_workbook(20, 4_000, true);
+    let valued_wb = Workbook::open(&valued_bytes).expect("valued styled workbook should open");
+    assert_eq!(valued_wb.sheets.len(), 20);
+    let total_retained_cells: usize = valued_wb
+        .sheets
+        .iter()
+        .map(|sheet| sheet.cells().count())
+        .sum();
+    let total_styled_cells: usize = valued_wb
+        .sheets
+        .iter()
+        .map(|sheet| {
+            sheet
+                .display_cells()
+                .filter(|cell| cell.explicit_style.is_some())
+                .count()
+        })
+        .sum();
+    let limit_losses: u64 = valued_wb
+        .sheets
+        .iter()
+        .flat_map(|sheet| sheet.style_losses())
+        .filter(|loss| loss.kind == rxls::StyleLossKind::LimitExceeded)
+        .map(|loss| u64::from(loss.occurrences))
+        .sum();
+    assert!(
+        valued_wb.text_truncated || limit_losses > 0,
+        "heavy per-sheet interned styles should hit the workbook budget"
+    );
+    assert!(
+        total_retained_cells < 20 * 4_000 && total_styled_cells < 20 * 4_000,
+        "workbook budget must cap retained cells/styles across repeated sheets (cells={total_retained_cells}, styled={total_styled_cells})"
+    );
+}

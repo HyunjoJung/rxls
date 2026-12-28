@@ -76,7 +76,6 @@ pub(super) fn build_cell(
     col: u16,
     ctype: CellType,
     style_idx: usize,
-    interned_style_idx: Option<u32>,
     value: &str,
     formula: &str,
     shared: &[SharedString],
@@ -198,7 +197,7 @@ pub(super) fn build_cell(
         col,
         value,
         text,
-        style_idx: interned_style_idx,
+        style_idx: None,
         xlsx_font_size_pt: styles.xlsx_cell_font_size_pt(style_idx),
         hyperlink: None,
     })

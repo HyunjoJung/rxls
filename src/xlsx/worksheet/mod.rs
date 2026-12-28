@@ -150,6 +150,13 @@ pub(super) fn parse_sheet(
     parsed
 }
 
+/// Enforce the per-worksheet XML general-reference expansion cap while
+/// streaming.
+///
+/// `remaining` bounds entity-decoding work in `Event::GeneralRef` events and
+/// parsed `<row>` / `<c>` attributes. Unparsed element tags, comments, and
+/// CDATA sections are skipped linearly by `quick-xml` without entity expansion
+/// and remain bounded by the ZIP inflate budget (`MAX_INFLATED_WORKBOOK_BYTES`).
 #[inline]
 fn consume_general_refs(remaining: &mut usize, count: usize) -> bool {
     if count > *remaining {
@@ -161,6 +168,8 @@ fn consume_general_refs(remaining: &mut usize, count: usize) -> bool {
     }
 }
 
+/// Charge any `&` reference markers in a parsed `<row>` / `<c>` attribute
+/// against the per-worksheet general-reference budget before decoding.
 #[inline]
 fn consume_attr_refs(remaining: &mut usize, raw: &str) -> bool {
     if !raw.as_bytes().contains(&b'&') {
@@ -170,25 +179,39 @@ fn consume_attr_refs(remaining: &mut usize, raw: &str) -> bool {
     consume_general_refs(remaining, count)
 }
 
+/// Intern one accepted valued cell's XF style into the sheet's style table,
+/// charging each newly retained sheet-local `CellStyle` copy against the
+/// workbook metadata/text budget so repeated sheets cannot bypass the 256 MiB
+/// retained-memory cap without starving the separate 64 MiB direct-format
+/// overlay budget.
 #[inline]
 fn intern_xlsx_cell_style(
     style_idx: usize,
     styles: &Styles,
     cell_styles: &mut Vec<CellStyle>,
     style_remap: &mut Vec<Option<Option<u32>>>,
+    wb_budget: &mut crate::limits::WorkbookBudget,
+    style_limit_losses: &mut u32,
 ) -> Option<u32> {
-    if style_idx >= styles.cell_styles.len() {
-        return None;
-    }
+    let style = styles.cell_style(style_idx)?;
     if style_idx >= style_remap.len() {
         style_remap.resize(style_idx + 1, None);
     }
     if let Some(mapped) = style_remap[style_idx] {
+        if mapped.is_none() {
+            *style_limit_losses = style_limit_losses.saturating_add(1);
+        }
         return mapped;
     }
-    let mapped = u32::try_from(cell_styles.len()).ok().inspect(|_| {
-        cell_styles.push(styles.cell_styles[style_idx].clone());
-    });
+    let cost = crate::limits::retained_style_cost(style);
+    let mapped = if wb_budget.charge_metadata(cost) {
+        u32::try_from(cell_styles.len()).ok().inspect(|_| {
+            cell_styles.push(style.clone());
+        })
+    } else {
+        *style_limit_losses = style_limit_losses.saturating_add(1);
+        None
+    };
     style_remap[style_idx] = Some(mapped);
     mapped
 }
@@ -1361,18 +1384,11 @@ pub(super) fn parse_sheet_bounded(
                         } else {
                             f_array_ref = None;
                         }
-                        let interned_style_idx = intern_xlsx_cell_style(
-                            style_idx,
-                            styles,
-                            &mut parsed.cell_styles,
-                            &mut style_remap,
-                        );
-                        if let Some(entry) = build_cell(
+                        if let Some(mut entry) = build_cell(
                             row,
                             col,
                             ctype,
                             style_idx,
-                            interned_style_idx,
                             &cell_value,
                             &resolved,
                             shared,
@@ -1383,6 +1399,14 @@ pub(super) fn parse_sheet_bounded(
                             if !wb_budget.charge_cell(retained_cost) {
                                 break;
                             }
+                            entry.style_idx = intern_xlsx_cell_style(
+                                style_idx,
+                                styles,
+                                &mut parsed.cell_styles,
+                                &mut style_remap,
+                                wb_budget,
+                                &mut parsed.style_limit_losses,
+                            );
                             // Coordinate sidecars follow the retained cell stream's
                             // last-write-wins contract too. Clear an earlier
                             // duplicate before installing the final cell's rich

@@ -4824,3 +4824,36 @@ fn zero_print_title_rows_are_rejected_without_panicking() {
     assert_eq!(parse_repeat_rows("$0:$1"), None);
     assert_eq!(parse_repeat_rows("1:1048577"), None);
 }
+
+#[test]
+fn empty_styled_cells_do_not_intern_styles_and_tight_budget_drops_interned_style() {
+    let font_name = "F".repeat(500);
+    let styles_xml = format!(
+        r#"<styleSheet>
+            <fonts><font><sz val="11"/><name val="Calibri"/></font><font><sz val="11"/><name val="{font_name}"/></font></fonts>
+            <cellXfs><xf numFmtId="0" fontId="0"/><xf numFmtId="0" fontId="1" applyFont="1"/></cellXfs>
+        </styleSheet>"#
+    );
+    let theme = ThemeColors::default();
+    let styles = parse_styles(&styles_xml, &theme);
+
+    // 1) Empty styled cells never intern into `parsed.cell_styles` or spend budget.
+    let empty_xml = r#"<worksheet><sheetData><row r="1"><c r="A1" s="1"></c><c r="B1" s="1"/></row></sheetData></worksheet>"#;
+    let initial_budget = 10_000usize;
+    let mut budget = initial_budget;
+    let empty_parsed = parse_sheet(empty_xml, &[], &styles, &theme, false, &mut budget);
+    assert!(empty_parsed.cells.is_empty());
+    assert!(empty_parsed.cell_styles.is_empty());
+    assert_eq!(empty_parsed.style_limit_losses, 0);
+    assert_eq!(budget, initial_budget);
+
+    // 2) A valued cell whose budget covers the cell record but not the heavy
+    //    interned style retains the cell without style and records a limit loss.
+    let valued_xml = r#"<worksheet><sheetData><row r="1"><c r="A1" s="1"><v>7</v></c></row></sheetData></worksheet>"#;
+    let mut tight_budget = super::worksheet::RETAINED_CELL_RECORD_BYTES + 16;
+    let tight_parsed = parse_sheet(valued_xml, &[], &styles, &theme, false, &mut tight_budget);
+    assert_eq!(tight_parsed.cells.len(), 1);
+    assert_eq!(tight_parsed.cells[0].style_idx, None);
+    assert!(tight_parsed.cell_styles.is_empty());
+    assert_eq!(tight_parsed.style_limit_losses, 1);
+}
