@@ -420,3 +420,131 @@ fn streaming_rejects_excessive_eocd_entries_and_formula_attr_entity_bombs() {
         "got: {err}"
     );
 }
+
+#[test]
+fn streaming_eocd_ignores_forged_signature_in_zip_comment() {
+    // Real EOCD declaring 100,000 entries (via ZIP64 EOCD) followed by a ZIP
+    // archive comment that embeds a forged `PK\x05\x06` signature claiming 1
+    // entry. The EOCD scanner must match `pos + 22 + comment_len == len` and
+    // still find the real EOCD, rejecting > 65,536 entries.
+    let mut forged_comment = vec![0u8; 22];
+    forged_comment[0..4].copy_from_slice(&[0x50, 0x4B, 0x05, 0x06]);
+    forged_comment[10..12].copy_from_slice(&1u16.to_le_bytes());
+    // Set forged comment_len = 5 (does not reach EOF) so it fails the length check.
+    forged_comment[20..22].copy_from_slice(&5u16.to_le_bytes());
+    forged_comment.push(0xAA); // extra byte so forged pos + 22 + 5 != end
+
+    let comment_len = forged_comment.len() as u16;
+    let mut z64_zip = vec![0u8; 56 + 20 + 22];
+    z64_zip[0..4].copy_from_slice(&[0x50, 0x4B, 0x06, 0x06]);
+    z64_zip[32..40].copy_from_slice(&100_000u64.to_le_bytes());
+    z64_zip[56..60].copy_from_slice(&[0x50, 0x4B, 0x06, 0x07]);
+    z64_zip[64..72].copy_from_slice(&0u64.to_le_bytes());
+    z64_zip[76..80].copy_from_slice(&[0x50, 0x4B, 0x05, 0x06]);
+    z64_zip[86..88].copy_from_slice(&0xFFFFu16.to_le_bytes());
+    z64_zip[96..98].copy_from_slice(&comment_len.to_le_bytes());
+    z64_zip.extend_from_slice(&forged_comment);
+
+    let err = WorkbookReader::from_bytes(&z64_zip)
+        .expect_err("real EOCD with >65,536 entries must not be masked by comment");
+    assert!(err.to_string().contains("too many entries"), "got: {err}");
+}
+
+#[test]
+fn streaming_budget_queries_and_into_inner() {
+    let mut wb = Workbook::new();
+    let s = wb.add_sheet("Budget");
+    for r in 0..50u32 {
+        s.write_number(r, 0, f64::from(r));
+        s.write_string(r, 1, format!("val-{r}"));
+    }
+    let bytes = wb.to_xlsx();
+    let limit = 1 << 20;
+    let mut reader = WorkbookReader::open_with_options(
+        std::io::Cursor::new(bytes.clone()),
+        &OpenOptions::new().max_inflated_bytes(limit),
+    )
+    .unwrap();
+
+    let after_open_used = reader.inflated_bytes_used();
+    let after_open_rem = reader.remaining_inflated_bytes();
+    assert!(after_open_used > 0);
+    assert_eq!(after_open_used + after_open_rem, limit);
+
+    let count = reader.worksheet_cells("Budget").unwrap().count();
+    assert_eq!(count, 100);
+
+    let after_sheet_used = reader.inflated_bytes_used();
+    let after_sheet_rem = reader.remaining_inflated_bytes();
+    assert!(after_sheet_used > after_open_used);
+    assert_eq!(after_sheet_used + after_sheet_rem, limit);
+
+    let cursor = reader.into_inner();
+    assert_eq!(cursor.into_inner(), bytes);
+}
+
+#[cfg(feature = "xlsb")]
+#[test]
+fn xlsb_streaming_handles_eintr_on_every_read() {
+    use std::io::{self, Cursor, Read, Seek, SeekFrom};
+
+    /// Reader wrapper that alternates `ErrorKind::Interrupted` with 1-byte
+    /// reads so every multi-byte BIFF12 varint exercises `EINTR` retry logic.
+    struct InterruptingReader<R> {
+        inner: R,
+        interrupt_next: bool,
+    }
+
+    impl<R: Read> Read for InterruptingReader<R> {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            if buf.is_empty() {
+                return Ok(0);
+            }
+            if self.interrupt_next {
+                self.interrupt_next = false;
+                return Err(io::Error::from(io::ErrorKind::Interrupted));
+            }
+            self.interrupt_next = true;
+            let cap = buf.len().min(1);
+            self.inner.read(&mut buf[..cap])
+        }
+    }
+
+    impl<R: Seek> Seek for InterruptingReader<R> {
+        fn seek(&mut self, pos: SeekFrom) -> io::Result<u64> {
+            self.inner.seek(pos)
+        }
+    }
+
+    let bytes = std::fs::read("tests/fixtures/xlsb/reader-basic.xlsb").unwrap();
+    let dom = Workbook::open(&bytes).unwrap();
+    let wrapped = InterruptingReader {
+        inner: Cursor::new(bytes),
+        interrupt_next: true,
+    };
+    let mut reader = WorkbookReader::open(wrapped).unwrap();
+
+    for (idx, dom_sheet) in dom.sheets.iter().enumerate() {
+        if !dom_sheet.is_worksheet {
+            continue;
+        }
+        let dom_cells: Vec<(u32, u16, Cell, String)> = dom_sheet
+            .display_cells()
+            .map(|dc| (dc.row, dc.col, dc.value.clone(), dc.formatted.to_owned()))
+            .collect();
+        let streamed: Vec<(u32, u16, Cell, String)> = reader
+            .worksheet_cells_at(idx)
+            .unwrap()
+            .map(|res| {
+                let cell = res.unwrap();
+                let display = cell.format_display().into_owned();
+                (cell.row(), cell.col(), cell.into_cell(), display)
+            })
+            .collect();
+        assert_eq!(
+            streamed, dom_cells,
+            "XLSB EINTR mismatch on {}",
+            dom_sheet.name
+        );
+    }
+}

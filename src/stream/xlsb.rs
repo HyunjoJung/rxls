@@ -305,21 +305,22 @@ impl<'a, R: Read + Seek> XlsbSheetCellsReader<'a, R> {
         let mut val: u32 = 0;
         let mut byte = [0u8; 1];
         for i in 0..max_bytes {
-            match self.reader.read(&mut byte) {
-                Ok(0) => {
-                    if i == 0 && eof_ok_on_first {
-                        return Ok(None);
-                    }
+            let n = loop {
+                match self.reader.read(&mut byte) {
+                    Ok(n) => break n,
+                    Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+                    Err(_) => return Err(self.map_io_err()),
+                }
+            };
+            if n == 0 {
+                if i == 0 && eof_ok_on_first {
                     return Ok(None);
                 }
-                Ok(_) => {
-                    val |= u32::from(byte[0] & 0x7F) << (7 * i);
-                    if byte[0] & 0x80 == 0 {
-                        return Ok(Some(val));
-                    }
-                }
-                Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
-                Err(_) => return Err(self.map_io_err()),
+                return Ok(None);
+            }
+            val |= u32::from(byte[0] & 0x7F) << (7 * i);
+            if byte[0] & 0x80 == 0 {
+                return Ok(Some(val));
             }
         }
         Ok(Some(val))
@@ -375,6 +376,8 @@ impl<'a, R: Read + Seek> XlsbSheetCellsReader<'a, R> {
 
     fn map_io_err(&mut self) -> Error {
         self.done = true;
+        self.pending_anchor = None;
+        self.queued_cell = None;
         if self.reader.get_ref().budget_exceeded() {
             Error::Zip("workbook inflated size limit exceeded")
         } else {

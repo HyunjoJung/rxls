@@ -390,6 +390,18 @@ impl<R: Read + Seek> WorkbookReader<R> {
     /// `max_inflated_bytes`, `max_sheets`, and duplicate worksheet part
     /// rejection before returning.
     ///
+    /// # Options scope
+    ///
+    /// - **Applied by `WorkbookReader`**: [`OpenOptions::max_inflated_bytes`]
+    ///   (cumulative ZIP inflation limit across metadata and streamed sheets)
+    ///   and [`OpenOptions::max_sheets`] (worksheet manifest cap).
+    /// - **DOM-only (ignored by `WorkbookReader`)**: [`OpenOptions::codepage`],
+    ///   [`OpenOptions::max_retained_bytes`], [`OpenOptions::max_style_bytes`],
+    ///   [`OpenOptions::max_image_bytes`], and [`OpenOptions::sheet_names`]
+    ///   (streaming readers do not retain cells/styles/images in memory and
+    ///   select worksheets explicitly via [`Self::worksheet_cells`] or
+    ///   [`Self::worksheet_cells_at`]).
+    ///
     /// # Errors
     ///
     /// Returns a typed [`Error`] for malformed, encrypted, unsupported, or
@@ -454,6 +466,30 @@ impl<R: Read + Seek> WorkbookReader<R> {
     #[must_use]
     pub fn sheet_metadata(&self) -> &[SheetMetadata] {
         &self.sheets
+    }
+
+    /// Return the cumulative number of ZIP-inflated bytes consumed so far
+    /// across workbook metadata and streamed worksheet reads.
+    ///
+    /// Callers processing multiple spreadsheets under a shared budget can pass
+    /// the remaining allowance into the next workbook's
+    /// [`OpenOptions::max_inflated_bytes`].
+    #[must_use]
+    pub fn inflated_bytes_used(&self) -> u64 {
+        self.inflate_budget.used()
+    }
+
+    /// Return the remaining ZIP inflated-byte allowance for this reader before
+    /// [`OpenOptions::max_inflated_bytes`] is exhausted.
+    #[must_use]
+    pub fn remaining_inflated_bytes(&self) -> u64 {
+        self.inflate_budget.remaining()
+    }
+
+    /// Consume this reader and return the underlying seekable reader `R`.
+    #[must_use]
+    pub fn into_inner(self) -> R {
+        self.zip.into_inner()
     }
 
     /// Open a streaming cell reader for the first sheet matching `name`.
@@ -562,6 +598,16 @@ enum SheetCellsReaderInner<'a, R: Read + Seek> {
 /// Constant-memory streaming cell iterator over one `.xlsx` or `.xlsb`
 /// worksheet, created by [`WorkbookReader::worksheet_cells`] or
 /// [`WorkbookReader::worksheet_cells_at`].
+///
+/// # Early termination and ZIP CRC-32 verification
+///
+/// For `.xlsx` worksheets, streaming stops immediately once `</sheetData>` is
+/// reached (so trailing XML metadata is never inflated), and callers may also
+/// drop the reader early (for example after reading the first `N` rows).
+/// Because `zip` verifies an entry's CRC-32 only when the entry reaches EOF,
+/// trailing CRC-32 mismatches past `</sheetData>` or past an early caller stop
+/// are not observed. Use [`crate::Workbook::open`] when full-entry CRC-32
+/// verification of every worksheet part is required.
 pub struct SheetCellsReader<'a, R: Read + Seek> {
     inner: SheetCellsReaderInner<'a, R>,
 }

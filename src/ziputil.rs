@@ -17,6 +17,26 @@ pub(crate) fn check_zip_entry_budget(bytes: &[u8], max_entries: usize) -> Result
     Ok(())
 }
 
+/// Locate the real ZIP EOCD record inside a tail window by scanning backwards
+/// and requiring `pos + 22 + comment_len == window.len()`, so a forged
+/// `PK\x05\x06` inside the archive comment cannot mask the true EOCD.
+fn find_eocd_offset(window: &[u8]) -> Option<usize> {
+    const EOCD_SIG: [u8; 4] = [0x50, 0x4B, 0x05, 0x06];
+    const EOCD_MIN: usize = 22;
+    if window.len() < EOCD_MIN {
+        return None;
+    }
+    for pos in (0..=window.len() - EOCD_MIN).rev() {
+        if window[pos..pos + 4] == EOCD_SIG {
+            let comment_len = u16::from_le_bytes([window[pos + 20], window[pos + 21]]) as usize;
+            if pos + EOCD_MIN + comment_len == window.len() {
+                return Some(pos);
+            }
+        }
+    }
+    None
+}
+
 /// Pre-flight EOCD entry count check over any seekable reader without reading
 /// the entire ZIP payload into memory.
 #[cfg(feature = "xlsx")]
@@ -24,7 +44,6 @@ pub(crate) fn check_zip_entry_budget_reader<R: Read + Seek>(
     reader: &mut R,
     max_entries: usize,
 ) -> Result<()> {
-    const EOCD_SIG: [u8; 4] = [0x50, 0x4B, 0x05, 0x06];
     const EOCD_MIN: usize = 22;
     const MAX_COMMENT: usize = 65_535;
     const ZIP64_LOC_SIG: [u8; 4] = [0x50, 0x4B, 0x06, 0x07];
@@ -49,42 +68,40 @@ pub(crate) fn check_zip_entry_budget_reader<R: Read + Seek>(
         .map_err(|_| Error::Zip("not a valid spreadsheet ZIP container"))?;
 
     let mut count: Option<u64> = None;
-    if let Some(sig_pos) = window.windows(4).rposition(|w| w == EOCD_SIG) {
-        if sig_pos + EOCD_MIN <= window.len() {
-            let entries16 = u16::from_le_bytes([window[sig_pos + 10], window[sig_pos + 11]]) as u64;
-            if entries16 != 0xFFFF {
-                count = Some(entries16);
-            } else {
-                let eocd_abs = window_start + sig_pos as u64;
-                if eocd_abs >= ZIP64_LOC_LEN as u64 {
-                    let loc_abs = eocd_abs - ZIP64_LOC_LEN as u64;
-                    let mut loc = [0u8; ZIP64_LOC_LEN];
-                    let loc_ok = if loc_abs >= window_start {
-                        let rel = (loc_abs - window_start) as usize;
-                        window
-                            .get(rel..rel + ZIP64_LOC_LEN)
-                            .map(|slice| {
-                                loc.copy_from_slice(slice);
-                            })
-                            .is_some()
-                    } else {
-                        reader.seek(SeekFrom::Start(loc_abs)).is_ok()
-                            && reader.read_exact(&mut loc).is_ok()
-                    };
-                    if loc_ok && loc[0..4] == ZIP64_LOC_SIG {
-                        let zip64_off = u64::from_le_bytes([
-                            loc[8], loc[9], loc[10], loc[11], loc[12], loc[13], loc[14], loc[15],
-                        ]);
-                        if zip64_off.checked_add(56).is_some_and(|end| end <= len)
-                            && reader.seek(SeekFrom::Start(zip64_off)).is_ok()
-                        {
-                            let mut z64 = [0u8; 56];
-                            if reader.read_exact(&mut z64).is_ok() && z64[0..4] == ZIP64_EOCD_SIG {
-                                count = Some(u64::from_le_bytes([
-                                    z64[32], z64[33], z64[34], z64[35], z64[36], z64[37], z64[38],
-                                    z64[39],
-                                ]));
-                            }
+    if let Some(sig_pos) = find_eocd_offset(&window) {
+        let entries16 = u16::from_le_bytes([window[sig_pos + 10], window[sig_pos + 11]]) as u64;
+        if entries16 != 0xFFFF {
+            count = Some(entries16);
+        } else {
+            let eocd_abs = window_start + sig_pos as u64;
+            if eocd_abs >= ZIP64_LOC_LEN as u64 {
+                let loc_abs = eocd_abs - ZIP64_LOC_LEN as u64;
+                let mut loc = [0u8; ZIP64_LOC_LEN];
+                let loc_ok = if loc_abs >= window_start {
+                    let rel = (loc_abs - window_start) as usize;
+                    window
+                        .get(rel..rel + ZIP64_LOC_LEN)
+                        .map(|slice| {
+                            loc.copy_from_slice(slice);
+                        })
+                        .is_some()
+                } else {
+                    reader.seek(SeekFrom::Start(loc_abs)).is_ok()
+                        && reader.read_exact(&mut loc).is_ok()
+                };
+                if loc_ok && loc[0..4] == ZIP64_LOC_SIG {
+                    let zip64_off = u64::from_le_bytes([
+                        loc[8], loc[9], loc[10], loc[11], loc[12], loc[13], loc[14], loc[15],
+                    ]);
+                    if zip64_off.checked_add(56).is_some_and(|end| end <= len)
+                        && reader.seek(SeekFrom::Start(zip64_off)).is_ok()
+                    {
+                        let mut z64 = [0u8; 56];
+                        if reader.read_exact(&mut z64).is_ok() && z64[0..4] == ZIP64_EOCD_SIG {
+                            count = Some(u64::from_le_bytes([
+                                z64[32], z64[33], z64[34], z64[35], z64[36], z64[37], z64[38],
+                                z64[39],
+                            ]));
                         }
                     }
                 }
@@ -107,7 +124,6 @@ pub(crate) fn check_zip_entry_budget_reader<R: Read + Seek>(
 /// read the declared total entry count without allocating central-directory
 /// structures.
 pub(crate) fn eocd_entry_count(bytes: &[u8]) -> Option<u64> {
-    const EOCD_SIG: [u8; 4] = [0x50, 0x4B, 0x05, 0x06];
     const EOCD_MIN: usize = 22;
     if bytes.len() < EOCD_MIN {
         return None;
@@ -115,7 +131,7 @@ pub(crate) fn eocd_entry_count(bytes: &[u8]) -> Option<u64> {
     let max_comment = 65_535usize;
     let search_start = bytes.len().saturating_sub(EOCD_MIN + max_comment);
     let window = &bytes[search_start..];
-    let sig_pos = window.windows(4).rposition(|w| w == EOCD_SIG)?;
+    let sig_pos = find_eocd_offset(window)?;
     let eocd_off = search_start + sig_pos;
     if eocd_off + EOCD_MIN > bytes.len() {
         return None;
@@ -162,6 +178,8 @@ pub(crate) enum PartRead {
 
 /// Workbook-wide cumulative inflated-byte budget across all ZIP part reads.
 pub(crate) struct ZipInflateBudget {
+    #[cfg(feature = "xlsx")]
+    initial_limit: u64,
     remaining: u64,
     max_part: u64,
     failed_parts: Vec<usize>,
@@ -176,6 +194,8 @@ impl Default for ZipInflateBudget {
 impl ZipInflateBudget {
     pub(crate) fn with_limit(max_inflated_bytes: u64) -> Self {
         Self {
+            #[cfg(feature = "xlsx")]
+            initial_limit: max_inflated_bytes,
             remaining: max_inflated_bytes,
             max_part: part_inflate_limit(max_inflated_bytes),
             failed_parts: Vec::new(),
@@ -184,6 +204,16 @@ impl ZipInflateBudget {
 
     pub(crate) fn max_part(&self) -> u64 {
         self.max_part
+    }
+
+    #[cfg(feature = "xlsx")]
+    pub(crate) fn used(&self) -> u64 {
+        self.initial_limit.saturating_sub(self.remaining)
+    }
+
+    #[cfg(feature = "xlsx")]
+    pub(crate) fn remaining(&self) -> u64 {
+        self.remaining
     }
 
     pub(crate) fn is_failed(&self, idx: usize) -> bool {
