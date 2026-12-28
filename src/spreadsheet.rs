@@ -3,6 +3,7 @@
 use quick_xml::events::Event;
 use quick_xml::Reader;
 
+use crate::a1_range::{MAX_XLSX_COL, MAX_XLSX_ROW};
 use crate::xmltree::{NodeId, XmlTree};
 use crate::{package::Package, Error, Result, Workbook};
 
@@ -14,8 +15,6 @@ mod sheet_layout;
 mod sheet_lifecycle;
 mod worksheet_features;
 
-const MAX_XLSX_ROW: u32 = 1_048_575;
-const MAX_XLSX_COL: u16 = 16_383;
 /// Canonical package-relative path of the calculation chain part, used to
 /// precisely match `PartName`/`Target` references rather than substring-match
 /// the whole element text (a sibling part such as `worksheets/precalcChained.xml`

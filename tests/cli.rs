@@ -309,6 +309,138 @@ fn cli_csv_output_limit_fails_without_partial_stdout() {
 }
 
 #[cfg(feature = "xlsx")]
+fn csv_output(bytes: &[u8], options: &[&str]) -> std::process::Output {
+    let path = std::env::temp_dir().join(format!(
+        "rxls_csv_selection_{}_{}.xlsx",
+        std::process::id(),
+        std::thread::current().name().unwrap_or("test")
+    ));
+    std::fs::write(&path, bytes).expect("write CSV selection fixture");
+    let output = Command::new(rxls_bin())
+        .arg("csv")
+        .arg(&path)
+        .args(options)
+        .output()
+        .expect("run rxls csv");
+    let _ = std::fs::remove_file(path);
+    output
+}
+
+#[cfg(feature = "xlsx")]
+#[test]
+fn cli_csv_named_range_keeps_blanks_and_counts_every_byte() {
+    let expected = "\u{feff};;;\r\n;\"a;\"\"é\";;\"'=1+1\"\r\n;;;\r\n\"x\ny\";;;\r\n;;;\r\n";
+    for data_first in [true, false] {
+        let mut workbook = Workbook::new();
+        if !data_first {
+            workbook.add_sheet("Other").write(3, 2, "wrong sheet");
+        }
+        let sheet = workbook.add_sheet("Monthly data");
+        sheet.write(0, 1, "title");
+        sheet.write(2, 0, "left");
+        sheet.write(3, 2, "a;\"é");
+        sheet.write(3, 4, "=1+1");
+        sheet.write(4, 5, "right");
+        sheet.write(5, 1, "x\ny");
+        sheet.write(7, 3, "notes");
+        if data_first {
+            workbook.add_sheet("Other").write(3, 2, "wrong sheet");
+        }
+
+        let bytes = workbook.to_xlsx();
+        let export = |limit: usize| {
+            csv_output(
+                &bytes,
+                &[
+                    "--sheet-name",
+                    "Monthly data",
+                    "--range",
+                    "B3:E7",
+                    "--delimiter",
+                    ";",
+                    "--newline",
+                    "crlf",
+                    "--bom",
+                    "--formula-injection",
+                    "escape",
+                    "--max-output-bytes",
+                    &limit.to_string(),
+                ],
+            )
+        };
+        let output = export(expected.len());
+        assert!(output.status.success(), "{output:?}");
+        assert_eq!(output.stdout, expected.as_bytes());
+        assert!(output.stderr.is_empty());
+
+        let short = export(expected.len() - 1);
+        assert_eq!(short.status.code(), Some(65));
+        assert!(short.stdout.is_empty());
+        assert!(String::from_utf8_lossy(&short.stderr).contains("byte limit"));
+
+        let index = if data_first { "0" } else { "1" };
+        let by_index = csv_output(&bytes, &["--sheet", index]);
+        let by_name = csv_output(&bytes, &["--sheet-name", "Monthly data"]);
+        assert!(by_index.status.success() && by_name.status.success());
+        assert_eq!(by_name.stdout, by_index.stdout);
+        let single = csv_output(&bytes, &["--sheet", index, "--range", "$e$4"]);
+        assert_eq!(single.stdout, b"=1+1\n");
+    }
+}
+
+#[cfg(feature = "xlsx")]
+#[test]
+fn cli_csv_empty_range_preserves_records_and_enforces_bounds() {
+    let mut workbook = Workbook::new();
+    workbook.add_sheet("Data").write(0, 0, "outside");
+    let bytes = workbook.to_xlsx();
+    let blank = csv_output(
+        &bytes,
+        &["--range", "XFD1048576", "--max-output-bytes", "1"],
+    );
+    assert!(blank.status.success(), "{blank:?}");
+    assert_eq!(blank.stdout, b"\n");
+    let rows = csv_output(&bytes, &["--range", "B2:C3", "--delimiter", "·"]);
+    assert_eq!(rows.stdout, "·\n·\n".as_bytes());
+    for (selection, limit) in [("B2", "0"), ("B2:C3", "3"), ("A1:XFD1048576", "16")] {
+        let output = csv_output(&bytes, &["--range", selection, "--max-output-bytes", limit]);
+        assert_eq!(output.status.code(), Some(65), "{selection}");
+        assert!(output.stdout.is_empty());
+    }
+}
+
+#[cfg(feature = "xlsx")]
+#[test]
+fn cli_csv_rejects_invalid_selection_without_output() {
+    let bytes = workbook_with_chart_sheet();
+    for range in [
+        "A0", "B1:A2", "A2:A1", "A1:", "A1:XFE2", "A1048577", "A1,C3", "A1:B2:C3",
+    ] {
+        let output = csv_output(&bytes, &["--range", range]);
+        assert_eq!(output.status.code(), Some(64), "{range}");
+        assert!(output.stdout.is_empty());
+        assert!(String::from_utf8_lossy(&output.stderr).contains("--range"));
+    }
+    for args in [
+        &["--sheet-name", "Data", "--sheet", "0"][..],
+        &["--sheet", "0", "--sheet-name", "Data"],
+        &["--range", "A1", "--range", "B2"],
+        &["--sheet-name"],
+        &["--range"],
+    ] {
+        let output = csv_output(&bytes, args);
+        assert_eq!(output.status.code(), Some(64), "{args:?}");
+        assert!(output.stdout.is_empty());
+    }
+    for (name, reason) in [("data", "unknown"), ("Chart", "not a worksheet")] {
+        let output = csv_output(&bytes, &["--sheet-name", name]);
+        assert_eq!(output.status.code(), Some(65), "{name}");
+        assert!(output.stdout.is_empty());
+        assert!(String::from_utf8_lossy(&output.stderr).contains(reason));
+    }
+}
+
+#[cfg(feature = "xlsx")]
 #[test]
 fn cli_formula_reports_bounded_formula_cells() {
     let mut workbook = Workbook::new();
@@ -932,8 +1064,7 @@ fn cli_inspect_output_reports_readback_metadata_counts() {
 }
 
 #[cfg(feature = "xlsx")]
-#[test]
-fn cli_inspect_output_reports_bounded_semantic_difference_rows() {
+fn workbook_with_chart_sheet() -> Vec<u8> {
     use std::io::Write;
     use zip::write::SimpleFileOptions;
 
@@ -958,8 +1089,13 @@ fn cli_inspect_output_reports_bounded_semantic_difference_rows() {
         zip.start_file(name, options).expect("start fixture part");
         zip.write_all(body.as_bytes()).expect("write fixture part");
     }
-    let bytes = zip.finish().expect("finish fixture").into_inner();
+    zip.finish().expect("finish fixture").into_inner()
+}
 
+#[cfg(feature = "xlsx")]
+#[test]
+fn cli_inspect_output_reports_bounded_semantic_difference_rows() {
+    let bytes = workbook_with_chart_sheet();
     let path = std::env::temp_dir().join(format!(
         "rxls_cli_inspect_output_semantic_difference_{}_{}.xlsx",
         std::process::id(),
