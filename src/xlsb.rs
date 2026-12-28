@@ -18,24 +18,26 @@ mod workbook;
 
 #[cfg(test)]
 use cell::decode_cell;
-use cell::{
-    apply_brt_formula_definition_indexed, decode_cell_bounded, parse_brt_formula_definition,
+use cell::{apply_brt_formula_definition_indexed, decode_cell_bounded};
+pub(crate) use cell::{
+    decompile_brt_formula_source, parse_brt_formula_definition, parse_brt_parsed_formula,
 };
 use drawing::read_sheet_drawings_bounded;
 #[cfg(test)]
 use drawing::{
     drawing_relationship_target, parse_xlsb_drawing_refs, read_sheet_drawings, XlsbDrawingKind,
 };
-use style::{add_style_loss, parse_styles, parse_xlsb_theme, Styles, XlsbTheme};
+use style::{add_style_loss, parse_xlsb_theme, Styles};
 #[cfg(test)]
 use style::{built_in_xlsb_num_fmt, verified_xlsb_collection_count};
-use workbook::{apply_xlsb_sheet_builtin_names, nullable_wide, parse_workbook_bounded};
+pub(crate) use style::{parse_styles, XlsbTheme};
+pub(crate) use workbook::parse_workbook_bounded;
+use workbook::{apply_xlsb_sheet_builtin_names, nullable_wide};
 #[cfg(test)]
 use workbook::{parse_brt_extern_sheets, parse_workbook};
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
-#[cfg(test)]
-use std::io::Read;
+use std::io::{Read, Seek};
 
 use crate::error::{Error, Result};
 use crate::model::{
@@ -54,18 +56,18 @@ struct SharedString {
 }
 
 // BIFF12 record type ids ([MS-XLSB] 2.4).
-const BRT_ROW_HDR: u32 = 0;
+pub(crate) const BRT_ROW_HDR: u32 = 0;
 const BRT_CELL_BLANK: u32 = 1;
-const BRT_CELL_RK: u32 = 2;
-const BRT_CELL_ERROR: u32 = 3;
-const BRT_CELL_BOOL: u32 = 4;
-const BRT_CELL_REAL: u32 = 5;
-const BRT_CELL_ST: u32 = 6;
-const BRT_CELL_ISST: u32 = 7;
-const BRT_FMLA_STRING: u32 = 8;
-const BRT_FMLA_NUM: u32 = 9;
-const BRT_FMLA_BOOL: u32 = 10;
-const BRT_FMLA_ERROR: u32 = 11;
+pub(crate) const BRT_CELL_RK: u32 = 2;
+pub(crate) const BRT_CELL_ERROR: u32 = 3;
+pub(crate) const BRT_CELL_BOOL: u32 = 4;
+pub(crate) const BRT_CELL_REAL: u32 = 5;
+pub(crate) const BRT_CELL_ST: u32 = 6;
+pub(crate) const BRT_CELL_ISST: u32 = 7;
+pub(crate) const BRT_FMLA_STRING: u32 = 8;
+pub(crate) const BRT_FMLA_NUM: u32 = 9;
+pub(crate) const BRT_FMLA_BOOL: u32 = 10;
+pub(crate) const BRT_FMLA_ERROR: u32 = 11;
 const BRT_SST_ITEM: u32 = 19;
 const BRT_NAME: u32 = 39;
 const BRT_SUP_BOOK_SRC: u32 = 355;
@@ -75,8 +77,8 @@ const BRT_BEGIN_SUP_BOOK: u32 = 360;
 const BRT_SUP_NAME_START: u32 = 577;
 const BRT_END_SUP_BOOK: u32 = 588;
 const BRT_SUP_ADDIN: u32 = 667;
-const BRT_ARR_FMLA: u32 = 0x01AA;
-const BRT_SHR_FMLA: u32 = 0x01AB;
+pub(crate) const BRT_ARR_FMLA: u32 = 0x01AA;
+pub(crate) const BRT_SHR_FMLA: u32 = 0x01AB;
 const BRT_EXTERN_SHEET: u32 = 0x016A;
 const BRT_AC_BEGIN: u32 = 37;
 const BRT_AC_END: u32 = 38;
@@ -131,14 +133,14 @@ const BRT_BEGIN_FONTS: u32 = 0x0263;
 const BRT_END_FONTS: u32 = 0x0264;
 const MAX_DVAL_RANGES: usize = 8192;
 const MAX_TABLE_COLUMNS: usize = 16_384;
-const MAX_XLSB_COL_INDEX: u32 = 16_383;
-const MAX_XLSB_ROW_INDEX: u32 = 1_048_575;
+pub(crate) const MAX_XLSB_COL_INDEX: u32 = 16_383;
+pub(crate) const MAX_XLSB_ROW_INDEX: u32 = 1_048_575;
 const MAX_XLSB_ROW_HEIGHT_TWIPS: u16 = 8_192;
 const XLSB_APPLICATION_DEFAULT_COL_WIDTH_256: u32 = 8 * 256 + 128;
 const MAX_XLSB_SUPPORTING_LINKS: usize = 4_096;
 const MAX_XLSB_EXTERNAL_NAMES: usize = 65_536;
 const MAX_XLSB_EXTERNAL_NAME_BYTES: usize = 16 << 20;
-const MAX_XLSB_FORMULA_DEFS: usize = 65_536;
+pub(crate) const MAX_XLSB_FORMULA_DEFS: usize = 65_536;
 const MAX_XLSB_STYLE_RECORDS: usize = 65_536;
 // [MS-XLSB] §2.4.89 caps BrtBeginFonts.cfonts at 0xFFD3.
 const MAX_XLSB_FONT_RECORDS: usize = 0xFFD3;
@@ -198,7 +200,7 @@ impl<'a> RecReader<'a> {
 fn u16le(b: &[u8], o: usize) -> Option<u16> {
     b.get(o..o + 2).map(|s| u16::from_le_bytes([s[0], s[1]]))
 }
-fn u32le(b: &[u8], o: usize) -> Option<u32> {
+pub(crate) fn u32le(b: &[u8], o: usize) -> Option<u32> {
     b.get(o..o + 4)
         .map(|s| u32::from_le_bytes([s[0], s[1], s[2], s[3]]))
 }
@@ -214,7 +216,7 @@ fn f64le(b: &[u8], o: usize) -> Option<f64> {
 
 /// An `XLWideString`: `cch: u32` then `cch` UTF-16LE code units. Returns the
 /// string and the byte length consumed.
-fn wide_string(b: &[u8], o: usize) -> Option<(String, usize)> {
+pub(crate) fn wide_string(b: &[u8], o: usize) -> Option<(String, usize)> {
     let cch = u32le(b, o)? as usize;
     let bytes = cch.checked_mul(2)?;
     let chars = b.get(o + 4..o + 4 + bytes)?;
@@ -248,8 +250,8 @@ fn part(zip: &mut zip::ZipArchive<std::io::Cursor<&[u8]>>, name: &str) -> Option
     Some(v)
 }
 
-fn part_with_budget(
-    zip: &mut zip::ZipArchive<std::io::Cursor<&[u8]>>,
+pub(crate) fn part_with_budget<R: Read + Seek>(
+    zip: &mut zip::ZipArchive<R>,
     name: &str,
     inflate_budget: &mut crate::ziputil::ZipInflateBudget,
 ) -> Option<Vec<u8>> {
@@ -258,7 +260,10 @@ fn part_with_budget(
     inflate_budget.read_bytes(zip, idx, max_part)
 }
 
-fn part_index(zip: &mut zip::ZipArchive<std::io::Cursor<&[u8]>>, name: &str) -> Option<usize> {
+pub(crate) fn part_index<R: Read + Seek>(
+    zip: &mut zip::ZipArchive<R>,
+    name: &str,
+) -> Option<usize> {
     if name.is_ascii() {
         if let Some(idx) = zip.index_for_name(name) {
             return Some(idx);
@@ -277,7 +282,7 @@ fn part_index(zip: &mut zip::ZipArchive<std::io::Cursor<&[u8]>>, name: &str) -> 
     }
     let wanted = canonical_part_name(name);
     for idx in 0..zip.len() {
-        let Ok(file) = zip.by_index(idx) else {
+        let Ok(file) = zip.by_index_raw(idx) else {
             continue;
         };
         let name = crate::zipname::entry_name(file.name_raw(), file.flags().as_u16());
@@ -288,7 +293,7 @@ fn part_index(zip: &mut zip::ZipArchive<std::io::Cursor<&[u8]>>, name: &str) -> 
     None
 }
 
-fn canonical_part_name(name: &str) -> String {
+pub(crate) fn canonical_part_name(name: &str) -> String {
     name.replace('\\', "/").trim_start_matches('/').to_string()
 }
 
@@ -646,7 +651,7 @@ pub(crate) fn open_with_options(bytes: &[u8], options: &crate::OpenOptions) -> R
     })
 }
 
-fn xlsb_sheet_type(rid: &str, hs_state: u32, rel_type: Option<&str>) -> SheetType {
+pub(crate) fn xlsb_sheet_type(rid: &str, hs_state: u32, rel_type: Option<&str>) -> SheetType {
     if rid.is_empty() && hs_state == 2 {
         return SheetType::Vba;
     }
@@ -692,8 +697,8 @@ fn normalize_part_target(base: &str, target: &str) -> String {
 /// sequence, not just external workbooks ([MS-XLSB] 2.5.173). Keeping empty
 /// slots for self/same-sheet/add-in links is therefore required for PtgNameX
 /// to select the `BrtSupBookSrc` relationship it actually references.
-fn load_external_defined_names(
-    zip: &mut zip::ZipArchive<std::io::Cursor<&[u8]>>,
+pub(crate) fn load_external_defined_names<R: Read + Seek>(
+    zip: &mut zip::ZipArchive<R>,
     workbook: &[u8],
     relationships: &[crate::xlsx::OoxmlRelationship],
     inflate_budget: &mut crate::ziputil::ZipInflateBudget,
@@ -796,6 +801,18 @@ fn parse_external_defined_names(b: &[u8]) -> Vec<String> {
         }
     }
     names
+}
+
+pub(crate) fn parse_shared_strings_plain(b: &[u8]) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut r = RecReader::new(b);
+    while let Some((rt, p)) = r.next() {
+        if rt == BRT_SST_ITEM {
+            let text = wide_string(p, 1).map(|(s, _)| s).unwrap_or_default();
+            out.push(text);
+        }
+    }
+    out
 }
 
 fn parse_shared_strings(b: &[u8]) -> Vec<SharedString> {
@@ -1039,15 +1056,15 @@ fn rich_string_text(b: &[u8]) -> Option<String> {
 }
 
 #[derive(Clone, Debug)]
-struct BrtFormulaDefinition {
-    anchor: (u32, u16),
-    range: (u32, u16, u32, u16),
-    rgce: Vec<u8>,
-    rgb_extra: Vec<u8>,
-    is_array: bool,
+pub(crate) struct BrtFormulaDefinition {
+    pub(crate) anchor: (u32, u16),
+    pub(crate) range: (u32, u16, u32, u16),
+    pub(crate) rgce: Vec<u8>,
+    pub(crate) rgb_extra: Vec<u8>,
+    pub(crate) is_array: bool,
 }
 
-type BrtFormulaDefinitions = HashMap<(u32, u16), BrtFormulaDefinition>;
+pub(crate) type BrtFormulaDefinitions = HashMap<(u32, u16), BrtFormulaDefinition>;
 
 #[cfg(test)]
 #[allow(clippy::too_many_arguments)]

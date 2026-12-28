@@ -1,3 +1,5 @@
+#[cfg(feature = "xlsx")]
+use std::io::{self, SeekFrom};
 use std::io::{Read, Seek};
 
 use crate::{Error, Result};
@@ -9,6 +11,92 @@ pub(crate) const MAX_ZIP_ENTRIES: usize = 65_536;
 pub(crate) fn check_zip_entry_budget(bytes: &[u8], max_entries: usize) -> Result<()> {
     if let Some(count) = eocd_entry_count(bytes) {
         if count > max_entries as u64 {
+            return Err(Error::Zip("ZIP package has too many entries"));
+        }
+    }
+    Ok(())
+}
+
+/// Pre-flight EOCD entry count check over any seekable reader without reading
+/// the entire ZIP payload into memory.
+#[cfg(feature = "xlsx")]
+pub(crate) fn check_zip_entry_budget_reader<R: Read + Seek>(
+    reader: &mut R,
+    max_entries: usize,
+) -> Result<()> {
+    const EOCD_SIG: [u8; 4] = [0x50, 0x4B, 0x05, 0x06];
+    const EOCD_MIN: usize = 22;
+    const MAX_COMMENT: usize = 65_535;
+    const ZIP64_LOC_SIG: [u8; 4] = [0x50, 0x4B, 0x06, 0x07];
+    const ZIP64_LOC_LEN: usize = 20;
+    const ZIP64_EOCD_SIG: [u8; 4] = [0x50, 0x4B, 0x06, 0x06];
+
+    let len = reader
+        .seek(SeekFrom::End(0))
+        .map_err(|_| Error::Zip("not a valid spreadsheet ZIP container"))?;
+    if len < EOCD_MIN as u64 {
+        let _ = reader.seek(SeekFrom::Start(0));
+        return Ok(());
+    }
+    let window_len = len.min((EOCD_MIN + MAX_COMMENT) as u64) as usize;
+    let window_start = len - window_len as u64;
+    reader
+        .seek(SeekFrom::Start(window_start))
+        .map_err(|_| Error::Zip("not a valid spreadsheet ZIP container"))?;
+    let mut window = vec![0u8; window_len];
+    reader
+        .read_exact(&mut window)
+        .map_err(|_| Error::Zip("not a valid spreadsheet ZIP container"))?;
+
+    let mut count: Option<u64> = None;
+    if let Some(sig_pos) = window.windows(4).rposition(|w| w == EOCD_SIG) {
+        if sig_pos + EOCD_MIN <= window.len() {
+            let entries16 = u16::from_le_bytes([window[sig_pos + 10], window[sig_pos + 11]]) as u64;
+            if entries16 != 0xFFFF {
+                count = Some(entries16);
+            } else {
+                let eocd_abs = window_start + sig_pos as u64;
+                if eocd_abs >= ZIP64_LOC_LEN as u64 {
+                    let loc_abs = eocd_abs - ZIP64_LOC_LEN as u64;
+                    let mut loc = [0u8; ZIP64_LOC_LEN];
+                    let loc_ok = if loc_abs >= window_start {
+                        let rel = (loc_abs - window_start) as usize;
+                        window
+                            .get(rel..rel + ZIP64_LOC_LEN)
+                            .map(|slice| {
+                                loc.copy_from_slice(slice);
+                            })
+                            .is_some()
+                    } else {
+                        reader.seek(SeekFrom::Start(loc_abs)).is_ok()
+                            && reader.read_exact(&mut loc).is_ok()
+                    };
+                    if loc_ok && loc[0..4] == ZIP64_LOC_SIG {
+                        let zip64_off = u64::from_le_bytes([
+                            loc[8], loc[9], loc[10], loc[11], loc[12], loc[13], loc[14], loc[15],
+                        ]);
+                        if zip64_off.checked_add(56).is_some_and(|end| end <= len)
+                            && reader.seek(SeekFrom::Start(zip64_off)).is_ok()
+                        {
+                            let mut z64 = [0u8; 56];
+                            if reader.read_exact(&mut z64).is_ok() && z64[0..4] == ZIP64_EOCD_SIG {
+                                count = Some(u64::from_le_bytes([
+                                    z64[32], z64[33], z64[34], z64[35], z64[36], z64[37], z64[38],
+                                    z64[39],
+                                ]));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    reader
+        .seek(SeekFrom::Start(0))
+        .map_err(|_| Error::Zip("not a valid spreadsheet ZIP container"))?;
+    if let Some(entries) = count {
+        if entries > max_entries as u64 {
             return Err(Error::Zip("ZIP package has too many entries"));
         }
     }
@@ -98,14 +186,41 @@ impl ZipInflateBudget {
         self.max_part
     }
 
-    fn is_failed(&self, idx: usize) -> bool {
+    pub(crate) fn is_failed(&self, idx: usize) -> bool {
         self.failed_parts.binary_search(&idx).is_ok()
     }
 
-    fn mark_failed(&mut self, idx: usize) {
+    pub(crate) fn mark_failed(&mut self, idx: usize) {
         if let Err(pos) = self.failed_parts.binary_search(&idx) {
             self.failed_parts.insert(pos, idx);
         }
+    }
+
+    /// Wrap a streaming ZIP entry reader so every inflated byte is charged
+    /// against both the per-entry cap and the cumulative workbook budget.
+    #[cfg(feature = "xlsx")]
+    pub(crate) fn wrap_stream<'a, R: Read>(
+        &'a mut self,
+        inner: R,
+        part_idx: usize,
+        declared_size: u64,
+    ) -> Result<BudgetedRead<'a, R>> {
+        if self.is_failed(part_idx) {
+            return Err(Error::Zip("ZIP package entry could not be inflated"));
+        }
+        let cap = self.max_part.min(self.remaining);
+        if declared_size > cap {
+            self.mark_failed(part_idx);
+            return Err(Error::Zip("workbook inflated size limit exceeded"));
+        }
+        let part_remaining = self.max_part;
+        Ok(BudgetedRead {
+            inner,
+            budget: self,
+            part_idx,
+            part_remaining,
+            exceeded: false,
+        })
     }
 
     pub(crate) fn read_bytes_raw<R: Read + Seek>(
@@ -172,6 +287,62 @@ impl ZipInflateBudget {
             Err(_) => {
                 self.mark_failed(idx);
                 None
+            }
+        }
+    }
+}
+
+/// Streaming `Read` adapter that charges every inflated byte against a shared
+/// [`ZipInflateBudget`] and per-part limit, including on partial or failing reads.
+#[cfg(feature = "xlsx")]
+pub(crate) struct BudgetedRead<'a, R: Read> {
+    inner: R,
+    budget: &'a mut ZipInflateBudget,
+    part_idx: usize,
+    part_remaining: u64,
+    exceeded: bool,
+}
+
+#[cfg(feature = "xlsx")]
+impl<R: Read> BudgetedRead<'_, R> {
+    pub(crate) fn budget_exceeded(&self) -> bool {
+        self.exceeded
+    }
+}
+
+#[cfg(feature = "xlsx")]
+impl<R: Read> Read for BudgetedRead<'_, R> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if buf.is_empty() {
+            return Ok(0);
+        }
+        let cap = self.part_remaining.min(self.budget.remaining);
+        if cap == 0 {
+            let mut probe = [0u8; 1];
+            match self.inner.read(&mut probe) {
+                Ok(0) => return Ok(0),
+                Ok(_) => {
+                    self.exceeded = true;
+                    self.budget.mark_failed(self.part_idx);
+                    return Err(io::Error::other("workbook inflated size limit exceeded"));
+                }
+                Err(err) => {
+                    self.budget.mark_failed(self.part_idx);
+                    return Err(err);
+                }
+            }
+        }
+        let limit = (buf.len() as u64).min(cap) as usize;
+        match self.inner.read(&mut buf[..limit]) {
+            Ok(n) => {
+                let n64 = n as u64;
+                self.part_remaining = self.part_remaining.saturating_sub(n64);
+                self.budget.remaining = self.budget.remaining.saturating_sub(n64);
+                Ok(n)
+            }
+            Err(err) => {
+                self.budget.mark_failed(self.part_idx);
+                Err(err)
             }
         }
     }

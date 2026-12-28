@@ -88,6 +88,8 @@ mod report;
 #[cfg(feature = "xlsx")]
 mod spreadsheet;
 mod sst;
+#[cfg(feature = "xlsx")]
+mod stream;
 pub mod wasm;
 #[cfg(feature = "xlsx")]
 mod write;
@@ -162,6 +164,8 @@ pub fn number_format_displays_datetime(value: f64, format_code: &str) -> bool {
 
 #[cfg(feature = "xlsx")]
 pub use spreadsheet::{EditCapability, EditReadOnlyReason, Spreadsheet};
+#[cfg(feature = "xlsx")]
+pub use stream::{SheetCellsReader, StreamCell, StreamValue, WorkbookReader};
 /// The error type returned by [`Workbook::to_xlsx_checked`].
 #[cfg(feature = "xlsx")]
 pub use write::WriteError;

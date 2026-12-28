@@ -34,7 +34,7 @@ pub(super) fn parse_workbook(
 }
 
 #[allow(clippy::type_complexity)]
-pub(super) fn parse_workbook_bounded(
+pub(crate) fn parse_workbook_bounded(
     b: &[u8],
     external_names: &[Vec<String>],
     wb_budget: &mut crate::limits::WorkbookBudget,
@@ -272,7 +272,7 @@ enum SheetBuiltinKind {
     FilterDatabase,
 }
 
-pub(super) struct SheetBuiltinName {
+pub(crate) struct SheetBuiltinName {
     pub(super) sheet_index: usize,
     kind: SheetBuiltinKind,
     ranges: Vec<SheetRange>,

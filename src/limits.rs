@@ -66,7 +66,7 @@ pub(crate) const MAX_RICH_RUNS_PER_CELL: usize = 4_096;
 
 /// Maximum UTF-8 bytes accumulated for one streaming cell or comment text
 /// (comfortably above Excel's 32,767-char limit and real-world 1 MiB fixtures).
-#[cfg(feature = "ods")]
+#[cfg(any(feature = "xlsx", feature = "ods"))]
 pub(crate) const MAX_CELL_TEXT_BYTES: usize = 2 << 20;
 
 /// Workbook-wide retained hyperlink entries.
