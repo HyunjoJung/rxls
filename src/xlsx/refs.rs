@@ -7,19 +7,20 @@ pub(super) fn parse_ref(r: &str) -> Option<(u32, u16)> {
     let mut row: u32 = 0;
     let mut seen_col = false;
     let mut seen_row = false;
-    for c in r.chars() {
-        if c.is_ascii_alphabetic() {
+    for &b in r.as_bytes() {
+        if b.is_ascii_alphabetic() {
             if seen_row {
                 return None;
             }
             // Checked arithmetic keeps hostile references within the crate's
             // panic-free contract.
+            let upper = b & !0x20;
             col = col
                 .checked_mul(26)?
-                .checked_add(c.to_ascii_uppercase() as u32 - 'A' as u32 + 1)?;
+                .checked_add(u32::from(upper - b'A') + 1)?;
             seen_col = true;
-        } else if c.is_ascii_digit() {
-            row = row.checked_mul(10)?.checked_add(c as u32 - '0' as u32)?;
+        } else if b.is_ascii_digit() {
+            row = row.checked_mul(10)?.checked_add(u32::from(b - b'0'))?;
             seen_row = true;
         }
     }

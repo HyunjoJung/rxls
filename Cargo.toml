@@ -141,7 +141,8 @@ thiserror = "2.0"
 # .xlsx (OOXML) support — on by default; disable for the dependency-light
 # .xls-only build (`default-features = false`).
 # Stay on the reviewed ZIP patch line for fresh Rust 1.88 consumers.
-zip = { version = "~9.7.3", default-features = false, features = ["deflate"], optional = true }
+# Select flate2/zlib-rs directly so the unused zopfli encoder stays out of builds and WASM.
+zip = { version = "~9.7.3", default-features = false, features = ["deflate-flate2-zlib-rs"], optional = true }
 quick-xml = { version = "0.43", optional = true }
 # Raw package preservation requires byte events; quick-xml 0.43 decodes every
 # event as UTF-8. Keep this exact compatibility dependency isolated to XmlTree

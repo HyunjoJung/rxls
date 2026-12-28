@@ -169,7 +169,7 @@ pub use write::WriteError;
 // readers. The `.xls` reader (`xls.rs`) imports it from `model` directly, so
 // this root re-export only exists for the optional readers.
 #[cfg(any(feature = "xlsx", feature = "ods"))]
-pub(crate) use model::CellEntry;
+pub(crate) use model::{CellEntry, CellText};
 
 /// Upper bound on total accumulated cell-text bytes per workbook. Caps
 /// shared-string reference amplification — a small file that references one
@@ -303,15 +303,69 @@ pub(crate) fn rk_to_f64(rk: u32) -> f64 {
     }
 }
 
+#[inline]
+fn format_i64_into(out: &mut String, v: i64) {
+    let neg = v < 0;
+    let mut u = v.unsigned_abs();
+    let mut buf = [0u8; 24];
+    let mut idx = buf.len();
+    if u == 0 {
+        idx -= 1;
+        buf[idx] = b'0';
+    } else {
+        while u > 0 {
+            idx -= 1;
+            buf[idx] = b'0' + (u % 10) as u8;
+            u /= 10;
+        }
+        if neg {
+            idx -= 1;
+            buf[idx] = b'-';
+        }
+    }
+    if let Ok(s) = std::str::from_utf8(&buf[idx..]) {
+        out.push_str(s);
+    }
+}
+
+/// Append a formatted plain numeric cell value to `out` without an intermediate
+/// heap allocation for whole integers.
+pub(crate) fn push_formatted_number(out: &mut String, f: f64) {
+    if f == 0.0 {
+        out.push('0');
+    } else if f.is_finite() && f.fract() == 0.0 && f >= (i64::MIN as f64) && f < (i64::MAX as f64) {
+        format_i64_into(out, f as i64);
+    } else if f.is_finite() && f.fract() == 0.0 && f.abs() <= i64::MAX as f64 {
+        use std::fmt::Write;
+        let _ = write!(out, "{f:.0}");
+    } else {
+        let text = format!("{f:?}");
+        if !text.as_bytes().contains(&b'e') {
+            out.push_str(&text);
+        } else {
+            out.push_str(&normalize_scientific_exponent(&text));
+        }
+    }
+}
+
 /// Render a numeric cell value the way search indexing expects: whole numbers
 /// without a trailing `.0`. Shared with the `ptg` formula decompiler.
 pub(crate) fn format_number(f: f64) -> String {
     if f == 0.0 {
         "0".to_string()
+    } else if f.is_finite() && f.fract() == 0.0 && f >= (i64::MIN as f64) && f < (i64::MAX as f64) {
+        let mut out = String::new();
+        format_i64_into(&mut out, f as i64);
+        out
     } else if f.is_finite() && f.fract() == 0.0 && f.abs() <= i64::MAX as f64 {
         format!("{f:.0}")
     } else {
-        normalize_scientific_exponent(&format!("{f:?}"))
+        let text = format!("{f:?}");
+        if !text.as_bytes().contains(&b'e') {
+            text
+        } else {
+            normalize_scientific_exponent(&text)
+        }
     }
 }
 
@@ -369,6 +423,39 @@ mod tests {
     fn format_number_keeps_signed_zero_normalized() {
         assert_eq!(super::format_number(0.0), "0");
         assert_eq!(super::format_number(-0.0), "0");
+    }
+
+    #[test]
+    fn format_number_and_push_agree_across_integer_boundaries() {
+        let cases = [
+            0.0,
+            -0.0,
+            1.0,
+            -1.0,
+            42.0,
+            -42.0,
+            9_007_199_254_740_992.0,
+            -9_007_199_254_740_992.0,
+            i64::MIN as f64,
+            i64::MAX as f64,
+            4.234,
+            -8.2345,
+            1.23456789e-5,
+            1.0e20,
+        ];
+        for f in cases {
+            let expected = if f == 0.0 {
+                "0".to_string()
+            } else if f.is_finite() && f.fract() == 0.0 && f.abs() <= i64::MAX as f64 {
+                format!("{f:.0}")
+            } else {
+                super::normalize_scientific_exponent(&format!("{f:?}"))
+            };
+            assert_eq!(super::format_number(f), expected, "format_number({f:?})");
+            let mut pushed = String::new();
+            super::push_formatted_number(&mut pushed, f);
+            assert_eq!(pushed, expected, "push_formatted_number({f:?})");
+        }
     }
 
     #[test]

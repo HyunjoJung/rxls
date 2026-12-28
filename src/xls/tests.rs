@@ -1310,11 +1310,18 @@ fn rstring_cell_is_decoded_like_label() {
     let formats = Formats::default();
     let styles = XlsStyles::default();
     let mut style_budget = MAX_XLS_RETAINED_STYLE_BYTES;
+    let mut cell_styles = Vec::new();
+    let mut style_remap = Vec::new();
+    let mut style_sink = super::XlsStyleSink {
+        cell_styles: &mut cell_styles,
+        remap: &mut style_remap,
+    };
     decode_string_cell(
         RSTRING,
         &[&data],
         0,
         &mut cells,
+        &mut style_sink,
         &mut rich,
         &mut lf,
         ctx8(),
@@ -1325,7 +1332,7 @@ fn rstring_cell_is_decoded_like_label() {
     );
     assert_eq!(cells.len(), 1);
     assert_eq!(cells[0].value, Cell::Text("Hi".to_string()));
-    assert_eq!(cells[0].text, "Hi");
+    assert_eq!(cells[0].text.to_string_for(&cells[0].value), "Hi");
     assert_eq!(
         rich[&(0, 0)]
             .iter()
@@ -1808,7 +1815,7 @@ fn xls_formula_record_type_0406_uses_formula_decoder() {
     );
 
     assert_eq!(cells.len(), 1);
-    assert_eq!(cells[0].text, "3");
+    assert_eq!(cells[0].text.to_string_for(&cells[0].value), "3");
     match &cells[0].value {
         Cell::Formula { formula, cached } => {
             assert_eq!(formula, "SUM($A$1:$A$2)");
@@ -2189,8 +2196,8 @@ fn late_formula_definition_growth_is_charged_and_atomic() {
             row: 0,
             col: 0,
             value,
-            text: "cached".to_string(),
-            style: None,
+            text: crate::model::CellText::Explicit("cached".to_string()),
+            style_idx: None,
             xlsx_font_size_pt: None,
             hyperlink: None,
         }
@@ -2322,7 +2329,7 @@ fn repeated_hidden_labelsst_clones_exhaust_the_retained_cell_budget() {
     }
 
     assert_eq!(cells.len(), 1);
-    assert_eq!(cells[0].text, "");
+    assert_eq!(cells[0].text.to_string_for(&cells[0].value), "");
     assert_eq!(cells[0].value, Cell::Text(sst[0].clone()));
     assert_eq!(budget, 0);
 }

@@ -385,8 +385,8 @@ mod tests {
             row,
             col,
             value,
-            text: String::new(),
-            style: None,
+            text: crate::CellText::Explicit(String::new()),
+            style_idx: None,
             xlsx_font_size_pt: None,
             hyperlink: None,
         }

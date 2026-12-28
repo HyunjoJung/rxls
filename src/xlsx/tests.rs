@@ -614,9 +614,16 @@ fn implicit_cell_positions() {
     .cells;
     let got: Vec<_> = cells
         .iter()
-        .map(|c| (c.row, c.col, c.text.as_str()))
+        .map(|c| (c.row, c.col, c.text.to_string_for(&c.value)))
         .collect();
-    assert_eq!(got, vec![(0, 0, "A"), (0, 1, "B"), (1, 0, "C")]);
+    assert_eq!(
+        got,
+        vec![
+            (0, 0, "A".to_string()),
+            (0, 1, "B".to_string()),
+            (1, 0, "C".to_string())
+        ]
+    );
 }
 
 #[test]
@@ -638,9 +645,9 @@ fn mixed_explicit_and_implicit_positions() {
     .cells;
     let got: Vec<_> = cells
         .iter()
-        .map(|c| (c.row, c.col, c.text.as_str()))
+        .map(|c| (c.row, c.col, c.text.to_string_for(&c.value)))
         .collect();
-    assert_eq!(got, vec![(4, 2, "X"), (4, 3, "Y")]);
+    assert_eq!(got, vec![(4, 2, "X".to_string()), (4, 3, "Y".to_string())]);
 }
 
 #[test]
@@ -661,7 +668,7 @@ fn inline_string_with_cached_value_uses_inline_text_not_concatenation() {
 
     assert_eq!(cells.len(), 1);
     assert_eq!(cells[0].value, Cell::Text("1.".to_string()));
-    assert_eq!(cells[0].text, "1.");
+    assert_eq!(cells[0].text.to_string_for(&cells[0].value), "1.");
 }
 
 #[test]
@@ -744,8 +751,8 @@ fn empty_number_formats_retain_typed_values_under_a_structural_budget() {
     assert_eq!(cells.len(), 2);
     assert_eq!(cells[0].value, Cell::Number(0.0));
     assert_eq!(cells[1].value, Cell::Number(3.0));
-    assert_eq!(cells[0].text, "");
-    assert_eq!(cells[1].text, "");
+    assert_eq!(cells[0].text.to_string_for(&cells[0].value), "");
+    assert_eq!(cells[1].text.to_string_for(&cells[1].value), "");
 
     let one_cell_xml = r#"<worksheet><sheetData><row r="1"><c r="A1" s="1" t="n"><v>3</v></c></row></sheetData></worksheet>"#;
     let exact_cost = retained_cell_cost(&cells[1]);
@@ -834,10 +841,19 @@ fn custom_number_formats_are_applied_to_xlsx_display_text() {
         &mut budget,
     );
 
-    assert_eq!(parsed.cells[0].text, "₩1,234.50");
-    assert_eq!(parsed.cells[1].text, "2024년 3월 15일");
+    assert_eq!(
+        parsed.cells[0].text.to_string_for(&parsed.cells[0].value),
+        "₩1,234.50"
+    );
+    assert_eq!(
+        parsed.cells[1].text.to_string_for(&parsed.cells[1].value),
+        "2024년 3월 15일"
+    );
     assert!(matches!(parsed.cells[1].value, Cell::Date(45_366.0)));
-    assert_eq!(parsed.cells[2].text, "값: 한글");
+    assert_eq!(
+        parsed.cells[2].text.to_string_for(&parsed.cells[2].value),
+        "값: 한글"
+    );
 }
 
 /// Build a minimal `.xlsx` in memory and read it end-to-end.
@@ -1210,13 +1226,13 @@ fn worksheet_implicit_cell_columns_fail_closed_outside_the_ooxml_grid() {
         parsed
             .cells
             .iter()
-            .map(|cell| (cell.row, cell.col, cell.text.as_str()))
+            .map(|cell| (cell.row, cell.col, cell.text.to_string_for(&cell.value)))
             .collect::<Vec<_>>(),
         [
-            (0, MAX_XLSX_COLUMN_INDEX, "last"),
-            (0, 0, "resynced"),
-            (0, 1, "next"),
-            (0, 2, "resynced-again"),
+            (0, MAX_XLSX_COLUMN_INDEX, "last".to_string()),
+            (0, 0, "resynced".to_string()),
+            (0, 1, "next".to_string()),
+            (0, 2, "resynced-again".to_string()),
         ]
     );
 }
@@ -1248,7 +1264,7 @@ fn worksheet_outline_levels_are_bounded_to_the_ooxml_depth() {
 
 #[test]
 fn worksheet_rows_and_implicit_cells_fail_closed_outside_the_ooxml_grid() {
-    let xml = r#"<worksheet><sheetData>
+    let xml = r#"<worksheet><sheetFormatPr zeroHeight="1"/><sheetData>
             <row r="1048576" ht="18" hidden="1" outlineLevel="1" collapsed="1" s="1"><c t="inlineStr"><is><t>last</t></is></c></row>
             <row ht="19" outlineLevel="2" collapsed="1" s="1"><c r="A1" t="inlineStr"><is><t>invalid-explicit-cell</t></is></c><c t="inlineStr"><is><t>invalid-implicit-cell</t></is></c></row>
             <row ht="20"><c t="inlineStr"><is><t>still-invalid-implicit-row</t></is></c></row>
@@ -1273,9 +1289,12 @@ fn worksheet_rows_and_implicit_cells_fail_closed_outside_the_ooxml_grid() {
         parsed
             .cells
             .iter()
-            .map(|cell| (cell.row, cell.col, cell.text.as_str()))
+            .map(|cell| (cell.row, cell.col, cell.text.to_string_for(&cell.value)))
             .collect::<Vec<_>>(),
-        [(MAX_XLSX_ROW_INDEX, 0, "last"), (0, 0, "resynced"),]
+        [
+            (MAX_XLSX_ROW_INDEX, 0, "last".to_string()),
+            (0, 0, "resynced".to_string()),
+        ]
     );
     assert_eq!(
         parsed.row_heights.keys().copied().collect::<Vec<_>>(),
@@ -1338,6 +1357,48 @@ fn sheet_format_zero_height_retains_explicit_visible_row_exceptions() {
         [1, 4]
     );
     assert_eq!(parsed.hidden_rows.iter().copied().collect::<Vec<_>>(), [2]);
+}
+
+#[test]
+fn sheet_without_zero_height_skips_explicit_visible_row_tracking() {
+    let xml = r#"<worksheet><sheetFormatPr defaultRowHeight="15"/><sheetData><row r="1"/><row r="2" hidden="1"/><row r="3"/></sheetData></worksheet>"#;
+    let mut budget = crate::MAX_TEXT_BYTES;
+    let parsed = parse_sheet(
+        xml,
+        &[],
+        &Styles::default(),
+        &ThemeColors::default(),
+        false,
+        &mut budget,
+    );
+
+    assert!(!parsed.default_rows_hidden);
+    assert!(parsed.explicit_visible_rows.is_empty());
+    assert_eq!(parsed.hidden_rows.iter().copied().collect::<Vec<_>>(), [1]);
+}
+
+#[test]
+fn worksheet_general_ref_budget_stops_streaming_excessive_entities() {
+    // Emit MAX_XML_GENERAL_REFS + 1 entity references inside one inlineStr cell.
+    let entity_count = crate::MAX_XML_GENERAL_REFS + 1;
+    let mut xml = String::with_capacity(128 + entity_count * 5);
+    xml.push_str(r#"<worksheet><sheetData><row r="1"><c r="A1" t="inlineStr"><is><t>"#);
+    for _ in 0..entity_count {
+        xml.push_str("&amp;");
+    }
+    xml.push_str("</t></is></c></row></sheetData></worksheet>");
+    let mut budget = crate::MAX_TEXT_BYTES;
+    let parsed = parse_sheet(
+        &xml,
+        &[],
+        &Styles::default(),
+        &ThemeColors::default(),
+        false,
+        &mut budget,
+    );
+
+    assert!(parsed.cells.is_empty());
+    assert_eq!(budget, 0);
 }
 
 #[test]
@@ -3460,8 +3521,11 @@ fn duplicate_cells_clear_stale_coordinate_sidecars() {
 
     assert_eq!(parsed.cells.len(), 2);
     assert_eq!(
-        parsed.cells.last().map(|cell| cell.text.as_str()),
-        Some("last")
+        parsed
+            .cells
+            .last()
+            .map(|cell| cell.text.to_string_for(&cell.value)),
+        Some("last".to_string())
     );
     assert_eq!(
         parsed.cells.last().and_then(|cell| cell.xlsx_font_size_pt),
@@ -4596,8 +4660,11 @@ fn iso_date_cell_t_d_renders_datetime_and_time_only_values() {
     .cells;
 
     assert_eq!(cells.len(), 2);
-    assert_eq!(cells[0].text, "2021-01-01 10:10:10");
-    assert_eq!(cells[1].text, "10:10:10");
+    assert_eq!(
+        cells[0].text.to_string_for(&cells[0].value),
+        "2021-01-01 10:10:10"
+    );
+    assert_eq!(cells[1].text.to_string_for(&cells[1].value), "10:10:10");
 }
 
 #[test]
@@ -4630,7 +4697,7 @@ fn reads_merged_ranges_and_formula() {
         }
         other => panic!("expected a formula cell, got {other:?}"),
     }
-    assert_eq!(a1.text, "30"); // display text is the cached value
+    assert_eq!(a1.text.to_string_for(&a1.value), "30"); // display text is the cached value
 }
 
 #[test]
@@ -4756,4 +4823,37 @@ fn zero_print_title_rows_are_rejected_without_panicking() {
     assert_eq!(parse_repeat_rows("0:1"), None);
     assert_eq!(parse_repeat_rows("$0:$1"), None);
     assert_eq!(parse_repeat_rows("1:1048577"), None);
+}
+
+#[test]
+fn empty_styled_cells_do_not_intern_styles_and_tight_budget_drops_interned_style() {
+    let font_name = "F".repeat(500);
+    let styles_xml = format!(
+        r#"<styleSheet>
+            <fonts><font><sz val="11"/><name val="Calibri"/></font><font><sz val="11"/><name val="{font_name}"/></font></fonts>
+            <cellXfs><xf numFmtId="0" fontId="0"/><xf numFmtId="0" fontId="1" applyFont="1"/></cellXfs>
+        </styleSheet>"#
+    );
+    let theme = ThemeColors::default();
+    let styles = parse_styles(&styles_xml, &theme);
+
+    // 1) Empty styled cells never intern into `parsed.cell_styles` or spend budget.
+    let empty_xml = r#"<worksheet><sheetData><row r="1"><c r="A1" s="1"></c><c r="B1" s="1"/></row></sheetData></worksheet>"#;
+    let initial_budget = 10_000usize;
+    let mut budget = initial_budget;
+    let empty_parsed = parse_sheet(empty_xml, &[], &styles, &theme, false, &mut budget);
+    assert!(empty_parsed.cells.is_empty());
+    assert!(empty_parsed.cell_styles.is_empty());
+    assert_eq!(empty_parsed.style_limit_losses, 0);
+    assert_eq!(budget, initial_budget);
+
+    // 2) A valued cell whose budget covers the cell record but not the heavy
+    //    interned style retains the cell without style and records a limit loss.
+    let valued_xml = r#"<worksheet><sheetData><row r="1"><c r="A1" s="1"><v>7</v></c></row></sheetData></worksheet>"#;
+    let mut tight_budget = super::worksheet::RETAINED_CELL_RECORD_BYTES + 16;
+    let tight_parsed = parse_sheet(valued_xml, &[], &styles, &theme, false, &mut tight_budget);
+    assert_eq!(tight_parsed.cells.len(), 1);
+    assert_eq!(tight_parsed.cells[0].style_idx, None);
+    assert!(tight_parsed.cell_styles.is_empty());
+    assert_eq!(tight_parsed.style_limit_losses, 1);
 }

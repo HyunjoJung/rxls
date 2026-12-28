@@ -1,6 +1,6 @@
 use std::collections::{BTreeMap, HashMap};
 
-use crate::{format, rk_to_f64, Cell, CellEntry, StyleLoss, StyleLossKind};
+use crate::{format, rk_to_f64, Cell, CellEntry, CellStyle, CellText, StyleLoss, StyleLossKind};
 
 use super::style::{add_style_loss, Styles};
 use super::{
@@ -201,6 +201,8 @@ pub(super) fn decode_cell(
     wb_budget.text_remaining = *budget;
     let mut indices = HashMap::new();
     let mut style_losses = Vec::new();
+    let mut cell_styles = Vec::new();
+    let mut style_remap = Vec::new();
     decode_cell_bounded(
         rt,
         p,
@@ -211,6 +213,8 @@ pub(super) fn decode_cell(
         styles,
         date1904,
         cells,
+        &mut cell_styles,
+        &mut style_remap,
         &mut indices,
         xlsb_cell_font_sizes_pt,
         rich,
@@ -225,6 +229,37 @@ pub(super) fn decode_cell(
     *budget = wb_budget.text_remaining;
 }
 
+fn intern_xlsb_cell_style(
+    style_idx: usize,
+    styles: &Styles,
+    cell_styles: &mut Vec<CellStyle>,
+    style_remap: &mut Vec<Option<Option<u32>>>,
+    style_losses: &mut Vec<StyleLoss>,
+    wb_budget: &mut crate::limits::WorkbookBudget,
+) -> Option<u32> {
+    if style_idx == 0 {
+        return None;
+    }
+    let st = styles.cell_style(style_idx)?;
+    if style_idx >= style_remap.len() {
+        style_remap.resize(style_idx + 1, None);
+    }
+    if let Some(mapped) = style_remap[style_idx] {
+        return mapped;
+    }
+    let cost = crate::limits::retained_style_cost(st);
+    let mapped = if wb_budget.charge_style(cost) {
+        u32::try_from(cell_styles.len()).ok().inspect(|_| {
+            cell_styles.push(st.clone());
+        })
+    } else {
+        add_style_loss(style_losses, StyleLossKind::LimitExceeded, 1);
+        None
+    };
+    style_remap[style_idx] = Some(mapped);
+    mapped
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) fn decode_cell_bounded(
     rt: u32,
@@ -236,6 +271,8 @@ pub(super) fn decode_cell_bounded(
     styles: &Styles,
     date1904: bool,
     cells: &mut Vec<CellEntry>,
+    cell_styles: &mut Vec<CellStyle>,
+    style_remap: &mut Vec<Option<Option<u32>>>,
     formula_cell_indices: &mut HashMap<(u32, u16), usize>,
     xlsb_cell_font_sizes_pt: &mut Vec<Option<u16>>,
     rich: &mut BTreeMap<(u32, u16), Vec<crate::TextRun>>,
@@ -265,26 +302,22 @@ pub(super) fn decode_cell_bounded(
     let mut push = |cells: &mut Vec<CellEntry>,
                     wb_budget: &mut crate::limits::WorkbookBudget,
                     value: Cell,
-                    text: String|
+                    text: CellText|
      -> bool {
-        let style = (style_idx != 0)
-            .then(|| styles.cell_style(style_idx))
-            .flatten()
-            .and_then(|st| {
-                let cost = crate::limits::retained_style_cost(st);
-                if wb_budget.charge_style(cost) {
-                    Some(st.clone())
-                } else {
-                    add_style_loss(style_losses, StyleLossKind::LimitExceeded, 1);
-                    None
-                }
-            });
+        let interned_style_idx = intern_xlsb_cell_style(
+            style_idx,
+            styles,
+            cell_styles,
+            style_remap,
+            style_losses,
+            wb_budget,
+        );
         let entry = CellEntry {
             row,
             col,
             value,
             text,
-            style,
+            style_idx: interned_style_idx,
             xlsx_font_size_pt: None,
             hyperlink: None,
         };
@@ -301,15 +334,33 @@ pub(super) fn decode_cell_bounded(
     };
     let mut number =
         |f: f64, cells: &mut Vec<CellEntry>, wb_budget: &mut crate::limits::WorkbookBudget| {
-            let kind = styles.kind(style_idx);
-            let display = styles.custom_format(style_idx).map_or_else(
-                || format::render_indexed(f, styles.format_id(style_idx), date1904),
-                |code| format::render_format(f, code, date1904),
-            );
-            let cell = if kind.is_datetime() {
-                Cell::Date(f)
+            let (cell, display) = if let Some(code) = styles.custom_format(style_idx) {
+                let kind = styles.kind(style_idx);
+                let cell = if kind.is_datetime() {
+                    Cell::Date(f)
+                } else {
+                    Cell::Number(f)
+                };
+                (
+                    cell,
+                    CellText::Explicit(format::render_format(f, code, date1904)),
+                )
             } else {
-                Cell::Number(f)
+                let fmt_id = styles.format_id(style_idx);
+                if matches!(fmt_id, 0 | 49) {
+                    (Cell::Number(f), CellText::LazyNumber)
+                } else {
+                    let kind = styles.kind(style_idx);
+                    let cell = if kind.is_datetime() {
+                        Cell::Date(f)
+                    } else {
+                        Cell::Number(f)
+                    };
+                    (
+                        cell,
+                        CellText::Explicit(format::render_indexed(f, fmt_id, date1904)),
+                    )
+                }
             };
             let _ = push(cells, wb_budget, cell, display);
         };
@@ -326,15 +377,33 @@ pub(super) fn decode_cell_bounded(
         BRT_FMLA_NUM => {
             if let Some(s) = p.get(8..16) {
                 let f = f64::from_le_bytes(s.try_into().unwrap_or([0; 8]));
-                let kind = styles.kind(style_idx);
-                let display = styles.custom_format(style_idx).map_or_else(
-                    || format::render_indexed(f, styles.format_id(style_idx), date1904),
-                    |code| format::render_format(f, code, date1904),
-                );
-                let cached = if kind.is_datetime() {
-                    Cell::Date(f)
+                let (cached, display) = if let Some(code) = styles.custom_format(style_idx) {
+                    let kind = styles.kind(style_idx);
+                    let cell = if kind.is_datetime() {
+                        Cell::Date(f)
+                    } else {
+                        Cell::Number(f)
+                    };
+                    (
+                        cell,
+                        CellText::Explicit(format::render_format(f, code, date1904)),
+                    )
                 } else {
-                    Cell::Number(f)
+                    let fmt_id = styles.format_id(style_idx);
+                    if matches!(fmt_id, 0 | 49) {
+                        (Cell::Number(f), CellText::LazyNumber)
+                    } else {
+                        let kind = styles.kind(style_idx);
+                        let cell = if kind.is_datetime() {
+                            Cell::Date(f)
+                        } else {
+                            Cell::Number(f)
+                        };
+                        (
+                            cell,
+                            CellText::Explicit(format::render_indexed(f, fmt_id, date1904)),
+                        )
+                    }
                 };
                 let val = wrap_fmla(
                     p,
@@ -355,7 +424,10 @@ pub(super) fn decode_cell_bounded(
         BRT_CELL_ISST => {
             if let Some(isst) = u32le(p, 8) {
                 if let Some(s) = shared.get(isst as usize) {
-                    let display = styles.render_text(style_idx, &s.text);
+                    let display = match styles.custom_format(style_idx) {
+                        Some(code) => CellText::Explicit(format::render_text_format(&s.text, code)),
+                        None => CellText::SameAsValue,
+                    };
                     if push(cells, wb_budget, Cell::Text(s.text.clone()), display)
                         && !s.runs.is_empty()
                     {
@@ -369,17 +441,23 @@ pub(super) fn decode_cell_bounded(
         }
         BRT_CELL_ST => {
             if let Some((s, _)) = wide_string(p, 8) {
-                let display = styles.render_text(style_idx, &s);
+                let display = match styles.custom_format(style_idx) {
+                    Some(code) => CellText::Explicit(format::render_text_format(&s, code)),
+                    None => CellText::SameAsValue,
+                };
                 let _ = push(cells, wb_budget, Cell::Text(s), display);
             }
         }
         BRT_FMLA_STRING => {
             if let Some((s, used)) = wide_string(p, 8) {
-                let display = styles.render_text(style_idx, &s);
+                let display = match styles.custom_format(style_idx) {
+                    Some(code) => CellText::Explicit(format::render_text_format(&s, code)),
+                    None => CellText::SameAsValue,
+                };
                 let val = wrap_fmla(
                     p,
                     8 + used,
-                    Cell::Text(s.clone()),
+                    Cell::Text(s),
                     &formula_context,
                     formula_definitions,
                     wb_budget,
@@ -389,16 +467,10 @@ pub(super) fn decode_cell_bounded(
         }
         BRT_CELL_BOOL => {
             let b = p.get(8).copied().unwrap_or(0) != 0;
-            let _ = push(
-                cells,
-                wb_budget,
-                Cell::Bool(b),
-                if b { "TRUE" } else { "FALSE" }.to_string(),
-            );
+            let _ = push(cells, wb_budget, Cell::Bool(b), CellText::SameAsValue);
         }
         BRT_FMLA_BOOL => {
             let b = p.get(8).copied().unwrap_or(0) != 0;
-            let text = if b { "TRUE" } else { "FALSE" }.to_string();
             let val = wrap_fmla(
                 p,
                 9,
@@ -407,23 +479,23 @@ pub(super) fn decode_cell_bounded(
                 formula_definitions,
                 wb_budget,
             );
-            let _ = push(cells, wb_budget, val, text);
+            let _ = push(cells, wb_budget, val, CellText::SameAsValue);
         }
         BRT_CELL_ERROR => {
             let code = crate::error_code(p.get(8).copied().unwrap_or(0)).to_string();
-            let _ = push(cells, wb_budget, Cell::Error(code.clone()), code);
+            let _ = push(cells, wb_budget, Cell::Error(code), CellText::SameAsValue);
         }
         BRT_FMLA_ERROR => {
             let code = crate::error_code(p.get(8).copied().unwrap_or(0)).to_string();
             let val = wrap_fmla(
                 p,
                 9,
-                Cell::Error(code.clone()),
+                Cell::Error(code),
                 &formula_context,
                 formula_definitions,
                 wb_budget,
             );
-            let _ = push(cells, wb_budget, val, code);
+            let _ = push(cells, wb_budget, val, CellText::SameAsValue);
         }
         _ => {}
     }

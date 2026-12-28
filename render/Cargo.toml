@@ -17,7 +17,9 @@ path = "src/main.rs"
 
 [dependencies]
 flate2 = "1.1.9"
-jpeg-decoder = "0.3.2"
+# Disable jpeg-decoder's default `rayon` feature: embedded spreadsheet images
+# stay deterministic and single-threaded, and WASM drops rayon/crossbeam bloat.
+jpeg-decoder = { version = "0.3.2", default-features = false }
 png = "0.18.1"
 rxls = { version = "0.2.2", path = "..", default-features = false, features = ["xlsb", "ods"] }
 rustybuzz = "0.20.1"
@@ -33,4 +35,4 @@ subsetter = { version = "0.2.6", default-features = false }
 
 [dev-dependencies]
 cfb = "0.17"
-zip = { version = "~9.7.3", default-features = false, features = ["deflate"] }
+zip = { version = "~9.7.3", default-features = false, features = ["deflate-flate2-zlib-rs"] }

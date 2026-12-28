@@ -265,6 +265,7 @@ pub(crate) fn open(bytes: &[u8]) -> Result<Workbook> {
         };
         let ParsedSheet {
             cells,
+            cell_styles,
             direct_cell_formats,
             rich,
             merges,
@@ -449,6 +450,7 @@ pub(crate) fn open(bytes: &[u8]) -> Result<Workbook> {
             style_fidelity: StyleFidelity::Partial,
             sheet_type: Some(sheet_type),
             cells,
+            cell_styles,
             rich,
             read_merges: merges,
             read_hyperlinks,
