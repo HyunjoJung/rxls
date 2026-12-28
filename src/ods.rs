@@ -2702,7 +2702,10 @@ fn finish_cell(
                 return Some(idx);
             }
             let cost = crate::limits::retained_style_cost(style);
-            if !sink.wb_budget.charge_style(cost) {
+            // Charge unique valued-cell styles against the workbook text/metadata
+            // pool (matching pre-interning accounting) so interned valued-cell
+            // styles never starve the separate ODS layout/blank-style budget.
+            if !sink.wb_budget.charge_metadata(cost) {
                 add_ods_style_loss(sink.style_losses, StyleLossKind::LimitExceeded, 1);
                 return None;
             }
