@@ -253,9 +253,9 @@ fn part_with_budget(
     name: &str,
     inflate_budget: &mut crate::ziputil::ZipInflateBudget,
 ) -> Option<Vec<u8>> {
-    const MAX_PART: u64 = 256 << 20;
     let idx = part_index(zip, name)?;
-    inflate_budget.read_bytes(zip, idx, MAX_PART)
+    let max_part = inflate_budget.max_part();
+    inflate_budget.read_bytes(zip, idx, max_part)
 }
 
 fn part_index(zip: &mut zip::ZipArchive<std::io::Cursor<&[u8]>>, name: &str) -> Option<usize> {
@@ -293,13 +293,18 @@ fn canonical_part_name(name: &str) -> String {
 }
 
 pub(crate) fn open(bytes: &[u8]) -> Result<Workbook> {
+    open_with_options(bytes, &crate::OpenOptions::default())
+}
+
+pub(crate) fn open_with_options(bytes: &[u8], options: &crate::OpenOptions) -> Result<Workbook> {
     crate::ziputil::check_zip_entry_budget(bytes, crate::ziputil::MAX_ZIP_ENTRIES)?;
     let mut zip = zip::ZipArchive::new(std::io::Cursor::new(bytes))
         .map_err(|_| Error::Zip("not a valid .xlsb ZIP container"))?;
-    crate::ziputil::validate_compression(&mut zip)?;
+    crate::ziputil::validate_compression_with_limit(&mut zip, options.inflated_bytes_limit())?;
 
-    let mut inflate_budget = crate::ziputil::ZipInflateBudget::default();
-    let mut wb_budget = crate::limits::WorkbookBudget::new();
+    let mut inflate_budget =
+        crate::ziputil::ZipInflateBudget::with_limit(options.inflated_bytes_limit());
+    let mut wb_budget = crate::limits::WorkbookBudget::from_options(options);
 
     let shared = part_with_budget(&mut zip, "xl/sharedStrings.bin", &mut inflate_budget)
         .map(|b| parse_shared_strings(&b))
@@ -352,15 +357,22 @@ pub(crate) fn open(bytes: &[u8]) -> Result<Workbook> {
         extern_sheets,
         formula_names,
         local_defined_names,
-    ) = parse_workbook_bounded(&workbook_bin, &external_names, &mut wb_budget);
-    if names.len() > crate::limits::MAX_SHEETS {
+    ) = parse_workbook_bounded(
+        &workbook_bin,
+        &external_names,
+        &mut wb_budget,
+        options.sheet_limit(),
+    );
+    if names.len() > options.sheet_limit() {
         return Err(Error::Zip("workbook has too many sheets"));
     }
     let formula_sheet_names: Vec<String> = names.iter().map(|(name, _, _)| name.clone()).collect();
 
     let mut chart_budget = crate::xlsx::ChartImportBudget::default();
     let mut seen_sheet_parts = HashSet::new();
-    let mut sheets = Vec::with_capacity(names.len().min(crate::limits::MAX_SHEETS));
+    let mut sheets = Vec::with_capacity(names.len().min(options.sheet_limit()));
+    let mut sheet_index_map: Vec<Option<usize>> = vec![None; names.len()];
+    let mut active_sheet_mapped = None;
     let mut selected_sheet_fallback = None;
     for (sheet_index, (name, rid, hs_state)) in names.into_iter().enumerate() {
         let relationship = workbook_relationships.as_deref().and_then(|relationships| {
@@ -395,6 +407,14 @@ pub(crate) fn open(bytes: &[u8]) -> Result<Workbook> {
             if !seen_sheet_parts.insert(canonical) {
                 return Err(Error::Zip("duplicate worksheet part reference"));
             }
+        }
+        if !options.includes_sheet(&name) {
+            continue;
+        }
+        let out_sheet_index = sheets.len();
+        sheet_index_map[sheet_index] = Some(out_sheet_index);
+        if active_sheet == Some(sheet_index) {
+            active_sheet_mapped = Some(out_sheet_index);
         }
         let sheet_rels_xml = if is_worksheet {
             crate::xlsx::part_str_with_budget(
@@ -448,7 +468,7 @@ pub(crate) fn open(bytes: &[u8]) -> Result<Workbook> {
             )
         };
         if is_worksheet && metadata.selected && selected_sheet_fallback.is_none() {
-            selected_sheet_fallback = Some(sheet_index);
+            selected_sheet_fallback = Some(out_sheet_index);
         }
         let tables = if is_worksheet {
             parse_sheet_tables(
@@ -590,14 +610,35 @@ pub(crate) fn open(bytes: &[u8]) -> Result<Workbook> {
             ..Default::default()
         });
     }
+    let sheet_builtin_names = if options.selected_sheet_names().is_some() {
+        sheet_builtin_names
+            .into_iter()
+            .filter_map(|mut builtin| {
+                builtin.sheet_index = sheet_index_map
+                    .get(builtin.sheet_index)
+                    .copied()
+                    .flatten()?;
+                Some(builtin)
+            })
+            .collect()
+    } else {
+        sheet_builtin_names
+    };
     apply_xlsb_sheet_builtin_names(&mut sheets, sheet_builtin_names);
+    let resolved_active_sheet = if options.selected_sheet_names().is_some() {
+        active_sheet_mapped
+            .or(selected_sheet_fallback)
+            .unwrap_or_default()
+    } else {
+        active_sheet.or(selected_sheet_fallback).unwrap_or_default()
+    };
     Ok(Workbook {
         sheets,
         properties,
         defined_names,
         local_defined_names,
         date1904,
-        active_sheet: active_sheet.or(selected_sheet_fallback).unwrap_or_default(),
+        active_sheet: resolved_active_sheet,
         text_truncated: wb_budget.is_text_truncated(),
         container_parse_mode: crate::ContainerParseMode::Primary,
         protect_structure,

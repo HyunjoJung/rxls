@@ -73,8 +73,12 @@ use theme::{color_attr, theme_color_slot};
 #[cfg(test)]
 use workbook::parse_repeat_rows;
 #[cfg(test)]
+use workbook::parse_workbook;
+#[cfg(test)]
 use workbook::SheetDefinedName;
-use workbook::{apply_sheet_defined_names, parse_workbook, ParsedWorkbook, SheetRef, Visibility};
+use workbook::{
+    apply_sheet_defined_names, parse_workbook_with_limit, ParsedWorkbook, SheetRef, Visibility,
+};
 #[cfg(test)]
 use worksheet::parse_sheet;
 use worksheet::{parse_sheet_bounded, ParsedSheet};
@@ -99,11 +103,16 @@ pub(crate) fn is_xlsx(bytes: &[u8]) -> bool {
 }
 
 pub(crate) fn open(bytes: &[u8]) -> Result<Workbook> {
+    open_with_options(bytes, &crate::OpenOptions::default())
+}
+
+pub(crate) fn open_with_options(bytes: &[u8], options: &crate::OpenOptions) -> Result<Workbook> {
     crate::ziputil::check_zip_entry_budget(bytes, crate::ziputil::MAX_ZIP_ENTRIES)?;
     let mut zip = zip::ZipArchive::new(std::io::Cursor::new(bytes))
         .map_err(|_| Error::Zip("not a valid spreadsheet ZIP container"))?;
-    crate::ziputil::validate_compression(&mut zip)?;
-    let mut inflate_budget = crate::ziputil::ZipInflateBudget::default();
+    crate::ziputil::validate_compression_with_limit(&mut zip, options.inflated_bytes_limit())?;
+    let mut inflate_budget =
+        crate::ziputil::ZipInflateBudget::with_limit(options.inflated_bytes_limit());
 
     let discovered_workbook_path = office_document_path(&mut zip, &mut inflate_budget)?;
     let workbook_path = discovered_workbook_path
@@ -174,7 +183,7 @@ pub(crate) fn open(bytes: &[u8]) -> Result<Workbook> {
         RelatedPartRead::Invalid => return Err(Error::Zip("invalid styles relationship")),
     };
     let shared = parse_shared_strings(&shared_xml, &theme, &styles.indexed_colors);
-    let parsed = parse_workbook(&workbook_xml);
+    let parsed = parse_workbook_with_limit(&workbook_xml, options.sheet_limit());
     let ParsedWorkbook {
         sheets: sheet_refs,
         date1904,
@@ -184,7 +193,7 @@ pub(crate) fn open(bytes: &[u8]) -> Result<Workbook> {
         local_defined_names,
         sheet_defined_names,
     } = parsed;
-    if sheet_refs.len() > crate::limits::MAX_SHEETS {
+    if sheet_refs.len() > options.sheet_limit() {
         return Err(Error::Zip("workbook has too many sheets"));
     }
     let properties = parse_doc_properties(
@@ -193,10 +202,11 @@ pub(crate) fn open(bytes: &[u8]) -> Result<Workbook> {
     );
 
     // Per-workbook retained-allocation and metadata budget shared across sheets.
-    let mut wb_budget = crate::limits::WorkbookBudget::new();
+    let mut wb_budget = crate::limits::WorkbookBudget::from_options(options);
     let mut chart_budget = ChartImportBudget::default();
     let mut seen_sheet_parts: HashSet<String> = HashSet::new();
-    let mut sheets = Vec::with_capacity(sheet_refs.len().min(crate::limits::MAX_SHEETS));
+    let mut sheets = Vec::with_capacity(sheet_refs.len().min(options.sheet_limit()));
+    let mut active_sheet_mapped = None;
     let mut tab_selected_sheet = None;
     for (
         sheet_idx,
@@ -253,6 +263,13 @@ pub(crate) fn open(bytes: &[u8]) -> Result<Workbook> {
         let is_worksheet = sheet_type == SheetType::WorkSheet;
         if is_worksheet && !path.is_empty() && !seen_sheet_parts.insert(path.to_ascii_lowercase()) {
             return Err(Error::Zip("duplicate worksheet part reference"));
+        }
+        if !options.includes_sheet(&name) {
+            continue;
+        }
+        let out_sheet_idx = sheets.len();
+        if active_sheet == Some(sheet_idx) {
+            active_sheet_mapped = Some(out_sheet_idx);
         }
         let parsed_sheet = if is_worksheet {
             part_raw_with_budget(&mut zip, &path, &mut inflate_budget)
@@ -328,7 +345,7 @@ pub(crate) fn open(bytes: &[u8]) -> Result<Workbook> {
         let default_hidden_row_exceptions =
             (is_worksheet && default_rows_hidden).then_some(explicit_visible_rows);
         if tab_selected && tab_selected_sheet.is_none() {
-            tab_selected_sheet = Some(sheet_idx);
+            tab_selected_sheet = Some(out_sheet_idx);
         }
         // Resolve each `<hyperlink ref r:id>` through the worksheet's own rels
         // (`xl/worksheets/_rels/sheetN.xml.rels`), where the relationship `Target`
@@ -512,11 +529,18 @@ pub(crate) fn open(bytes: &[u8]) -> Result<Workbook> {
             ..Default::default()
         });
     }
+    let resolved_active_sheet = if options.selected_sheet_names().is_some() {
+        active_sheet_mapped
+            .or(tab_selected_sheet)
+            .unwrap_or_default()
+    } else {
+        active_sheet.or(tab_selected_sheet).unwrap_or_default()
+    };
     Ok(Workbook {
         sheets,
         date1904,
         protect_structure: structure_protected,
-        active_sheet: active_sheet.or(tab_selected_sheet).unwrap_or_default(),
+        active_sheet: resolved_active_sheet,
         text_truncated: wb_budget.is_text_truncated(),
         container_parse_mode: crate::ContainerParseMode::Primary,
         properties,
@@ -542,9 +566,9 @@ fn part_raw_with_budget(
     name: &str,
     inflate_budget: &mut crate::ziputil::ZipInflateBudget,
 ) -> Option<String> {
-    const MAX_PART: u64 = 256 << 20; // 256 MiB per entry
     let idx = part_index(zip, name)?;
-    inflate_budget.read_string(zip, idx, MAX_PART)
+    let max_part = inflate_budget.max_part();
+    inflate_budget.read_string(zip, idx, max_part)
 }
 
 /// Read a ZIP entry to a UTF-8 string, if present. Capped to guard against a

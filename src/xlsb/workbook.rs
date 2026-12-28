@@ -30,7 +30,7 @@ pub(super) fn parse_workbook(
     Vec<crate::LocalDefinedName>,
 ) {
     let mut wb_budget = crate::limits::WorkbookBudget::new();
-    parse_workbook_bounded(b, external_names, &mut wb_budget)
+    parse_workbook_bounded(b, external_names, &mut wb_budget, crate::limits::MAX_SHEETS)
 }
 
 #[allow(clippy::type_complexity)]
@@ -38,6 +38,7 @@ pub(super) fn parse_workbook_bounded(
     b: &[u8],
     external_names: &[Vec<String>],
     wb_budget: &mut crate::limits::WorkbookBudget,
+    max_sheets: usize,
 ) -> (
     WorkbookSheets,
     bool,
@@ -63,7 +64,7 @@ pub(super) fn parse_workbook_bounded(
     while let Some((rt, p)) = r.next() {
         if rt == BRT_BUNDLE_SH {
             // hsState:u32, iTabID:u32, strRelID: XLNullableWideString, strName: XLWideString.
-            if out.len() <= crate::limits::MAX_SHEETS {
+            if out.len() <= max_sheets {
                 let hs_state = u32le(p, 0).unwrap_or(0);
                 let Some((rid, used)) = nullable_wide(p, 8) else {
                     continue;
@@ -272,7 +273,7 @@ enum SheetBuiltinKind {
 }
 
 pub(super) struct SheetBuiltinName {
-    sheet_index: usize,
+    pub(super) sheet_index: usize,
     kind: SheetBuiltinKind,
     ranges: Vec<SheetRange>,
 }

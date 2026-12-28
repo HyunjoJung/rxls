@@ -75,19 +75,29 @@ pub(crate) enum PartRead {
 /// Workbook-wide cumulative inflated-byte budget across all ZIP part reads.
 pub(crate) struct ZipInflateBudget {
     remaining: u64,
+    max_part: u64,
     failed_parts: Vec<usize>,
 }
 
 impl Default for ZipInflateBudget {
     fn default() -> Self {
-        Self {
-            remaining: crate::limits::MAX_WORKBOOK_INFLATED_BYTES,
-            failed_parts: Vec::new(),
-        }
+        Self::with_limit(crate::limits::MAX_WORKBOOK_INFLATED_BYTES)
     }
 }
 
 impl ZipInflateBudget {
+    pub(crate) fn with_limit(max_inflated_bytes: u64) -> Self {
+        Self {
+            remaining: max_inflated_bytes,
+            max_part: part_inflate_limit(max_inflated_bytes),
+            failed_parts: Vec::new(),
+        }
+    }
+
+    pub(crate) fn max_part(&self) -> u64 {
+        self.max_part
+    }
+
     fn is_failed(&self, idx: usize) -> bool {
         self.failed_parts.binary_search(&idx).is_ok()
     }
@@ -167,11 +177,27 @@ impl ZipInflateBudget {
     }
 }
 
+pub(crate) fn part_inflate_limit(max_inflated_bytes: u64) -> u64 {
+    if max_inflated_bytes <= crate::limits::MAX_WORKBOOK_INFLATED_BYTES {
+        (256 << 20).min(max_inflated_bytes)
+    } else {
+        max_inflated_bytes
+    }
+}
+
+#[cfg_attr(not(feature = "xlsx"), allow(dead_code))]
 pub(crate) fn validate_compression<R: Read + Seek>(zip: &mut zip::ZipArchive<R>) -> Result<()> {
+    validate_compression_with_limit(zip, crate::limits::MAX_WORKBOOK_INFLATED_BYTES)
+}
+
+pub(crate) fn validate_compression_with_limit<R: Read + Seek>(
+    zip: &mut zip::ZipArchive<R>,
+    max_inflated_bytes: u64,
+) -> Result<()> {
     validate_limits(
         zip,
-        256 << 20,
-        crate::limits::MAX_WORKBOOK_INFLATED_BYTES,
+        part_inflate_limit(max_inflated_bytes),
+        max_inflated_bytes,
         MAX_ZIP_ENTRIES,
     )?;
     validate_methods(zip)

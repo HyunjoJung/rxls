@@ -47,7 +47,14 @@ enum DefinedNameCapture {
 }
 
 /// Parse workbook properties, ordered sheets, and defined names.
+#[cfg(test)]
 pub(super) fn parse_workbook(xml: &str) -> ParsedWorkbook {
+    parse_workbook_with_limit(xml, crate::limits::MAX_SHEETS)
+}
+
+/// Parse workbook properties, ordered sheets, and defined names with a sheet
+/// count limit.
+pub(super) fn parse_workbook_with_limit(xml: &str, max_sheets: usize) -> ParsedWorkbook {
     let mut r = Reader::from_str(xml);
     let mut sheets = Vec::new();
     let mut date1904 = false;
@@ -75,7 +82,7 @@ pub(super) fn parse_workbook(xml: &str) -> ParsedWorkbook {
                     active_sheet = attr(&e, b"activeTab").and_then(|s| s.parse::<usize>().ok());
                 }
                 b"sheet" => {
-                    if sheets.len() <= crate::limits::MAX_SHEETS {
+                    if sheets.len() <= max_sheets {
                         let name = crate::limits::truncate_utf8(
                             crate::xmlattr::sheet_name(&e).unwrap_or_default(),
                             crate::limits::MAX_NAME_BYTES,

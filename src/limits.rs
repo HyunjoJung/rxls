@@ -21,11 +21,9 @@ pub(crate) const MAX_SHEETS: usize = 4_096;
 pub(crate) const MAX_RETAINED_STYLE_BYTES: usize = 64 << 20;
 
 /// Workbook-wide retained embedded-image budget (256 MiB).
-#[cfg(any(feature = "xlsx", feature = "ods"))]
 pub(crate) const MAX_IMAGE_BYTES: usize = crate::MAX_TEXT_BYTES;
 
 /// Workbook-wide cumulative ZIP inflated-bytes budget (512 MiB).
-#[cfg(any(feature = "xlsx", feature = "ods"))]
 pub(crate) const MAX_WORKBOOK_INFLATED_BYTES: u64 = 512 << 20;
 
 /// Maximum UTF-8 byte length for font family names across all formats.
@@ -163,12 +161,17 @@ impl Default for WorkbookBudget {
 }
 
 impl WorkbookBudget {
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn new() -> Self {
+        Self::from_options(&crate::OpenOptions::default())
+    }
+
+    pub(crate) fn from_options(options: &crate::OpenOptions) -> Self {
         Self {
-            text_remaining: crate::MAX_TEXT_BYTES,
-            style_remaining: MAX_RETAINED_STYLE_BYTES,
+            text_remaining: options.retained_bytes_limit(),
+            style_remaining: options.style_bytes_limit(),
             #[cfg(any(feature = "xlsx", feature = "ods"))]
-            image_remaining: MAX_IMAGE_BYTES,
+            image_remaining: options.image_bytes_limit(),
             formula_work_remaining: MAX_WORKBOOK_FORMULA_DECOMPILE_BYTES,
             truncated: false,
             hyperlinks: 0,
