@@ -496,16 +496,16 @@ pub(super) fn worksheet_xml(
 
     // Dedup (last-write-wins) + sort by (row, col), dropping out-of-grid cells
     // and cells under a merged range (both make Excel "repair" the file).
-    let mut dedup: BTreeMap<(u32, u16), &CellEntry> = BTreeMap::new();
-    for e in &sheet.cells {
+    let mut dedup: BTreeMap<(u32, u16), (usize, &CellEntry)> = BTreeMap::new();
+    for (idx, e) in sheet.cells.iter().enumerate() {
         if e.row > MAX_ROW || e.col > MAX_COL || under_merge(&sheet.merges, e.row, e.col) {
             continue;
         }
-        dedup.insert((e.row, e.col), e);
+        dedup.insert((e.row, e.col), (idx, e));
     }
-    let entries: Vec<&CellEntry> = dedup.into_values().collect();
+    let entries: Vec<(usize, &CellEntry)> = dedup.into_values().collect();
     let mut grid: BTreeMap<(u32, u16), GridEntry<'_>> = BTreeMap::new();
-    for entry in &entries {
+    for &(_, entry) in &entries {
         grid.insert((entry.row, entry.col), GridEntry::Value(entry));
     }
     for (&(row, col), style) in &sheet.blank_styles {
@@ -638,8 +638,8 @@ pub(super) fn worksheet_xml(
         // Measure the deduped, in-grid, non-under-merge cells (`entries`), not
         // raw `sheet.cells`, so dropped/overwritten cells don't inflate a column.
         let mut max_len: BTreeMap<u16, usize> = BTreeMap::new();
-        for &e in &entries {
-            let l = e.text.chars().count();
+        for &(idx, e) in &entries {
+            let l = sheet.entry_text(idx).chars().count();
             let m = max_len.entry(e.col).or_insert(0);
             *m = (*m).max(l);
         }

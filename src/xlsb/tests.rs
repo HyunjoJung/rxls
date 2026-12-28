@@ -3179,7 +3179,7 @@ fn xlsb_formula_string_is_decoded() {
     );
 
     assert_eq!(cells.len(), 1);
-    assert_eq!(cells[0].text, "cached");
+    assert_eq!(cells[0].text.to_string_for(&cells[0].value), "cached");
     match &cells[0].value {
         Cell::Formula { formula, cached } => {
             assert_eq!(formula, "\"x\"");

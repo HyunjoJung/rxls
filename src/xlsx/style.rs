@@ -67,13 +67,6 @@ impl Styles {
         self.custom.get(&numfmt_id).map(String::as_str)
     }
 
-    pub(super) fn render_text(&self, style_idx: usize, value: &str) -> String {
-        self.custom_format(style_idx).map_or_else(
-            || value.to_string(),
-            |code| format::render_text_format(value, code),
-        )
-    }
-
     pub(super) fn differential_style(&self, dxf_id: usize) -> Option<&DifferentialStyle> {
         self.differential_styles.get(dxf_id)
     }

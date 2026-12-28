@@ -11,7 +11,7 @@ use super::{
 };
 use crate::format::Formats;
 use crate::model::{
-    Cell, CellEntry, CellStyle, Color, DataValidation, DvKind, DvOp, HeaderFooterKind,
+    Cell, CellEntry, CellStyle, CellText, Color, DataValidation, DvKind, DvOp, HeaderFooterKind,
     ImportedAxisMeasure, PageSetup, PrintLossKind, PrintMetadata, PrintPageOrder, Sheet,
 };
 use crate::{error_code, rk_to_f64, MAX_TEXT_BYTES};
@@ -2053,7 +2053,7 @@ fn push_cell_interned(
         row,
         col,
         value,
-        text,
+        text: CellText::Explicit(text),
         style_idx,
         xlsx_font_size_pt: None,
         hyperlink: None,

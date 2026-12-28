@@ -406,7 +406,7 @@ pub(crate) fn retained_style_cost(style: &CellStyle) -> usize {
 #[cfg(feature = "xlsb")]
 pub(crate) fn retained_cell_cost(entry: &CellEntry) -> usize {
     RETAINED_CELL_RECORD_BYTES
-        .saturating_add(entry.text.len())
+        .saturating_add(entry.text.explicit_len())
         .saturating_add(retained_cell_value_heap_bytes(&entry.value))
 }
 

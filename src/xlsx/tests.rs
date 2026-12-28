@@ -614,9 +614,16 @@ fn implicit_cell_positions() {
     .cells;
     let got: Vec<_> = cells
         .iter()
-        .map(|c| (c.row, c.col, c.text.as_str()))
+        .map(|c| (c.row, c.col, c.text.to_string_for(&c.value)))
         .collect();
-    assert_eq!(got, vec![(0, 0, "A"), (0, 1, "B"), (1, 0, "C")]);
+    assert_eq!(
+        got,
+        vec![
+            (0, 0, "A".to_string()),
+            (0, 1, "B".to_string()),
+            (1, 0, "C".to_string())
+        ]
+    );
 }
 
 #[test]
@@ -638,9 +645,9 @@ fn mixed_explicit_and_implicit_positions() {
     .cells;
     let got: Vec<_> = cells
         .iter()
-        .map(|c| (c.row, c.col, c.text.as_str()))
+        .map(|c| (c.row, c.col, c.text.to_string_for(&c.value)))
         .collect();
-    assert_eq!(got, vec![(4, 2, "X"), (4, 3, "Y")]);
+    assert_eq!(got, vec![(4, 2, "X".to_string()), (4, 3, "Y".to_string())]);
 }
 
 #[test]
@@ -661,7 +668,7 @@ fn inline_string_with_cached_value_uses_inline_text_not_concatenation() {
 
     assert_eq!(cells.len(), 1);
     assert_eq!(cells[0].value, Cell::Text("1.".to_string()));
-    assert_eq!(cells[0].text, "1.");
+    assert_eq!(cells[0].text.to_string_for(&cells[0].value), "1.");
 }
 
 #[test]
@@ -744,8 +751,8 @@ fn empty_number_formats_retain_typed_values_under_a_structural_budget() {
     assert_eq!(cells.len(), 2);
     assert_eq!(cells[0].value, Cell::Number(0.0));
     assert_eq!(cells[1].value, Cell::Number(3.0));
-    assert_eq!(cells[0].text, "");
-    assert_eq!(cells[1].text, "");
+    assert_eq!(cells[0].text.to_string_for(&cells[0].value), "");
+    assert_eq!(cells[1].text.to_string_for(&cells[1].value), "");
 
     let one_cell_xml = r#"<worksheet><sheetData><row r="1"><c r="A1" s="1" t="n"><v>3</v></c></row></sheetData></worksheet>"#;
     let exact_cost = retained_cell_cost(&cells[1]);
@@ -834,10 +841,19 @@ fn custom_number_formats_are_applied_to_xlsx_display_text() {
         &mut budget,
     );
 
-    assert_eq!(parsed.cells[0].text, "₩1,234.50");
-    assert_eq!(parsed.cells[1].text, "2024년 3월 15일");
+    assert_eq!(
+        parsed.cells[0].text.to_string_for(&parsed.cells[0].value),
+        "₩1,234.50"
+    );
+    assert_eq!(
+        parsed.cells[1].text.to_string_for(&parsed.cells[1].value),
+        "2024년 3월 15일"
+    );
     assert!(matches!(parsed.cells[1].value, Cell::Date(45_366.0)));
-    assert_eq!(parsed.cells[2].text, "값: 한글");
+    assert_eq!(
+        parsed.cells[2].text.to_string_for(&parsed.cells[2].value),
+        "값: 한글"
+    );
 }
 
 /// Build a minimal `.xlsx` in memory and read it end-to-end.
@@ -1210,13 +1226,13 @@ fn worksheet_implicit_cell_columns_fail_closed_outside_the_ooxml_grid() {
         parsed
             .cells
             .iter()
-            .map(|cell| (cell.row, cell.col, cell.text.as_str()))
+            .map(|cell| (cell.row, cell.col, cell.text.to_string_for(&cell.value)))
             .collect::<Vec<_>>(),
         [
-            (0, MAX_XLSX_COLUMN_INDEX, "last"),
-            (0, 0, "resynced"),
-            (0, 1, "next"),
-            (0, 2, "resynced-again"),
+            (0, MAX_XLSX_COLUMN_INDEX, "last".to_string()),
+            (0, 0, "resynced".to_string()),
+            (0, 1, "next".to_string()),
+            (0, 2, "resynced-again".to_string()),
         ]
     );
 }
@@ -1273,9 +1289,12 @@ fn worksheet_rows_and_implicit_cells_fail_closed_outside_the_ooxml_grid() {
         parsed
             .cells
             .iter()
-            .map(|cell| (cell.row, cell.col, cell.text.as_str()))
+            .map(|cell| (cell.row, cell.col, cell.text.to_string_for(&cell.value)))
             .collect::<Vec<_>>(),
-        [(MAX_XLSX_ROW_INDEX, 0, "last"), (0, 0, "resynced"),]
+        [
+            (MAX_XLSX_ROW_INDEX, 0, "last".to_string()),
+            (0, 0, "resynced".to_string()),
+        ]
     );
     assert_eq!(
         parsed.row_heights.keys().copied().collect::<Vec<_>>(),
@@ -3502,8 +3521,11 @@ fn duplicate_cells_clear_stale_coordinate_sidecars() {
 
     assert_eq!(parsed.cells.len(), 2);
     assert_eq!(
-        parsed.cells.last().map(|cell| cell.text.as_str()),
-        Some("last")
+        parsed
+            .cells
+            .last()
+            .map(|cell| cell.text.to_string_for(&cell.value)),
+        Some("last".to_string())
     );
     assert_eq!(
         parsed.cells.last().and_then(|cell| cell.xlsx_font_size_pt),
@@ -4638,8 +4660,11 @@ fn iso_date_cell_t_d_renders_datetime_and_time_only_values() {
     .cells;
 
     assert_eq!(cells.len(), 2);
-    assert_eq!(cells[0].text, "2021-01-01 10:10:10");
-    assert_eq!(cells[1].text, "10:10:10");
+    assert_eq!(
+        cells[0].text.to_string_for(&cells[0].value),
+        "2021-01-01 10:10:10"
+    );
+    assert_eq!(cells[1].text.to_string_for(&cells[1].value), "10:10:10");
 }
 
 #[test]
@@ -4672,7 +4697,7 @@ fn reads_merged_ranges_and_formula() {
         }
         other => panic!("expected a formula cell, got {other:?}"),
     }
-    assert_eq!(a1.text, "30"); // display text is the cached value
+    assert_eq!(a1.text.to_string_for(&a1.value), "30"); // display text is the cached value
 }
 
 #[test]

@@ -10,13 +10,87 @@ use super::{
     Range, SheetType, SheetView, SheetVisible, Sparkline, StyleFidelity, StyleLoss, Table,
     TableStyleApplication, TextRun, WorksheetMetadata, XlsbDefaultColumnWidth,
 };
+/// Display-text representation for one retained cell.
+///
+/// Keeping plain text/bool/error and unformatted General numbers out of an
+/// eager heap `String` avoids duplicating `Cell::Text` buffers and skips
+/// upfront float formatting when callers only inspect typed values.
+#[derive(Debug, Clone)]
+pub(crate) enum CellText {
+    /// Pre-rendered display string (custom format, date/time, percent, or
+    /// authored override).
+    Explicit(String),
+    /// Display text matches `Cell::Text(s)`, `Cell::Error(s)`, `Cell::Bool(b)`
+    /// (`"TRUE"` / `"FALSE"`), or a `Cell::Formula` wrapping one of those.
+    SameAsValue,
+    /// Unformatted General numeric value formatted on demand via
+    /// [`crate::format_number`].
+    LazyNumber,
+}
+
+impl CellText {
+    /// Borrow display text directly when it does not require lazy numeric
+    /// formatting. Returns `None` only for [`CellText::LazyNumber`].
+    #[inline]
+    pub(crate) fn borrowed<'a>(&'a self, value: &'a Cell) -> Option<&'a str> {
+        match self {
+            Self::Explicit(text) => Some(text.as_str()),
+            Self::SameAsValue => Some(Self::same_as_value_str(value)),
+            Self::LazyNumber => None,
+        }
+    }
+
+    fn same_as_value_str(mut value: &Cell) -> &str {
+        loop {
+            match value {
+                Cell::Text(s) | Cell::Error(s) => return s.as_str(),
+                Cell::Bool(true) => return "TRUE",
+                Cell::Bool(false) => return "FALSE",
+                Cell::Formula { cached, .. } => value = cached,
+                Cell::Number(_) | Cell::Date(_) => return "",
+            }
+        }
+    }
+
+    fn lazy_number_value(mut value: &Cell) -> Option<f64> {
+        loop {
+            match value {
+                Cell::Number(n) | Cell::Date(n) => return Some(*n),
+                Cell::Formula { cached, .. } => value = cached,
+                Cell::Text(_) | Cell::Error(_) | Cell::Bool(_) => return None,
+            }
+        }
+    }
+
+    /// Retained heap length of explicit display text (0 for borrowed/lazy).
+    #[inline]
+    pub(crate) fn explicit_len(&self) -> usize {
+        match self {
+            Self::Explicit(text) => text.len(),
+            Self::SameAsValue | Self::LazyNumber => 0,
+        }
+    }
+
+    /// Materialize an owned display string for unit tests inspecting raw entries.
+    #[cfg(test)]
+    pub(crate) fn to_string_for(&self, value: &Cell) -> String {
+        match self.borrowed(value) {
+            Some(s) => s.to_string(),
+            None => Self::lazy_number_value(value)
+                .map(crate::format_number)
+                .unwrap_or_default(),
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub(crate) struct CellEntry {
     pub(crate) row: u32,
     pub(crate) col: u16,
     pub(crate) value: Cell,
-    /// Display text used by [`Sheet::to_text`] (e.g. `50%`, `TRUE`).
-    pub(crate) text: String,
+    /// Display text used by [`Sheet::to_text`] / [`Sheet::formatted`] (e.g.
+    /// `50%`, `TRUE`), borrowed from `value` or lazily formatted when possible.
+    pub(crate) text: CellText,
     /// Index into [`Sheet::cell_styles`] for this cell's explicit style.
     pub(crate) style_idx: Option<u32>,
     /// Exact integral XLSX source font size for this cell's retained XF.
@@ -157,6 +231,10 @@ pub struct Sheet {
     /// any public access; authoring writes invalidate this cache before appending
     /// a new record.
     pub(crate) display_cell_index: OnceLock<DisplayCellIndex>,
+    /// On-demand formatted display strings for [`CellText::LazyNumber`] cells,
+    /// parallel to [`Self::cells`]. Unallocated until a display accessor reads
+    /// a lazy numeric cell, and cleared on authoring mutations.
+    pub(crate) lazy_formatted_texts: OnceLock<Box<[OnceLock<String>]>>,
     /// Per-column widths in character units, populated by readers and authoring.
     pub(crate) col_widths: BTreeMap<u16, f32>,
     /// Raw XLSB `BrtColInfo.coldx` widths parallel to imported `col_widths`.
@@ -598,6 +676,7 @@ impl Default for Sheet {
             cells: Vec::default(),
             cell_styles: Vec::default(),
             display_cell_index: OnceLock::new(),
+            lazy_formatted_texts: OnceLock::new(),
             col_widths: BTreeMap::default(),
             xlsb_col_widths_256: BTreeMap::default(),
             xlsb_default_col_width: None,
@@ -678,28 +757,42 @@ impl Sheet {
         // Last-write-wins per (row, col) — agree with `cell()`/`rows()` and Excel,
         // rather than emitting a re-written coordinate twice. A BTreeMap keyed by
         // coordinate both dedups (later insert wins) and sorts.
-        let mut by_coord: BTreeMap<(u32, u16), &str> = BTreeMap::new();
-        for c in &self.cells {
-            by_coord.insert((c.row, c.col), c.text.as_str());
+        let mut by_coord: BTreeMap<(u32, u16), usize> = BTreeMap::new();
+        for (idx, c) in self.cells.iter().enumerate() {
+            by_coord.insert((c.row, c.col), idx);
         }
         let mut out = String::new();
         let mut cur_row: Option<u32> = None;
-        for ((row, _col), text) in &by_coord {
-            // Skip value-less cells (e.g. a formula with a blank cached result):
-            // they carry identity for `cells()`/`rows()` but contribute no token.
-            if text.is_empty() {
-                continue;
-            }
-            match cur_row {
-                Some(r) if r == *row => out.push('\t'),
-                _ => {
-                    if cur_row.is_some() {
-                        out.push('\n');
-                    }
-                    cur_row = Some(*row);
+        for ((row, _col), idx) in by_coord {
+            let entry = &self.cells[idx];
+            if let Some(text) = entry.text.borrowed(&entry.value) {
+                // Skip value-less cells (e.g. a formula with a blank cached result):
+                // they carry identity for `cells()`/`rows()` but contribute no token.
+                if text.is_empty() {
+                    continue;
                 }
+                match cur_row {
+                    Some(r) if r == row => out.push('\t'),
+                    _ => {
+                        if cur_row.is_some() {
+                            out.push('\n');
+                        }
+                        cur_row = Some(row);
+                    }
+                }
+                out.push_str(text);
+            } else if let Some(n) = CellText::lazy_number_value(&entry.value) {
+                match cur_row {
+                    Some(r) if r == row => out.push('\t'),
+                    _ => {
+                        if cur_row.is_some() {
+                            out.push('\n');
+                        }
+                        cur_row = Some(row);
+                    }
+                }
+                crate::push_formatted_number(&mut out, n);
             }
-            out.push_str(text);
         }
         out
     }
@@ -901,6 +994,32 @@ impl Sheet {
         Some(idx)
     }
 
+    /// Resolve the display text of `self.cells[entry_index]`, formatting
+    /// [`CellText::LazyNumber`] cells on demand and caching them per cell.
+    pub(crate) fn entry_text(&self, entry_index: usize) -> &str {
+        let Some(entry) = self.cells.get(entry_index) else {
+            return "";
+        };
+        if let Some(text) = entry.text.borrowed(&entry.value) {
+            return text;
+        }
+        let cache = self.lazy_formatted_texts.get_or_init(|| {
+            (0..self.cells.len())
+                .map(|_| OnceLock::new())
+                .collect::<Vec<_>>()
+                .into_boxed_slice()
+        });
+        let Some(slot) = cache.get(entry_index) else {
+            return "";
+        };
+        slot.get_or_init(|| {
+            CellText::lazy_number_value(&entry.value)
+                .map(crate::format_number)
+                .unwrap_or_default()
+        })
+        .as_str()
+    }
+
     fn display_cell_from_index_with_read_hyperlink(
         &self,
         entry_index: usize,
@@ -912,7 +1031,7 @@ impl Sheet {
             row: entry.row,
             col: entry.col,
             value: &entry.value,
-            formatted: &entry.text,
+            formatted: self.entry_text(entry_index),
             explicit_style: self.entry_style(entry),
             rich_text: self.rich.get(&coordinate).map(Vec::as_slice),
             hyperlink: entry.hyperlink.as_deref().or_else(|| {
@@ -944,8 +1063,8 @@ impl Sheet {
     /// wins per coordinate, matching [`Sheet::cell`]. Returns `None` when the
     /// cell is empty.
     pub fn formatted(&self, row: u32, col: u16) -> Option<&str> {
-        self.effective_cell_entry(row, col)
-            .map(|entry| entry.text.as_str())
+        let source_index = self.display_cell_index().source_index(row, col)?;
+        Some(self.entry_text(source_index))
     }
 
     /// Effective cell style at `(row, col)`, when retained by the reader or set
@@ -1760,7 +1879,8 @@ impl Sheet {
         Range::from_borrowed_cells(
             self.cells
                 .iter()
-                .map(|cell| (cell.row, cell.col, &cell.value, cell.text.as_str())),
+                .enumerate()
+                .map(|(idx, cell)| (cell.row, cell.col, &cell.value, self.entry_text(idx))),
         )
     }
     /// Write a value at `(row, col)`.
@@ -2310,9 +2430,14 @@ impl Sheet {
         self.rich.remove(&(row, col));
         self.blank_styles.remove(&(row, col));
         let num_fmt = self.effective_authored_num_fmt(row, col, style.as_ref());
-        let text = display_text_with_num_fmt(&value, num_fmt, self.display_date1904);
+        let text = CellText::Explicit(display_text_with_num_fmt(
+            &value,
+            num_fmt,
+            self.display_date1904,
+        ));
         let style_idx = self.intern_cell_style(style);
         self.display_cell_index.take();
+        self.lazy_formatted_texts.take();
         self.cells.push(CellEntry {
             row,
             col,
@@ -2371,9 +2496,13 @@ impl Sheet {
                     .map(str::to_string)
             })
             .collect();
+        self.lazy_formatted_texts.take();
         for (cell, num_fmt) in self.cells.iter_mut().zip(formats) {
-            cell.text =
-                display_text_with_num_fmt(&cell.value, num_fmt.as_deref(), self.display_date1904);
+            cell.text = CellText::Explicit(display_text_with_num_fmt(
+                &cell.value,
+                num_fmt.as_deref(),
+                self.display_date1904,
+            ));
         }
     }
 }

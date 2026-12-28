@@ -1,6 +1,6 @@
 use super::super::style::Styles;
 use super::super::SharedString;
-use crate::{format, Cell, CellEntry};
+use crate::{format, Cell, CellEntry, CellText};
 
 /// Parsed OOXML `<c t="…">` cell type (ECMA-376 §18.18.11 `ST_CellType`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -84,28 +84,34 @@ pub(super) fn build_cell(
     date1904: bool,
 ) -> Option<CellEntry> {
     // The cached value (the displayed result), if one is present and parseable.
-    let cached: Option<(Cell, String)> = match ctype {
+    let cached: Option<(Cell, CellText)> = match ctype {
         CellType::SharedString => value
             .trim()
             .parse::<usize>()
             .ok()
             .and_then(|idx| shared.get(idx))
             .map(|shared| {
-                (
-                    Cell::Text(shared.text.clone()),
-                    styles.render_text(style_idx, &shared.text),
-                )
+                let text = match styles.custom_format(style_idx) {
+                    Some(code) => {
+                        CellText::Explicit(format::render_text_format(&shared.text, code))
+                    }
+                    None => CellText::SameAsValue,
+                };
+                (Cell::Text(shared.text.clone()), text)
             }),
-        CellType::FormulaString | CellType::InlineString if !value.is_empty() => Some((
-            Cell::Text(value.to_string()),
-            styles.render_text(style_idx, value),
-        )),
+        CellType::FormulaString | CellType::InlineString if !value.is_empty() => {
+            let text = match styles.custom_format(style_idx) {
+                Some(code) => CellText::Explicit(format::render_text_format(value, code)),
+                None => CellText::SameAsValue,
+            };
+            Some((Cell::Text(value.to_string()), text))
+        }
         CellType::Bool if !value.trim().is_empty() => {
             let b = value.trim() == "1";
-            Some((Cell::Bool(b), if b { "TRUE" } else { "FALSE" }.to_string()))
+            Some((Cell::Bool(b), CellText::SameAsValue))
         }
         CellType::Error if !value.is_empty() => {
-            Some((Cell::Error(value.to_string()), value.to_string()))
+            Some((Cell::Error(value.to_string()), CellText::SameAsValue))
         }
         // ISO-8601 date/time cell (`t="d"`, emitted by some non-Excel writers).
         CellType::IsoDate if !value.is_empty() => format::iso_date_to_serial(value).map(|serial| {
@@ -130,7 +136,7 @@ pub(super) fn build_cell(
             } else {
                 value.to_string()
             };
-            (Cell::Date(serial), display)
+            (Cell::Date(serial), CellText::Explicit(display))
         }),
         CellType::FormulaString
         | CellType::InlineString
@@ -139,17 +145,30 @@ pub(super) fn build_cell(
         | CellType::IsoDate => None,
         // "" or "n" → number.
         CellType::Number => parse_xlsx_number(value).map(|f| {
-            let kind = styles.kind(style_idx);
-            let display = styles.custom_format(style_idx).map_or_else(
-                || format::render_indexed(f, styles.format_id(style_idx), date1904),
-                |code| format::render_format(f, code, date1904),
-            );
-            let cell = if kind.is_datetime() {
-                Cell::Date(f)
+            if let Some(code) = styles.custom_format(style_idx) {
+                let kind = styles.kind(style_idx);
+                let display = format::render_format(f, code, date1904);
+                let cell = if kind.is_datetime() {
+                    Cell::Date(f)
+                } else {
+                    Cell::Number(f)
+                };
+                (cell, CellText::Explicit(display))
             } else {
-                Cell::Number(f)
-            };
-            (cell, display)
+                let fmt_id = styles.format_id(style_idx);
+                if matches!(fmt_id, 0 | 49) {
+                    (Cell::Number(f), CellText::LazyNumber)
+                } else {
+                    let kind = styles.kind(style_idx);
+                    let display = format::render_indexed(f, fmt_id, date1904);
+                    let cell = if kind.is_datetime() {
+                        Cell::Date(f)
+                    } else {
+                        Cell::Number(f)
+                    };
+                    (cell, CellText::Explicit(display))
+                }
+            }
         }),
     };
 
@@ -170,7 +189,7 @@ pub(super) fn build_cell(
                 formula: formula.to_string(),
                 cached: Box::new(Cell::Text(String::new())),
             },
-            String::new(),
+            CellText::SameAsValue,
         ),
         (None, true) => return None,
     };
@@ -198,7 +217,7 @@ const _: () = assert!(std::mem::size_of::<Cell>() <= RETAINED_BOXED_CELL_BYTES);
 
 pub(in crate::xlsx) fn retained_cell_cost(entry: &CellEntry) -> usize {
     RETAINED_CELL_RECORD_BYTES
-        .saturating_add(entry.text.len())
+        .saturating_add(entry.text.explicit_len())
         .saturating_add(retained_cell_value_heap_bytes(&entry.value))
 }
 

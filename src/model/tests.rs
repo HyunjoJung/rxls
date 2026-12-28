@@ -427,7 +427,7 @@ fn compact_display_index_bounds_large_sparse_range_and_point_queries() {
             row,
             col: 1,
             value: Cell::Number(f64::from(row)),
-            text: row.to_string(),
+            text: crate::model::CellText::Explicit(row.to_string()),
             style_idx: None,
             xlsx_font_size_pt: None,
             hyperlink: None,
@@ -651,7 +651,7 @@ fn xlsx_cell_font_provenance_does_not_cross_inherited_font_layers() {
             row: 0,
             col: 0,
             value: Cell::Text("value".to_string()),
-            text: "value".to_string(),
+            text: crate::model::CellText::SameAsValue,
             style_idx,
             xlsx_font_size_pt: Some(14),
             hyperlink: None,
@@ -931,4 +931,73 @@ fn authored_page_setup_populates_compatible_print_sidecar() {
     let mut fitted = Sheet::new("Fit");
     fitted.set_page_setup(PageSetup::new().with_scale(85).with_fit_to_pages(0, 0));
     assert_eq!(fitted.print_metadata().fit_to_page(), Some(true));
+}
+
+#[test]
+fn cell_entry_layout_is_compact_and_lazy_number_text_defers_allocation() {
+    assert!(
+        std::mem::size_of::<CellEntry>() <= 128,
+        "CellEntry should remain compact after style interning, got {} bytes",
+        std::mem::size_of::<CellEntry>()
+    );
+
+    let mut sheet = Sheet::new("Lazy");
+    sheet.cells.push(CellEntry {
+        row: 0,
+        col: 0,
+        value: Cell::Text("hello".to_string()),
+        text: super::CellText::SameAsValue,
+        style_idx: None,
+        xlsx_font_size_pt: None,
+        hyperlink: None,
+    });
+    sheet.cells.push(CellEntry {
+        row: 0,
+        col: 1,
+        value: Cell::Number(42.0),
+        text: super::CellText::LazyNumber,
+        style_idx: None,
+        xlsx_font_size_pt: None,
+        hyperlink: None,
+    });
+    sheet.cells.push(CellEntry {
+        row: 0,
+        col: 2,
+        value: Cell::Bool(true),
+        text: super::CellText::SameAsValue,
+        style_idx: None,
+        xlsx_font_size_pt: None,
+        hyperlink: None,
+    });
+    sheet.cells.push(CellEntry {
+        row: 0,
+        col: 3,
+        value: Cell::Number(1.23456789e-5),
+        text: super::CellText::LazyNumber,
+        style_idx: None,
+        xlsx_font_size_pt: None,
+        hyperlink: None,
+    });
+
+    // Typed cell iteration and `to_text` do not allocate the lazy display cache.
+    assert_eq!(sheet.cells().count(), 4);
+    assert_eq!(sheet.to_text(), "hello\t42\tTRUE\t1.23456789e-05");
+    assert!(sheet.lazy_formatted_texts.get().is_none());
+
+    // Borrowed display access for `SameAsValue` does not allocate the cache either.
+    assert_eq!(sheet.formatted(0, 0), Some("hello"));
+    assert_eq!(sheet.formatted(0, 2), Some("TRUE"));
+    assert!(sheet.lazy_formatted_texts.get().is_none());
+
+    // Reading a `LazyNumber` cell initializes only that slot on demand.
+    assert_eq!(sheet.formatted(0, 1), Some("42"));
+    assert!(sheet.lazy_formatted_texts.get().is_some());
+    assert_eq!(sheet.formatted(0, 3), Some("1.23456789e-05"));
+    assert_eq!(
+        sheet
+            .display_cells()
+            .map(|c| c.formatted)
+            .collect::<Vec<_>>(),
+        vec!["hello", "42", "TRUE", "1.23456789e-05"]
+    );
 }

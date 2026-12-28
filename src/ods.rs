@@ -20,7 +20,7 @@ use quick_xml::Reader;
 use crate::error::{Error, Result};
 use crate::model::ImportedAxisMeasure;
 use crate::{
-    Cell, CellEntry, CellStyle, Color, Comment, DataValidation, DocProperties,
+    Cell, CellEntry, CellStyle, CellText, Color, Comment, DataValidation, DocProperties,
     DrawingAnchorBehavior, DrawingCrop, DrawingMetadata, DrawingObjectKind, DvKind, DvOp, Font,
     Image, ImageFmt, PageSetup, PrintMetadata, Sheet, StyleFidelity, StyleLoss, StyleLossKind,
     Table, Workbook,
@@ -1000,9 +1000,9 @@ fn table_from_database_range(
         return OdsTableBuild::Exhausted;
     }
     let mut header_row: HashMap<u16, &str> = HashMap::new();
-    for cell in &sheet.cells {
+    for (idx, cell) in sheet.cells.iter().enumerate() {
         if cell.row == r0 && cell.col >= c0 && cell.col <= c1 {
-            let trimmed = cell.text.trim();
+            let trimmed = sheet.entry_text(idx).trim();
             if !trimmed.is_empty() {
                 header_row.entry(cell.col).or_insert(trimmed);
             }
@@ -2400,7 +2400,7 @@ fn parse_content(
                                 // styled, nor empty-text repeated row can amplify.
                                 let hyperlink = hyperlink_template.get(&c.col).map(String::as_str);
                                 let cost = CELL_COST
-                                    .saturating_add(c.text.len())
+                                    .saturating_add(c.text.explicit_len())
                                     .saturating_add(crate::limits::retained_cell_value_heap_bytes(
                                         &c.value,
                                     ))
@@ -2756,7 +2756,7 @@ fn finish_cell(
                 row,
                 col: out_col,
                 value: value.clone(),
-                text: display,
+                text: CellText::Explicit(display),
                 style_idx,
                 xlsx_font_size_pt: None,
                 hyperlink: None,
