@@ -991,20 +991,27 @@ pub(super) fn apply_formula_definition_indexed(
 
 pub(super) struct XlsStyleSink<'a> {
     pub(super) cell_styles: &'a mut Vec<CellStyle>,
-    pub(super) remap: &'a mut HashMap<u16, Option<u32>>,
+    pub(super) remap: &'a mut Vec<Option<Option<u32>>>,
 }
 
 impl XlsStyleSink<'_> {
     fn intern(&mut self, ixfe: u16, styles: &XlsStyles, style_budget: &mut usize) -> Option<u32> {
-        if let Some(&mapped) = self.remap.get(&ixfe) {
+        let idx = usize::from(ixfe);
+        if idx >= styles.xf_len() {
+            return None;
+        }
+        if idx >= self.remap.len() {
+            self.remap.resize(idx + 1, None);
+        }
+        if let Some(mapped) = self.remap[idx] {
             return mapped;
         }
         let mapped = styles.clone_xf(ixfe, style_budget).and_then(|style| {
-            let idx = u32::try_from(self.cell_styles.len()).ok()?;
+            let slot = u32::try_from(self.cell_styles.len()).ok()?;
             self.cell_styles.push(style);
-            Some(idx)
+            Some(slot)
         });
-        self.remap.insert(ixfe, mapped);
+        self.remap[idx] = Some(mapped);
         mapped
     }
 }
@@ -1033,7 +1040,7 @@ pub(super) fn decode_cell(
     let static_cache = StaticFormulaCache::new();
     let mut indices = HashMap::new();
     let mut cell_styles = Vec::new();
-    let mut style_remap = HashMap::new();
+    let mut style_remap = Vec::new();
     let mut style_sink = XlsStyleSink {
         cell_styles: &mut cell_styles,
         remap: &mut style_remap,
@@ -1999,7 +2006,7 @@ pub(super) fn push_cell(
     budget: &mut usize,
 ) {
     let mut cell_styles = Vec::new();
-    let mut remap = HashMap::new();
+    let mut remap = Vec::new();
     let mut style_sink = XlsStyleSink {
         cell_styles: &mut cell_styles,
         remap: &mut remap,

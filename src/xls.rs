@@ -373,7 +373,7 @@ impl Workbook {
         let mut sheet_note_texts: Vec<HashMap<u16, String>> = Vec::new();
         let mut sheet_unkeyed_note_texts: Vec<VecDeque<String>> = Vec::new();
         let mut sheet_formula_indices: Vec<HashMap<(u32, u16), usize>> = Vec::new();
-        let mut sheet_style_remaps: Vec<HashMap<u16, Option<u32>>> = Vec::new();
+        let mut sheet_style_remaps: Vec<Vec<Option<Option<u32>>>> = Vec::new();
         let mut pending_note_obj: Option<(usize, u16)> = None;
         let mut pending_sst: Option<Vec<&[u8]>> = None;
         let mut active_sheet = None;
@@ -609,7 +609,7 @@ impl Workbook {
                         sheet_note_texts.push(HashMap::new());
                         sheet_unkeyed_note_texts.push(VecDeque::new());
                         sheet_formula_indices.push(HashMap::new());
-                        sheet_style_remaps.push(HashMap::new());
+                        sheet_style_remaps.push(Vec::new());
                     }
                 }
                 SST => pending_sst = Some(vec![data]),

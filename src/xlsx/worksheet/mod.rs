@@ -170,7 +170,6 @@ fn consume_general_refs(remaining: &mut usize, count: usize) -> bool {
 
 /// Charge any `&` reference markers in a parsed `<row>` / `<c>` attribute
 /// against the per-worksheet general-reference budget before decoding.
-#[inline]
 fn consume_attr_refs(remaining: &mut usize, raw: &str) -> bool {
     if !raw.as_bytes().contains(&b'&') {
         return true;
@@ -184,7 +183,6 @@ fn consume_attr_refs(remaining: &mut usize, raw: &str) -> bool {
 /// workbook metadata/text budget so repeated sheets cannot bypass the 256 MiB
 /// retained-memory cap without starving the separate 64 MiB direct-format
 /// overlay budget.
-#[inline]
 fn intern_xlsx_cell_style(
     style_idx: usize,
     styles: &Styles,

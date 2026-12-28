@@ -1311,7 +1311,7 @@ fn rstring_cell_is_decoded_like_label() {
     let styles = XlsStyles::default();
     let mut style_budget = MAX_XLS_RETAINED_STYLE_BYTES;
     let mut cell_styles = Vec::new();
-    let mut style_remap = HashMap::new();
+    let mut style_remap = Vec::new();
     let mut style_sink = super::XlsStyleSink {
         cell_styles: &mut cell_styles,
         remap: &mut style_remap,

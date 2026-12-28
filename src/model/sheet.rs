@@ -268,6 +268,43 @@ impl CellStyleIndex {
                 .find(|&idx| styles.get(idx as usize) == Some(target)),
         }
     }
+
+    /// Look up `target` in `styles`, returning `Ok(idx)` when present or
+    /// `Err(hash)` when absent (with `Some(hash)` once the hash index is live).
+    pub(crate) fn lookup(
+        styles: &[CellStyle],
+        index: &mut Option<Box<Self>>,
+        target: &CellStyle,
+    ) -> Result<u32, Option<u64>> {
+        if index.is_none() && styles.len() < CELL_STYLE_INDEX_THRESHOLD {
+            return match styles.iter().position(|existing| existing == target) {
+                Some(pos) => u32::try_from(pos).map_err(|_| None),
+                None => Err(None),
+            };
+        }
+        let table = index.get_or_insert_with(|| Box::new(Self::from_styles(styles)));
+        let hash = table.hasher.hash_one(target);
+        match table.find(hash, styles, target) {
+            Some(existing) => Ok(existing),
+            None => Err(Some(hash)),
+        }
+    }
+
+    /// Append a newly accepted `style` to `styles` and record it in `index` if
+    /// the hash index has been initialized.
+    pub(crate) fn push_new(
+        styles: &mut Vec<CellStyle>,
+        index: &mut Option<Box<Self>>,
+        hash: Option<u64>,
+        style: CellStyle,
+    ) -> Option<u32> {
+        let idx = u32::try_from(styles.len()).ok()?;
+        styles.push(style);
+        if let (Some(table), Some(hash)) = (index.as_mut(), hash) {
+            Self::insert_bucket(&mut table.buckets, hash, idx);
+        }
+        Some(idx)
+    }
 }
 
 /// One worksheet: a name, its non-empty cells, and layout/structure (authoring).
@@ -821,42 +858,35 @@ impl Sheet {
     /// left-to-right.
     pub fn to_text(&self) -> String {
         // Last-write-wins per (row, col) — agree with `cell()`/`rows()` and Excel,
-        // rather than emitting a re-written coordinate twice. A BTreeMap keyed by
-        // coordinate both dedups (later insert wins) and sorts.
-        let mut by_coord: BTreeMap<(u32, u16), usize> = BTreeMap::new();
-        for (idx, c) in self.cells.iter().enumerate() {
-            by_coord.insert((c.row, c.col), idx);
-        }
+        // rather than emitting a re-written coordinate twice.
         let mut out = String::new();
         let mut cur_row: Option<u32> = None;
-        for ((row, _col), idx) in by_coord {
-            let entry = &self.cells[idx];
-            if let Some(text) = entry.text.borrowed(&entry.value) {
-                // Skip value-less cells (e.g. a formula with a blank cached result):
-                // they carry identity for `cells()`/`rows()` but contribute no token.
-                if text.is_empty() {
-                    continue;
-                }
-                match cur_row {
-                    Some(r) if r == row => out.push('\t'),
-                    _ => {
-                        if cur_row.is_some() {
-                            out.push('\n');
-                        }
-                        cur_row = Some(row);
+        for indexed in &self.display_cell_index().cells {
+            let entry = &self.cells[indexed.source_index];
+            let borrowed = entry.text.borrowed(&entry.value);
+            let lazy = if borrowed.is_none() {
+                CellText::lazy_number_value(&entry.value)
+            } else {
+                None
+            };
+            // Skip value-less cells (e.g. a formula with a blank cached result):
+            // they carry identity for `cells()`/`rows()` but contribute no token.
+            if borrowed.is_some_and(str::is_empty) || (borrowed.is_none() && lazy.is_none()) {
+                continue;
+            }
+            let row = entry.row;
+            match cur_row {
+                Some(r) if r == row => out.push('\t'),
+                _ => {
+                    if cur_row.is_some() {
+                        out.push('\n');
                     }
+                    cur_row = Some(row);
                 }
+            }
+            if let Some(text) = borrowed {
                 out.push_str(text);
-            } else if let Some(n) = CellText::lazy_number_value(&entry.value) {
-                match cur_row {
-                    Some(r) if r == row => out.push('\t'),
-                    _ => {
-                        if cur_row.is_some() {
-                            out.push('\n');
-                        }
-                        cur_row = Some(row);
-                    }
-                }
+            } else if let Some(n) = lazy {
                 crate::push_formatted_number(&mut out, n);
             }
         }
@@ -1062,30 +1092,15 @@ impl Sheet {
     /// cloning `CellStyle` keys.
     pub(crate) fn intern_cell_style(&mut self, style: Option<CellStyle>) -> Option<u32> {
         let style = style?;
-        if self.cell_style_index.is_none() && self.cell_styles.len() < CELL_STYLE_INDEX_THRESHOLD {
-            if let Some(pos) = self
-                .cell_styles
-                .iter()
-                .position(|existing| existing == &style)
-            {
-                return u32::try_from(pos).ok();
-            }
-            let idx = u32::try_from(self.cell_styles.len()).ok()?;
-            self.cell_styles.push(style);
-            return Some(idx);
+        match CellStyleIndex::lookup(&self.cell_styles, &mut self.cell_style_index, &style) {
+            Ok(idx) => Some(idx),
+            Err(hash) => CellStyleIndex::push_new(
+                &mut self.cell_styles,
+                &mut self.cell_style_index,
+                hash,
+                style,
+            ),
         }
-        let styles = &mut self.cell_styles;
-        let index = self
-            .cell_style_index
-            .get_or_insert_with(|| Box::new(CellStyleIndex::from_styles(styles)));
-        let hash = index.hasher.hash_one(&style);
-        if let Some(existing) = index.find(hash, styles, &style) {
-            return Some(existing);
-        }
-        let idx = u32::try_from(styles.len()).ok()?;
-        styles.push(style);
-        CellStyleIndex::insert_bucket(&mut index.buckets, hash, idx);
-        Some(idx)
     }
 
     /// Resolve the display text of `self.cells[entry_index]`, formatting

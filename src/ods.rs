@@ -29,11 +29,12 @@ use crate::{
 use self::style::{
     add_ods_style_loss, apply_ods_column_style, apply_ods_row_style_attrs, flush_ods_run,
     ods_cell_base_font, ods_cell_number_format, ods_frame, ods_named_cell_number_format_state,
-    ods_named_cell_style, ods_number_format_state, ods_table_default_cell_style, ods_text_font,
-    read_ods_style_definitions, record_missing_ods_style, record_ods_cell_style_reference,
-    record_ods_manual_breaks, table_page_setup, table_print_metadata, table_protected,
-    table_style_options, OdsCellNumberFormat, OdsNumberFormatState, OdsResolvedStyles,
-    OdsStyleDefinitions, MAX_ODS_LAYOUT_ENTRIES, MAX_ODS_STYLE_NAME,
+    ods_named_cell_style_with_id, ods_number_format_state, ods_table_default_cell_style,
+    ods_text_font, read_ods_style_definitions, record_missing_ods_style,
+    record_ods_cell_style_reference, record_ods_manual_breaks, table_page_setup,
+    table_print_metadata, table_protected, table_style_options, OdsCellNumberFormat,
+    OdsNumberFormatState, OdsResolvedStyles, OdsStyleDefinitions, MAX_ODS_LAYOUT_ENTRIES,
+    MAX_ODS_STYLE_NAME,
 };
 
 const ODS_MIME: &str = "application/vnd.oasis.opendocument.spreadsheet";
@@ -316,6 +317,7 @@ struct CellMetadata<'a> {
     comment: Option<&'a PendingComment>,
     validation: Option<&'a DataValidation>,
     images: &'a [PendingImage],
+    style_id: usize,
     style: Option<&'a CellStyle>,
     number_format_state: Option<OdsNumberFormatState>,
     row_formats: &'a BTreeMap<u32, CellStyle>,
@@ -1296,7 +1298,7 @@ fn parse_content(
     // Per-sheet state.
     let mut cells: Vec<CellEntry> = Vec::new();
     let mut cell_styles: Vec<CellStyle> = Vec::new();
-    let mut cell_style_intern: HashMap<CellStyle, u32> = HashMap::new();
+    let mut cell_style_remap: Vec<Option<Option<u32>>> = Vec::new();
     let mut merges: Merges = Vec::new();
     let mut read_hyperlinks: Hyperlinks = Vec::new();
     let mut read_comments: Comments = Vec::new();
@@ -1483,7 +1485,7 @@ fn parse_content(
                     row = 0;
                     table_column = 0;
                     deferred_row_layouts.clear();
-                    cell_style_intern.clear();
+                    cell_style_remap.clear();
                     pending_row_repeat = None;
                     in_table = true;
                     row_group_depth = 0;
@@ -1865,9 +1867,9 @@ fn parse_content(
                         &mut style_losses,
                     );
                     let resolved_style = if a.style_name_invalid {
-                        Some(CellStyle::default())
+                        Some((0usize, CellStyle::default()))
                     } else {
-                        ods_named_cell_style(styles, a.style_name.as_deref())
+                        ods_named_cell_style_with_id(styles, a.style_name.as_deref())
                     };
                     let validation = a
                         .validation_name
@@ -1876,7 +1878,7 @@ fn parse_content(
                     let mut sink = CellSink {
                         cells: &mut cells,
                         cell_styles: &mut cell_styles,
-                        cell_style_intern: &mut cell_style_intern,
+                        cell_style_remap: &mut cell_style_remap,
                         merges: &mut merges,
                         read_hyperlinks: &mut read_hyperlinks,
                         read_comments: &mut read_comments,
@@ -1898,7 +1900,8 @@ fn parse_content(
                             comment: None,
                             validation,
                             images: &[],
-                            style: resolved_style.as_ref(),
+                            style_id: resolved_style.as_ref().map_or(0, |(id, _)| *id),
+                            style: resolved_style.as_ref().map(|(_, style)| style),
                             number_format_state: if a.style_name_invalid {
                                 Some(OdsNumberFormatState::Unresolved)
                             } else {
@@ -2248,14 +2251,14 @@ fn parse_content(
                             .as_deref()
                             .and_then(|name| validation_rules.get(name));
                         let resolved_style = if a.style_name_invalid {
-                            Some(CellStyle::default())
+                            Some((0usize, CellStyle::default()))
                         } else {
-                            ods_named_cell_style(styles, a.style_name.as_deref())
+                            ods_named_cell_style_with_id(styles, a.style_name.as_deref())
                         };
                         let mut sink = CellSink {
                             cells: &mut cells,
                             cell_styles: &mut cell_styles,
-                            cell_style_intern: &mut cell_style_intern,
+                            cell_style_remap: &mut cell_style_remap,
                             merges: &mut merges,
                             read_hyperlinks: &mut read_hyperlinks,
                             read_comments: &mut read_comments,
@@ -2277,7 +2280,8 @@ fn parse_content(
                                 comment: pending_comment.as_ref(),
                                 validation,
                                 images: &cell_images,
-                                style: resolved_style.as_ref(),
+                                style_id: resolved_style.as_ref().map_or(0, |(id, _)| *id),
+                                style: resolved_style.as_ref().map(|(_, style)| style),
                                 number_format_state: if a.style_name_invalid {
                                     Some(OdsNumberFormatState::Unresolved)
                                 } else {
@@ -2613,7 +2617,7 @@ fn parse_content(
                         ..Default::default()
                     });
                     deferred_row_layouts.clear();
-                    cell_style_intern.clear();
+                    cell_style_remap.clear();
                     pending_row_repeat = None;
                     in_table = false;
                     row_group_depth = 0;
@@ -2664,7 +2668,7 @@ fn parse_content(
 struct CellSink<'a> {
     cells: &'a mut Vec<CellEntry>,
     cell_styles: &'a mut Vec<CellStyle>,
-    cell_style_intern: &'a mut HashMap<CellStyle, u32>,
+    cell_style_remap: &'a mut Vec<Option<Option<u32>>>,
     merges: &'a mut Merges,
     read_hyperlinks: &'a mut Hyperlinks,
     read_comments: &'a mut Comments,
@@ -2698,22 +2702,27 @@ fn finish_cell(
         }
         let value_heap = crate::limits::retained_cell_value_heap_bytes(&value);
         let style_idx = metadata.style.and_then(|style| {
-            if let Some(&idx) = sink.cell_style_intern.get(style) {
-                return Some(idx);
+            let id = metadata.style_id;
+            if id >= sink.cell_style_remap.len() {
+                sink.cell_style_remap.resize(id + 1, None);
+            }
+            if let Some(mapped) = sink.cell_style_remap[id] {
+                return mapped;
             }
             let cost = crate::limits::retained_style_cost(style);
             // Charge unique valued-cell styles against the workbook text/metadata
             // pool (matching pre-interning accounting) so interned valued-cell
             // styles never starve the separate ODS layout/blank-style budget.
-            if !sink.wb_budget.charge_metadata(cost) {
+            let mapped = if sink.wb_budget.charge_metadata(cost) {
+                u32::try_from(sink.cell_styles.len()).ok().inspect(|_| {
+                    sink.cell_styles.push(style.clone());
+                })
+            } else {
                 add_ods_style_loss(sink.style_losses, StyleLossKind::LimitExceeded, 1);
-                return None;
-            }
-            let idx = u32::try_from(sink.cell_styles.len()).ok()?;
-            let owned = style.clone();
-            sink.cell_styles.push(owned.clone());
-            sink.cell_style_intern.insert(owned, idx);
-            Some(idx)
+                None
+            };
+            sink.cell_style_remap[id] = Some(mapped);
+            mapped
         });
         // Replicate a *valued* cell across the full repeat run, bounded by the
         // allocation budget (an empty cell has no value and just advances the
