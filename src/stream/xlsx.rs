@@ -795,10 +795,8 @@ impl<'a, R: Read + Seek> XlsxSheetCellsReader<'a, R> {
                         }
                         self.state.in_f = false;
                     }
-                    b"t" => {
-                        if !self.state.in_rph {
-                            self.state.inline_text_seen = true;
-                        }
+                    b"t" if !self.state.in_rph => {
+                        self.state.inline_text_seen = true;
                     }
                     _ => {}
                 },

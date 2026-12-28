@@ -112,6 +112,7 @@ exclude = [
     "scripts/test_summarize_render_oracle_failure.py",
     "scripts/test_workflow_policy.py",
     "scripts/test_verify_vscode_vsix.py",
+    "tests/oracles/public-api-*.json",
     "viewer/",
     "MIGRATION-*.md",
     "ROADMAP-*.md",
