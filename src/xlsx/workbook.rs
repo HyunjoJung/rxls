@@ -8,7 +8,7 @@ use super::{append_general_ref, attr, attr_true, local, text_of};
 
 /// A worksheet's visibility from the `<sheet state>` attribute.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub(super) enum Visibility {
+pub(crate) enum Visibility {
     #[default]
     Visible,
     Hidden,
@@ -16,10 +16,10 @@ pub(super) enum Visibility {
 }
 
 /// One ordered `<sheet>` entry from workbook metadata.
-pub(super) struct SheetRef {
-    pub(super) name: String,
-    pub(super) rid: String,
-    pub(super) visibility: Visibility,
+pub(crate) struct SheetRef {
+    pub(crate) name: String,
+    pub(crate) rid: String,
+    pub(crate) visibility: Visibility,
 }
 
 /// A sheet-local built-in defined name used for print and filter metadata.
@@ -30,9 +30,9 @@ pub(super) struct SheetDefinedName {
 }
 
 /// Workbook metadata parsed before individual worksheet parts are opened.
-pub(super) struct ParsedWorkbook {
-    pub(super) sheets: Vec<SheetRef>,
-    pub(super) date1904: bool,
+pub(crate) struct ParsedWorkbook {
+    pub(crate) sheets: Vec<SheetRef>,
+    pub(crate) date1904: bool,
     pub(super) structure_protected: bool,
     pub(super) active_sheet: Option<usize>,
     pub(super) defined_names: Vec<(String, String)>,
@@ -47,7 +47,14 @@ enum DefinedNameCapture {
 }
 
 /// Parse workbook properties, ordered sheets, and defined names.
+#[cfg(test)]
 pub(super) fn parse_workbook(xml: &str) -> ParsedWorkbook {
+    parse_workbook_with_limit(xml, crate::limits::MAX_SHEETS)
+}
+
+/// Parse workbook properties, ordered sheets, and defined names with a sheet
+/// count limit.
+pub(crate) fn parse_workbook_with_limit(xml: &str, max_sheets: usize) -> ParsedWorkbook {
     let mut r = Reader::from_str(xml);
     let mut sheets = Vec::new();
     let mut date1904 = false;
@@ -75,7 +82,7 @@ pub(super) fn parse_workbook(xml: &str) -> ParsedWorkbook {
                     active_sheet = attr(&e, b"activeTab").and_then(|s| s.parse::<usize>().ok());
                 }
                 b"sheet" => {
-                    if sheets.len() <= crate::limits::MAX_SHEETS {
+                    if sheets.len() <= max_sheets {
                         let name = crate::limits::truncate_utf8(
                             crate::xmlattr::sheet_name(&e).unwrap_or_default(),
                             crate::limits::MAX_NAME_BYTES,

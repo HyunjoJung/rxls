@@ -21,10 +21,11 @@ use crate::{
     ProtectionOptions, Sparkline, SparklineKind,
 };
 
+use cells::build_cell;
 pub(super) use cells::retained_cell_cost;
 #[cfg(test)]
 pub(super) use cells::RETAINED_CELL_RECORD_BYTES;
-use cells::{build_cell, CellType};
+pub(crate) use cells::{parse_xlsx_number, CellType};
 use rules::{
     parse_conditional_rule, parse_data_validation, push_current_conditional_format,
     push_current_data_validation, PendingCfRule,

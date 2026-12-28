@@ -24,11 +24,11 @@ const MAX_VERIFIED_XLSX_FONT_SIZE_POINTS: u16 = 409;
 
 /// Per-style number format, derived from `styles.xml`.
 #[derive(Default)]
-pub(super) struct Styles {
+pub(crate) struct Styles {
     /// `numFmtId` per `cellXfs` style index.
-    pub(super) xf_numfmt: Vec<u16>,
+    pub(crate) xf_numfmt: Vec<u16>,
     /// Custom `formatCode` strings keyed by `numFmtId`.
-    pub(super) custom: HashMap<u16, String>,
+    pub(crate) custom: HashMap<u16, String>,
     /// Custom OOXML indexed color table from `<colors><indexedColors>`.
     pub(super) indexed_colors: Vec<Color>,
     /// Full differential styles and typed parse losses per `dxfs` index.
@@ -175,7 +175,7 @@ fn retain_cell_xf_number_format(styles: &mut Styles, e: &quick_xml::events::Byte
     styles.xf_numfmt.push(id);
 }
 
-pub(super) fn parse_styles(xml: &str, theme: &ThemeColors) -> Styles {
+pub(crate) fn parse_styles(xml: &str, theme: &ThemeColors) -> Styles {
     let mut r = Reader::from_str(xml);
     let mut styles = Styles::default();
     if !theme.source_valid() {

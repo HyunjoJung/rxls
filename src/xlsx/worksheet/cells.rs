@@ -4,7 +4,7 @@ use crate::{format, Cell, CellEntry, CellText};
 
 /// Parsed OOXML `<c t="…">` cell type (ECMA-376 §18.18.11 `ST_CellType`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(super) enum CellType {
+pub(crate) enum CellType {
     /// Numeric cell (`t="n"`, omitted, or unrecognized fallback).
     #[default]
     Number,
@@ -23,7 +23,7 @@ pub(super) enum CellType {
 }
 
 impl CellType {
-    pub(super) fn from_attr(value: &str) -> Self {
+    pub(crate) fn from_attr(value: &str) -> Self {
         match value {
             "s" => Self::SharedString,
             "inlineStr" => Self::InlineString,
@@ -41,7 +41,7 @@ impl CellType {
 /// `2^53 = 9_007_199_254_740_992 > 10^15`). Decimals, exponents, and longer
 /// values delegate to `str::parse::<f64>()`.
 #[inline]
-fn parse_xlsx_number(raw: &str) -> Option<f64> {
+pub(crate) fn parse_xlsx_number(raw: &str) -> Option<f64> {
     let s = raw.trim();
     let bytes = s.as_bytes();
     if !bytes.is_empty() {

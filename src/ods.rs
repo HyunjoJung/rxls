@@ -54,7 +54,6 @@ const MAX_ROW_REPEAT: u32 = 1 << 20;
 const CELL_COST: usize = 2048;
 const MAX_TABLE_COLUMNS: usize = 16_384;
 const MAX_IMAGE_PART: u64 = 64 << 20;
-const MAX_IMAGE_BYTES: usize = crate::MAX_TEXT_BYTES;
 const MAX_ODS_DRAWINGS: usize = 16_384;
 const MAX_ODS_DRAWING_TEXT: usize = 4_096;
 
@@ -139,9 +138,10 @@ fn normalize_package_path(path: &str) -> Option<String> {
 fn read_image_parts_with_budget(
     zip: &mut zip::ZipArchive<std::io::Cursor<&[u8]>>,
     inflate_budget: &mut crate::ziputil::ZipInflateBudget,
+    max_image_bytes: usize,
 ) -> ImageParts {
     let mut images = HashMap::new();
-    let mut remaining = MAX_IMAGE_BYTES;
+    let mut remaining = max_image_bytes;
     for idx in 0..zip.len() {
         let Ok(file) = zip.by_index(idx) else {
             continue;
@@ -224,22 +224,30 @@ fn read_ods_xml_part(
     inflate_budget.read_string(zip, idx, max_part)
 }
 
+#[cfg_attr(not(feature = "xlsx"), allow(dead_code))]
 pub(crate) fn open(bytes: &[u8]) -> Result<Workbook> {
+    open_with_options(bytes, &crate::OpenOptions::default())
+}
+
+pub(crate) fn open_with_options(bytes: &[u8], options: &crate::OpenOptions) -> Result<Workbook> {
     crate::ziputil::check_zip_entry_budget(bytes, crate::ziputil::MAX_ZIP_ENTRIES)?;
     let mut zip = zip::ZipArchive::new(std::io::Cursor::new(bytes))
         .map_err(|_| Error::Zip("not a valid .ods ZIP container"))?;
-    crate::ziputil::validate_compression(&mut zip)?;
+    crate::ziputil::validate_compression_with_limit(&mut zip, options.inflated_bytes_limit())?;
     if has_encrypted_manifest(&mut zip) {
         return Err(Error::EncryptedOpenDocument);
     }
-    let mut inflate_budget = crate::ziputil::ZipInflateBudget::default();
-    let content = read_ods_xml_part(&mut zip, "content.xml", 256 << 20, &mut inflate_budget)
+    let mut inflate_budget =
+        crate::ziputil::ZipInflateBudget::with_limit(options.inflated_bytes_limit());
+    let max_part = inflate_budget.max_part();
+    let meta_cap = (16 << 20).min(max_part);
+    let content = read_ods_xml_part(&mut zip, "content.xml", max_part, &mut inflate_budget)
         .ok_or(Error::MissingWorkbook)?;
-    let styles_xml = read_ods_xml_part(&mut zip, "styles.xml", 256 << 20, &mut inflate_budget)
+    let styles_xml = read_ods_xml_part(&mut zip, "styles.xml", max_part, &mut inflate_budget)
         .unwrap_or_default();
     let meta_xml =
-        read_ods_xml_part(&mut zip, "meta.xml", 16 << 20, &mut inflate_budget).unwrap_or_default();
-    let settings_xml = read_ods_xml_part(&mut zip, "settings.xml", 16 << 20, &mut inflate_budget)
+        read_ods_xml_part(&mut zip, "meta.xml", meta_cap, &mut inflate_budget).unwrap_or_default();
+    let settings_xml = read_ods_xml_part(&mut zip, "settings.xml", meta_cap, &mut inflate_budget)
         .unwrap_or_default();
     if [&content, &styles_xml, &meta_xml, &settings_xml]
         .into_iter()
@@ -247,12 +255,13 @@ pub(crate) fn open(bytes: &[u8]) -> Result<Workbook> {
     {
         return Err(Error::Xml("xml has too many entity references"));
     }
-    let image_parts = read_image_parts_with_budget(&mut zip, &mut inflate_budget);
+    let image_parts =
+        read_image_parts_with_budget(&mut zip, &mut inflate_budget, options.image_bytes_limit());
     let mut style_definitions = OdsStyleDefinitions::default();
     read_ods_style_definitions(&styles_xml, &mut style_definitions);
     read_ods_style_definitions(&content, &mut style_definitions);
     let styles = style_definitions.into_resolved();
-    let mut workbook = parse_content(&content, &styles, &image_parts)?;
+    let mut workbook = parse_content(&content, &styles, &image_parts, options)?;
     workbook.properties = parse_meta_properties(&meta_xml);
     apply_ods_settings(&mut workbook, parse_settings(&settings_xml));
     Ok(workbook)
@@ -1286,14 +1295,17 @@ fn parse_content(
     xml: &str,
     styles: &OdsResolvedStyles,
     image_parts: &ImageParts,
+    options: &crate::OpenOptions,
 ) -> Result<Workbook> {
     let mut r = Reader::from_str(xml);
     let mut sheets: Vec<Sheet> = Vec::new();
+    let mut total_tables: usize = 0;
+    let mut skip_table_depth: usize = 0;
     let mut defined_names: Vec<(String, String)> = Vec::new();
     let mut validation_rules: ValidationRules = HashMap::new();
     let mut autofilters: AutoFilters = HashMap::new();
     let mut database_ranges: Vec<DatabaseRange> = Vec::new();
-    let mut wb_budget = crate::limits::WorkbookBudget::new();
+    let mut wb_budget = crate::limits::WorkbookBudget::from_options(options);
 
     // Per-sheet state.
     let mut cells: Vec<CellEntry> = Vec::new();
@@ -1417,13 +1429,23 @@ fn parse_content(
                     }
                 }
                 b"table" => {
-                    if sheets.len() >= crate::limits::MAX_SHEETS {
+                    if skip_table_depth > 0 {
+                        skip_table_depth += 1;
+                        continue;
+                    }
+                    if total_tables >= options.sheet_limit() {
                         return Err(Error::Xml("workbook has too many sheets"));
                     }
-                    name = crate::limits::truncate_utf8(
+                    total_tables += 1;
+                    let table_name = crate::limits::truncate_utf8(
                         crate::xmlattr::sheet_name(&e).unwrap_or_default(),
                         crate::limits::MAX_NAME_BYTES,
                     );
+                    if !options.includes_sheet(&table_name) {
+                        skip_table_depth = 1;
+                        continue;
+                    }
+                    name = table_name;
                     style_losses = styles.losses.clone();
                     let table_style_name = attr(&e, b"style-name");
                     let default_cell_name = attr(&e, b"default-cell-style-name");
@@ -1547,7 +1569,7 @@ fn parse_content(
                             .min(MAX_REPEAT);
                     }
                 }
-                b"table-row" => {
+                b"table-row" if in_table => {
                     col = 0;
                     row_start = cells.len();
                     row_hyperlink_start = read_hyperlinks.len();
@@ -1791,13 +1813,20 @@ fn parse_content(
                     }
                 }
                 b"table" => {
-                    if sheets.len() >= crate::limits::MAX_SHEETS {
+                    if skip_table_depth > 0 {
+                        continue;
+                    }
+                    if total_tables >= options.sheet_limit() {
                         return Err(Error::Xml("workbook has too many sheets"));
                     }
+                    total_tables += 1;
                     let name = crate::limits::truncate_utf8(
                         crate::xmlattr::sheet_name(&e).unwrap_or_default(),
                         crate::limits::MAX_NAME_BYTES,
                     );
+                    if !options.includes_sheet(&name) {
+                        continue;
+                    }
                     let mut style_losses = styles.losses.clone();
                     let table_style_name = attr(&e, b"style-name");
                     let default_cell_name = attr(&e, b"default-cell-style-name");
@@ -1998,7 +2027,7 @@ fn parse_content(
                             .min(MAX_REPEAT);
                     }
                 }
-                b"table-row" => {
+                b"table-row" if in_table => {
                     let rep = attr(&e, b"number-rows-repeated")
                         .and_then(|s| s.parse().ok())
                         .unwrap_or(1)
@@ -2325,7 +2354,7 @@ fn parse_content(
                         in_annotation_creator = false;
                     }
                 }
-                b"table-row" => {
+                b"table-row" if in_table => {
                     let row_has_content = cells.len() > row_start
                         || read_comments.len() > row_comment_start
                         || read_data_validations.len() > row_validation_start
@@ -2532,6 +2561,9 @@ fn parse_content(
                 }
                 b"table-row-group" if row_group_depth > 0 => {
                     row_group_depth = row_group_depth.saturating_sub(1);
+                }
+                b"table" if skip_table_depth > 0 => {
+                    skip_table_depth -= 1;
                 }
                 b"table" if in_table => {
                     // Retain bounded trailing empty row layouts (preserving small

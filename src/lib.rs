@@ -79,6 +79,7 @@ mod model;
 #[cfg(feature = "ods")]
 mod ods;
 mod ole;
+mod options;
 #[cfg(feature = "xlsx")]
 mod package;
 mod provenance;
@@ -87,6 +88,8 @@ mod report;
 #[cfg(feature = "xlsx")]
 mod spreadsheet;
 mod sst;
+#[cfg(feature = "xlsx")]
+mod stream;
 pub mod wasm;
 #[cfg(feature = "xlsx")]
 mod write;
@@ -146,6 +149,7 @@ pub use model::{
 };
 #[cfg(feature = "chrono")]
 pub use model::{excel_serial_to_duration, excel_serial_to_naive_datetime};
+pub use options::OpenOptions;
 pub use provenance::{ContainerParseMode, ParseProvenance, RecoveryCode, MAX_PARSE_RECOVERY_CODES};
 pub use report::{
     ReportEvaluation, ReportFeatures, ReportProperties, ReportStats, WorkbookReport,
@@ -160,6 +164,8 @@ pub fn number_format_displays_datetime(value: f64, format_code: &str) -> bool {
 
 #[cfg(feature = "xlsx")]
 pub use spreadsheet::{EditCapability, EditReadOnlyReason, Spreadsheet};
+#[cfg(feature = "xlsx")]
+pub use stream::{SheetCellsReader, StreamCell, StreamValue, WorkbookReader};
 /// The error type returned by [`Workbook::to_xlsx_checked`].
 #[cfg(feature = "xlsx")]
 pub use write::WriteError;
@@ -236,21 +242,56 @@ impl Workbook {
     /// # }
     /// ```
     pub fn open(bytes: &[u8]) -> Result<Self> {
+        Self::open_with_options(bytes, &OpenOptions::default())
+    }
+
+    /// Parse a workbook from raw bytes using caller-supplied [`OpenOptions`].
+    ///
+    /// Detects the format (`.xlsb`, `.ods`, `.xlsx`, or legacy `.xls`) and
+    /// applies the resource budgets, codepage override, and optional worksheet
+    /// filter configured on `options`.
+    ///
+    /// # Errors
+    ///
+    /// Returns a typed [`Error`] for malformed, encrypted, unsupported, or
+    /// over-budget input. Enabled format features determine which ZIP-based
+    /// workbook kinds are recognized.
+    ///
+    /// # Panics
+    ///
+    /// This function does not intentionally panic for malformed input. Resource
+    /// exhaustion remains outside Rust's recoverable error model.
+    ///
+    /// # Examples
+    ///
+    /// ```no_run
+    /// # fn workbook_bytes() -> Vec<u8> { todo!() }
+    /// # fn main() -> Result<(), rxls::Error> {
+    /// let bytes = workbook_bytes();
+    /// let opts = rxls::OpenOptions::new()
+    ///     .max_retained_bytes(32 << 20)
+    ///     .max_sheets(64);
+    /// let workbook = rxls::Workbook::open_with_options(&bytes, &opts)?;
+    /// println!("{} worksheets", workbook.sheets.len());
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub fn open_with_options(bytes: &[u8], options: &OpenOptions) -> Result<Self> {
         // `.xlsb` and `.xlsx` are both ZIP packages, so probe `.xlsb` (binary
         // `workbook.bin`) before the generic OOXML magic.
         #[cfg(feature = "xlsb")]
         if xlsb::is_xlsb(bytes) {
-            return xlsb::open(bytes);
+            return xlsb::open_with_options(bytes, options);
         }
         #[cfg(feature = "ods")]
         if ods::is_ods(bytes) {
-            return ods::open(bytes);
+            return ods::open_with_options(bytes, options);
         }
         #[cfg(feature = "xlsx")]
         if xlsx::is_xlsx(bytes) {
-            return xlsx::open(bytes);
+            return xlsx::open_with_options(bytes, options);
         }
-        Self::open_with_codepage(bytes, None)
+        xls::open_with_options(bytes, options)
     }
 
     /// Serialize this workbook to a modern **`.xlsx`** (SpreadsheetML) byte

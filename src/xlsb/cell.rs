@@ -10,7 +10,7 @@ use super::{
     MAX_XLSB_ROW_INDEX,
 };
 
-pub(super) fn parse_brt_parsed_formula(p: &[u8], offset: usize) -> Option<(&[u8], &[u8])> {
+pub(crate) fn parse_brt_parsed_formula(p: &[u8], offset: usize) -> Option<(&[u8], &[u8])> {
     let cce = usize::try_from(u32le(p, offset)?).ok()?;
     if cce > crate::limits::MAX_PTG_RGCE_BYTES {
         return None;
@@ -27,7 +27,7 @@ pub(super) fn parse_brt_parsed_formula(p: &[u8], offset: usize) -> Option<(&[u8]
     Some((rgce, p.get(extra_start..extra_end)?))
 }
 
-pub(super) fn parse_brt_formula_definition(
+pub(crate) fn parse_brt_formula_definition(
     rt: u32,
     p: &[u8],
     last_formula_cell: Option<(u32, u16)>,
@@ -63,7 +63,7 @@ pub(super) fn parse_brt_formula_definition(
     })
 }
 
-fn decompile_brt_formula_source(
+pub(crate) fn decompile_brt_formula_source(
     rgce: &[u8],
     rgb_extra: &[u8],
     context: &crate::ptg::Context<'_>,

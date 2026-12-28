@@ -1,8 +1,8 @@
 /// A worksheet range represented as zero-based row and column bounds.
-pub(super) type SheetRange = (u32, u16, u32, u16);
+pub(crate) type SheetRange = (u32, u16, u32, u16);
 
 /// A1-style reference -> 0-based `(row, col)`.
-pub(super) fn parse_ref(r: &str) -> Option<(u32, u16)> {
+pub(crate) fn parse_ref(r: &str) -> Option<(u32, u16)> {
     let mut col: u32 = 0;
     let mut row: u32 = 0;
     let mut seen_col = false;
@@ -32,7 +32,7 @@ pub(super) fn parse_ref(r: &str) -> Option<(u32, u16)> {
 }
 
 /// `A1:C3` (or a lone `A1`) -> `(first_row, first_col, last_row, last_col)`.
-pub(super) fn parse_range(s: &str) -> Option<SheetRange> {
+pub(crate) fn parse_range(s: &str) -> Option<SheetRange> {
     let mut it = s.split(':');
     let first = parse_ref(it.next()?)?;
     let last = match it.next() {
@@ -260,7 +260,7 @@ fn try_shift_whole_col_ref(ch: &[char], start: usize, dcol: i64) -> Option<(usiz
 }
 
 /// Shift relative A1 references while reconstructing a shared-formula follower.
-pub(super) fn shift_formula(f: &str, drow: i64, dcol: i64) -> String {
+pub(crate) fn shift_formula(f: &str, drow: i64, dcol: i64) -> String {
     let ch: Vec<char> = f.chars().collect();
     let mut out = String::with_capacity(f.len());
     let mut i = 0;
