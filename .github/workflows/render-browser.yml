@@ -28,6 +28,10 @@ env:
   RENDER_MSRV: "1.88.0"
   WASM_BINDGEN_BUILD_RUST: "1.88.0"
   WASM_BINDGEN_VERSION: "0.2.131"
+  WASM_OPT_VERSION: "133"
+  WASM_OPT_TAG: "version_133"
+  WASM_OPT_ARCHIVE_SIZE: "111200018"
+  WASM_OPT_ARCHIVE_SHA256: "2dc9c7813f5375db93d96ead4b78222fcc3e2677bbb832297af4797782a37489"
   NODE_VERSION: "24.18.0"
   NPM_VERSION: "11.16.0"
   CHROMIUM_VERSION: "150.0.7871.115"
@@ -75,7 +79,7 @@ jobs:
         run: |
           test "$(node --version)" = "v$NODE_VERSION"
           test "$(npm --version)" = "$NPM_VERSION"
-          node -e 'const fs=require("node:fs"); const p=JSON.parse(fs.readFileSync("package.json")); const l=JSON.parse(fs.readFileSync("toolchain-lock.json")); const a=l.chromium.archive; if (p.private === true || p.publishConfig?.access !== "public" || p.publishConfig?.provenance !== true || l.rust !== process.env.RENDER_MSRV || l.wasmBindgen.buildRust !== process.env.WASM_BINDGEN_BUILD_RUST || l.wasmBindgen.version !== process.env.WASM_BINDGEN_VERSION || l.chromium.version !== process.env.CHROMIUM_VERSION || a.platform !== "linux64" || a.file !== "chrome-linux64.zip" || a.sha256 !== process.env.CHROMIUM_ARCHIVE_SHA256 || String(a.sizeBytes) !== process.env.CHROMIUM_ARCHIVE_SIZE) process.exit(1)'
+          node -e 'const fs=require("node:fs"); const p=JSON.parse(fs.readFileSync("package.json")); const l=JSON.parse(fs.readFileSync("toolchain-lock.json")); const a=l.chromium.archive; const o=l.wasmOpt; if (p.private === true || p.publishConfig?.access !== "public" || p.publishConfig?.provenance !== true || l.rust !== process.env.RENDER_MSRV || l.wasmBindgen.buildRust !== process.env.WASM_BINDGEN_BUILD_RUST || l.wasmBindgen.version !== process.env.WASM_BINDGEN_VERSION || o?.version !== process.env.WASM_OPT_VERSION || o?.tag !== process.env.WASM_OPT_TAG || o?.archive?.platform !== "linux64" || o?.archive?.file !== `binaryen-${process.env.WASM_OPT_TAG}-x86_64-linux.tar.gz` || String(o?.archive?.sizeBytes) !== process.env.WASM_OPT_ARCHIVE_SIZE || o?.archive?.sha256 !== process.env.WASM_OPT_ARCHIVE_SHA256 || l.chromium.version !== process.env.CHROMIUM_VERSION || a.platform !== "linux64" || a.file !== "chrome-linux64.zip" || a.sha256 !== process.env.CHROMIUM_ARCHIVE_SHA256 || String(a.sizeBytes) !== process.env.CHROMIUM_ARCHIVE_SIZE) process.exit(1)'
           cargo fmt -- --check
       - name: Test native facade and JavaScript protocol
         working-directory: bindings/render-wasm
@@ -114,12 +118,36 @@ jobs:
           test "$("$tool_root/bin/wasm-bindgen" --version)" = \
             "wasm-bindgen $WASM_BINDGEN_VERSION"
           echo "$tool_root/bin" >> "$GITHUB_PATH"
+      - name: Install exact Binaryen wasm-opt
+        shell: bash
+        run: |
+          set -euo pipefail
+          test -n "$RUNNER_TEMP"
+          opt_root="$RUNNER_TEMP/rxls-binaryen-$WASM_OPT_TAG"
+          rm -rf "$opt_root"
+          mkdir -p "$opt_root"
+          archive="$opt_root/binaryen-$WASM_OPT_TAG-x86_64-linux.tar.gz"
+          curl --fail --location --retry 3 \
+            --output "$archive" \
+            "https://github.com/WebAssembly/binaryen/releases/download/${WASM_OPT_TAG}/binaryen-${WASM_OPT_TAG}-x86_64-linux.tar.gz"
+          test "$(stat --format=%s "$archive")" = "$WASM_OPT_ARCHIVE_SIZE"
+          printf '%s  %s\n' "$WASM_OPT_ARCHIVE_SHA256" "$archive" \
+            | sha256sum --check --strict
+          tar -xzf "$archive" -C "$opt_root" --strip-components=1 \
+            "binaryen-${WASM_OPT_TAG}/bin/wasm-opt" \
+            "binaryen-${WASM_OPT_TAG}/lib"
+          test "$("$opt_root/bin/wasm-opt" --version)" = \
+            "wasm-opt version $WASM_OPT_VERSION ($WASM_OPT_TAG)"
+          echo "$opt_root/bin" >> "$GITHUB_PATH"
+          echo "RXLS_WASM_OPT=$opt_root/bin/wasm-opt" >> "$GITHUB_ENV"
       - name: Build exact wasm32 package
         working-directory: bindings/render-wasm
         shell: bash
         run: |
           set -euo pipefail
           test -n "$RUNNER_TEMP"
+          test "$(command -v wasm-opt)" = \
+            "$RUNNER_TEMP/rxls-binaryen-$WASM_OPT_TAG/bin/wasm-opt"
           export PATH="$RUNNER_TEMP/rxls-wasm-bindgen-cli-$WASM_BINDGEN_VERSION/bin:$PATH"
           test "$(command -v wasm-bindgen)" = \
             "$RUNNER_TEMP/rxls-wasm-bindgen-cli-$WASM_BINDGEN_VERSION/bin/wasm-bindgen"

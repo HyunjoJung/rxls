@@ -8,6 +8,16 @@
     "buildRust": "1.88.0",
     "version": "0.2.131"
   },
+  "wasmOpt": {
+    "version": "133",
+    "tag": "version_133",
+    "archive": {
+      "platform": "linux64",
+      "file": "binaryen-version_133-x86_64-linux.tar.gz",
+      "sizeBytes": 111200018,
+      "sha256": "2dc9c7813f5375db93d96ead4b78222fcc3e2677bbb832297af4797782a37489"
+    }
+  },
   "chromium": {
     "product": "Google Chrome",
     "testingProduct": "Google Chrome for Testing",

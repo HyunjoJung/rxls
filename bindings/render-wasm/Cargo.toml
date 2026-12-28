@@ -28,3 +28,8 @@ lto = true
 codegen-units = 1
 panic = "abort"
 strip = "symbols"
+
+# `scripts/build-wasm.mjs` runs the version-pinned Binaryen `wasm-opt -Oz`
+# step explicitly so local and CI builds never fetch an unpinned optimizer.
+[package.metadata.wasm-pack.profile.release]
+wasm-opt = false
