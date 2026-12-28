@@ -1,5 +1,7 @@
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::hash_map::RandomState;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt;
+use std::hash::BuildHasher;
 use std::sync::OnceLock;
 
 use super::{
@@ -210,6 +212,64 @@ impl DisplayCellIndex {
     }
 }
 
+const CELL_STYLE_INDEX_THRESHOLD: usize = 16;
+
+/// Lazily allocated hash index from `CellStyle` hash to indices in
+/// [`Sheet::cell_styles`], avoiding quadratic authoring lookups and duplicate
+/// `CellStyle` key clones while keeping reader-created sheets at zero heap cost.
+#[derive(Debug, Clone)]
+pub(crate) struct CellStyleIndex {
+    hasher: RandomState,
+    buckets: HashMap<u64, CellStyleBucket>,
+}
+
+#[derive(Debug, Clone)]
+enum CellStyleBucket {
+    One(u32),
+    Many(Vec<u32>),
+}
+
+impl CellStyleIndex {
+    fn from_styles(styles: &[CellStyle]) -> Self {
+        let hasher = RandomState::new();
+        let mut buckets = HashMap::with_capacity(styles.len().saturating_mul(2));
+        for (pos, style) in styles.iter().enumerate() {
+            if let Ok(idx) = u32::try_from(pos) {
+                let hash = hasher.hash_one(style);
+                Self::insert_bucket(&mut buckets, hash, idx);
+            }
+        }
+        Self { hasher, buckets }
+    }
+
+    fn insert_bucket(buckets: &mut HashMap<u64, CellStyleBucket>, hash: u64, idx: u32) {
+        match buckets.get_mut(&hash) {
+            None => {
+                buckets.insert(hash, CellStyleBucket::One(idx));
+            }
+            Some(CellStyleBucket::One(first)) => {
+                let first = *first;
+                buckets.insert(hash, CellStyleBucket::Many(vec![first, idx]));
+            }
+            Some(CellStyleBucket::Many(list)) => {
+                list.push(idx);
+            }
+        }
+    }
+
+    fn find(&self, hash: u64, styles: &[CellStyle], target: &CellStyle) -> Option<u32> {
+        match self.buckets.get(&hash)? {
+            CellStyleBucket::One(idx) => {
+                (styles.get(*idx as usize) == Some(target)).then_some(*idx)
+            }
+            CellStyleBucket::Many(list) => list
+                .iter()
+                .copied()
+                .find(|&idx| styles.get(idx as usize) == Some(target)),
+        }
+    }
+}
+
 /// One worksheet: a name, its non-empty cells, and layout/structure (authoring).
 #[derive(Debug, Clone)]
 pub struct Sheet {
@@ -229,6 +289,8 @@ pub struct Sheet {
     /// Keeps repeated cell styles out of each `CellEntry` so reader cells do
     /// not clone `CellStyle` or font names per cell.
     pub(crate) cell_styles: Vec<CellStyle>,
+    /// Lazily built hash index for [`Self::intern_cell_style`] during authoring.
+    pub(crate) cell_style_index: Option<Box<CellStyleIndex>>,
     /// Lazily built compact last-write-wins coordinate index used by whole-sheet,
     /// range, and point display access. Readers finish populating `cells` before
     /// any public access; authoring writes invalidate this cache before appending
@@ -678,6 +740,7 @@ impl Default for Sheet {
             sheet_type: None,
             cells: Vec::default(),
             cell_styles: Vec::default(),
+            cell_style_index: None,
             display_cell_index: OnceLock::new(),
             lazy_formatted_texts: OnceLock::new(),
             col_widths: BTreeMap::default(),
@@ -975,6 +1038,15 @@ impl Sheet {
         self.display_cell_from_index_with_read_hyperlink(entry_index, read_hyperlink_index)
     }
 
+    /// Clear all cell-index caches whenever [`Self::cells`] is modified,
+    /// truncated, or reordered so neither coordinate lookup nor lazy display
+    /// text slots can drift out of sync with `self.cells`.
+    #[inline]
+    fn invalidate_cell_caches(&mut self) {
+        self.display_cell_index.take();
+        self.lazy_formatted_texts.take();
+    }
+
     /// Resolve the interned explicit style attached to a cell entry, if any.
     pub(crate) fn entry_style(&self, entry: &CellEntry) -> Option<&CellStyle> {
         entry
@@ -983,17 +1055,36 @@ impl Sheet {
     }
 
     /// Intern an explicit per-cell style into [`Self::cell_styles`].
+    ///
+    /// Small tables scan linearly with zero index allocation; once a sheet
+    /// reaches [`CELL_STYLE_INDEX_THRESHOLD`] distinct styles during authoring,
+    /// a lazily allocated hash index keeps lookups `O(1)` average without
+    /// cloning `CellStyle` keys.
     pub(crate) fn intern_cell_style(&mut self, style: Option<CellStyle>) -> Option<u32> {
         let style = style?;
-        if let Some(pos) = self
-            .cell_styles
-            .iter()
-            .position(|existing| existing == &style)
-        {
-            return u32::try_from(pos).ok();
+        if self.cell_style_index.is_none() && self.cell_styles.len() < CELL_STYLE_INDEX_THRESHOLD {
+            if let Some(pos) = self
+                .cell_styles
+                .iter()
+                .position(|existing| existing == &style)
+            {
+                return u32::try_from(pos).ok();
+            }
+            let idx = u32::try_from(self.cell_styles.len()).ok()?;
+            self.cell_styles.push(style);
+            return Some(idx);
         }
-        let idx = u32::try_from(self.cell_styles.len()).ok()?;
-        self.cell_styles.push(style);
+        let styles = &mut self.cell_styles;
+        let index = self
+            .cell_style_index
+            .get_or_insert_with(|| Box::new(CellStyleIndex::from_styles(styles)));
+        let hash = index.hasher.hash_one(&style);
+        if let Some(existing) = index.find(hash, styles, &style) {
+            return Some(existing);
+        }
+        let idx = u32::try_from(styles.len()).ok()?;
+        styles.push(style);
+        CellStyleIndex::insert_bucket(&mut index.buckets, hash, idx);
         Some(idx)
     }
 
@@ -2016,7 +2107,7 @@ impl Sheet {
     /// Write a format-only blank cell at `(row, col)` with an inline style.
     pub fn write_blank_styled(&mut self, row: u32, col: u16, style: &CellStyle) {
         self.rich.remove(&(row, col));
-        self.display_cell_index.take();
+        self.invalidate_cell_caches();
         if self.xlsb_cell_font_sizes_pt.len() == self.cells.len() {
             let source_font_sizes = std::mem::take(&mut self.xlsb_cell_font_sizes_pt);
             let mut retained_font_sizes = Vec::with_capacity(source_font_sizes.len());
@@ -2439,8 +2530,7 @@ impl Sheet {
             self.display_date1904,
         ));
         let style_idx = self.intern_cell_style(style);
-        self.display_cell_index.take();
-        self.lazy_formatted_texts.take();
+        self.invalidate_cell_caches();
         self.cells.push(CellEntry {
             row,
             col,
@@ -2499,7 +2589,7 @@ impl Sheet {
                     .map(str::to_string)
             })
             .collect();
-        self.lazy_formatted_texts.take();
+        self.invalidate_cell_caches();
         for (cell, num_fmt) in self.cells.iter_mut().zip(formats) {
             cell.text = CellText::Explicit(display_text_with_num_fmt(
                 &cell.value,
