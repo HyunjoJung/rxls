@@ -483,6 +483,36 @@ fn streaming_budget_queries_and_into_inner() {
     assert_eq!(cursor.into_inner(), bytes);
 }
 
+#[test]
+fn streaming_types_are_send_and_formula_variant_is_non_exhaustive() {
+    fn assert_send<T: Send>() {}
+
+    assert_send::<WorkbookReader<std::io::Cursor<Vec<u8>>>>();
+    assert_send::<WorkbookReader<std::io::Cursor<&'static [u8]>>>();
+    assert_send::<rxls::SheetCellsReader<'static, std::io::Cursor<Vec<u8>>>>();
+    assert_send::<rxls::SheetCellsReader<'static, std::io::Cursor<&'static [u8]>>>();
+
+    let mut wb = Workbook::new();
+    wb.add_sheet("Formula")
+        .write_formula(0, 0, "1+2", Cell::Number(3.0));
+    let bytes = wb.to_xlsx();
+    let mut reader = WorkbookReader::from_bytes(&bytes).unwrap();
+    let cell = reader
+        .worksheet_cells("Formula")
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap();
+    assert!(matches!(
+        cell.value(),
+        StreamValue::Formula {
+            formula,
+            cached,
+            ..
+        } if formula == "1+2" && cached.as_f64() == Some(3.0)
+    ));
+}
+
 #[cfg(feature = "xlsb")]
 #[test]
 fn xlsb_streaming_handles_eintr_on_every_read() {

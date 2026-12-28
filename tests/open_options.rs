@@ -137,6 +137,35 @@ fn xlsx_open_options_limits_and_sheet_filter() {
 
 #[cfg(feature = "xlsx")]
 #[test]
+fn xlsx_open_options_sheet_filter_prunes_unselected_local_defined_names() {
+    let mut wb = Workbook::new();
+    wb.add_sheet("Alpha").write_number(0, 0, 10.0);
+    wb.add_sheet("Beta").write_number(0, 0, 20.0);
+    wb.define_name("GlobalRate", "Alpha!$A$1");
+    wb.define_local_name("Alpha", "LocalRate", "Alpha!$A$1");
+    wb.define_local_name("Beta", "LocalRate", "Beta!$A$1");
+    let bytes = wb.to_xlsx_checked().unwrap();
+
+    let filtered = OpenOptions::new()
+        .sheet_names(["Beta"])
+        .open(&bytes)
+        .unwrap();
+    assert_eq!(filtered.sheets.len(), 1);
+    assert_eq!(filtered.sheets[0].name, "Beta");
+    assert_eq!(filtered.local_defined_names().len(), 1);
+    assert_eq!(filtered.local_defined_names()[0].sheet, "Beta");
+    assert_eq!(filtered.local_defined_names()[0].name, "LocalRate");
+
+    // Re-exporting via to_xlsx_checked() must succeed without UnknownDefinedNameSheet.
+    let reexported = filtered.to_xlsx_checked().unwrap();
+    let reopened = Workbook::open(&reexported).unwrap();
+    assert_eq!(reopened.sheets.len(), 1);
+    assert_eq!(reopened.local_defined_names().len(), 1);
+    assert_eq!(reopened.local_defined_names()[0].sheet, "Beta");
+}
+
+#[cfg(feature = "xlsx")]
+#[test]
 fn xlsx_open_options_image_budget() {
     use rxls::{Image, ImageFmt};
 
