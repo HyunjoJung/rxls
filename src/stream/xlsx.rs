@@ -271,6 +271,7 @@ struct XlsxStreamState {
     shared_masters: HashMap<u32, (String, u32, u16)>,
     array_formulas: Vec<(SheetRange, String)>,
     formula_table_bytes_remaining: usize,
+    formula_work_remaining: usize,
     array_blocks: HashMap<u32, Vec<usize>>,
     array_block_entries: usize,
     large_col_entries: usize,
@@ -306,6 +307,7 @@ impl XlsxStreamState {
             shared_masters: HashMap::new(),
             array_formulas: Vec::new(),
             formula_table_bytes_remaining: MAX_STREAM_FORMULA_TABLE_BYTES,
+            formula_work_remaining: crate::limits::MAX_WORKBOOK_FORMULA_DECOMPILE_BYTES,
             array_blocks: HashMap::new(),
             array_block_entries: 0,
             large_col_entries: 0,
@@ -480,11 +482,19 @@ impl XlsxStreamState {
                 self.formula.clone()
             }
             Some(si) => match self.shared_masters.get(&si) {
-                Some((mf, br, bc)) => shift_formula(
-                    mf,
-                    i64::from(row) - i64::from(*br),
-                    i64::from(col) - i64::from(*bc),
-                ),
+                Some((mf, br, bc)) => {
+                    let work_cost = mf.len().max(16);
+                    if work_cost <= self.formula_work_remaining {
+                        self.formula_work_remaining -= work_cost;
+                        shift_formula(
+                            mf,
+                            i64::from(row) - i64::from(*br),
+                            i64::from(col) - i64::from(*bc),
+                        )
+                    } else {
+                        String::new()
+                    }
+                }
                 None => self.formula.clone(),
             },
             None => {

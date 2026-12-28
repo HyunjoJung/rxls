@@ -71,6 +71,12 @@ impl OpenOptions {
     /// Set the cumulative ZIP inflated-bytes limit across all package entries
     /// read from a ZIP-based workbook (`.xlsx`, `.xlsb`, `.ods`) in bytes
     /// (default: 512 MiB).
+    ///
+    /// Before inflating any entry, the ZIP central directory is pre-validated
+    /// so packages whose declared uncompressed entry sizes exceed either this
+    /// cumulative limit or the per-entry cap are rejected up front. When
+    /// `bytes <= 512 MiB`, the per-entry cap is `min(256 MiB, bytes)`; when
+    /// `bytes > 512 MiB`, the per-entry cap rises to `bytes` as well.
     #[must_use]
     pub fn max_inflated_bytes(mut self, bytes: u64) -> Self {
         self.max_inflated_bytes = bytes;

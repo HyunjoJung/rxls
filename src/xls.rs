@@ -1057,9 +1057,14 @@ pub(crate) fn open_with_options(bytes: &[u8], options: &crate::OpenOptions) -> R
         };
         defined_names.push((name.name, refers_to));
     }
-    let local_defined_names = raw_local_defined_names
+    let local_defined_names: Vec<_> = raw_local_defined_names
         .into_iter()
         .filter_map(|(sheet_index, name)| {
+            if options.selected_sheet_names().is_some()
+                && !sheet_selected.get(sheet_index).copied().unwrap_or(false)
+            {
+                return None;
+            }
             let sheet = formula_sheet_names.get(sheet_index)?.clone();
             let refers_to = if wb_budget.formula_work_remaining > 0 {
                 let context = formula_context(
@@ -1120,6 +1125,14 @@ pub(crate) fn open_with_options(bytes: &[u8], options: &crate::OpenOptions) -> R
             sheets,
             active_sheet.or(selected_sheet_fallback).unwrap_or_default(),
         )
+    };
+    let local_defined_names = if options.selected_sheet_names().is_some() {
+        local_defined_names
+            .into_iter()
+            .filter(|local| sheets.iter().any(|sheet| sheet.name == local.sheet))
+            .collect()
+    } else {
+        local_defined_names
     };
     Ok(Workbook {
         sheets,

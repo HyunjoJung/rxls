@@ -630,6 +630,14 @@ pub(crate) fn open_with_options(bytes: &[u8], options: &crate::OpenOptions) -> R
         sheet_builtin_names
     };
     apply_xlsb_sheet_builtin_names(&mut sheets, sheet_builtin_names);
+    let local_defined_names = if options.selected_sheet_names().is_some() {
+        local_defined_names
+            .into_iter()
+            .filter(|local| sheets.iter().any(|sheet| sheet.name == local.sheet))
+            .collect()
+    } else {
+        local_defined_names
+    };
     let resolved_active_sheet = if options.selected_sheet_names().is_some() {
         active_sheet_mapped
             .or(selected_sheet_fallback)

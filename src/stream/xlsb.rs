@@ -301,7 +301,7 @@ impl<'a, R: Read + Seek> XlsbSheetCellsReader<'a, R> {
         }
     }
 
-    fn read_var(&mut self, max_bytes: usize, eof_ok_on_first: bool) -> Result<Option<u32>> {
+    fn read_var(&mut self, max_bytes: usize) -> Result<Option<u32>> {
         let mut val: u32 = 0;
         let mut byte = [0u8; 1];
         for i in 0..max_bytes {
@@ -313,9 +313,6 @@ impl<'a, R: Read + Seek> XlsbSheetCellsReader<'a, R> {
                 }
             };
             if n == 0 {
-                if i == 0 && eof_ok_on_first {
-                    return Ok(None);
-                }
                 return Ok(None);
             }
             val |= u32::from(byte[0] & 0x7F) << (7 * i);
@@ -327,10 +324,10 @@ impl<'a, R: Read + Seek> XlsbSheetCellsReader<'a, R> {
     }
 
     fn read_record_header(&mut self) -> Result<Option<(u32, usize)>> {
-        let Some(rt) = self.read_var(2, true)? else {
+        let Some(rt) = self.read_var(2)? else {
             return Ok(None);
         };
-        let Some(sz) = self.read_var(4, false)? else {
+        let Some(sz) = self.read_var(4)? else {
             return Ok(None);
         };
         Ok(Some((rt, sz as usize)))

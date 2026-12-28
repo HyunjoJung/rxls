@@ -505,7 +505,13 @@ class ReleaseToolTests(unittest.TestCase):
 
         self.assertEqual(
             binding_manifest.get("profile", {}).get("release", {}),
-            {"opt-level": "s", "lto": True, "codegen-units": 1},
+            {
+                "opt-level": "z",
+                "lto": True,
+                "codegen-units": 1,
+                "panic": "abort",
+                "strip": "symbols",
+            },
         )
         self.assertNotIn("release", root_manifest.get("profile", {}))
         self.assertEqual(binding_manifest["dependencies"]["rxls"]["features"], ["full"])

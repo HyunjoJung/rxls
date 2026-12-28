@@ -87,6 +87,7 @@ pub enum StreamValue<'a> {
     Error(Cow<'a, str>),
     /// Formula cell with its formula expression (without leading `=`) and
     /// cached result value.
+    #[non_exhaustive]
     Formula {
         /// Formula source text without a leading `=`.
         formula: String,
@@ -393,14 +394,19 @@ impl<R: Read + Seek> WorkbookReader<R> {
     /// # Options scope
     ///
     /// - **Applied by `WorkbookReader`**: [`OpenOptions::max_inflated_bytes`]
-    ///   (cumulative ZIP inflation limit across metadata and streamed sheets)
-    ///   and [`OpenOptions::max_sheets`] (worksheet manifest cap).
+    ///   (cumulative ZIP inflation limit across metadata and streamed sheets,
+    ///   plus central-directory declared-size pre-validation) and
+    ///   [`OpenOptions::max_sheets`] (worksheet manifest cap). For `.xlsb`
+    ///   workbooks, [`OpenOptions::max_retained_bytes`] also bounds
+    ///   workbook-level metadata retained while parsing `xl/workbook.bin`
+    ///   (such as defined names and formula decompilation), whereas streamed
+    ///   worksheet cells stay `O(1)` in memory.
     /// - **DOM-only (ignored by `WorkbookReader`)**: [`OpenOptions::codepage`],
-    ///   [`OpenOptions::max_retained_bytes`], [`OpenOptions::max_style_bytes`],
-    ///   [`OpenOptions::max_image_bytes`], and [`OpenOptions::sheet_names`]
-    ///   (streaming readers do not retain cells/styles/images in memory and
-    ///   select worksheets explicitly via [`Self::worksheet_cells`] or
-    ///   [`Self::worksheet_cells_at`]).
+    ///   [`OpenOptions::max_style_bytes`], [`OpenOptions::max_image_bytes`],
+    ///   and [`OpenOptions::sheet_names`] (streaming readers do not retain
+    ///   cells/styles/images in memory and select worksheets explicitly via
+    ///   [`Self::worksheet_cells`] or [`Self::worksheet_cells_at`]; for `.xlsx`
+    ///   workbooks [`OpenOptions::max_retained_bytes`] is also unused).
     ///
     /// # Errors
     ///
