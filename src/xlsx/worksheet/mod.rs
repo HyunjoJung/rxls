@@ -156,7 +156,7 @@ pub(super) fn parse_sheet(
 /// `remaining` bounds entity-decoding work in `Event::GeneralRef` events and
 /// parsed `<row>` / `<c>` attributes. Unparsed element tags, comments, and
 /// CDATA sections are skipped linearly by `quick-xml` without entity expansion
-/// and remain bounded by the ZIP inflate budget (`MAX_INFLATED_WORKBOOK_BYTES`).
+/// and remain bounded by the ZIP inflate budget (`MAX_WORKBOOK_INFLATED_BYTES`).
 #[inline]
 fn consume_general_refs(remaining: &mut usize, count: usize) -> bool {
     if count > *remaining {
