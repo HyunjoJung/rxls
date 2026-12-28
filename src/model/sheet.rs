@@ -22,9 +22,11 @@ pub(crate) enum CellText {
     Explicit(String),
     /// Display text matches `Cell::Text(s)`, `Cell::Error(s)`, `Cell::Bool(b)`
     /// (`"TRUE"` / `"FALSE"`), or a `Cell::Formula` wrapping one of those.
+    #[cfg_attr(not(feature = "xlsx"), allow(dead_code))]
     SameAsValue,
     /// Unformatted General numeric value formatted on demand via
     /// [`crate::format_number`].
+    #[cfg_attr(not(feature = "xlsx"), allow(dead_code))]
     LazyNumber,
 }
 
@@ -64,6 +66,7 @@ impl CellText {
 
     /// Retained heap length of explicit display text (0 for borrowed/lazy).
     #[inline]
+    #[cfg_attr(not(any(feature = "xlsx", feature = "ods")), allow(dead_code))]
     pub(crate) fn explicit_len(&self) -> usize {
         match self {
             Self::Explicit(text) => text.len(),

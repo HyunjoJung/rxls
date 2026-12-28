@@ -249,9 +249,8 @@ fn intern_xlsb_cell_style(
     }
     let cost = crate::limits::retained_style_cost(st);
     let mapped = if wb_budget.charge_style(cost) {
-        u32::try_from(cell_styles.len()).ok().map(|idx| {
+        u32::try_from(cell_styles.len()).ok().inspect(|_| {
             cell_styles.push(st.clone());
-            idx
         })
     } else {
         add_style_loss(style_losses, StyleLossKind::LimitExceeded, 1);

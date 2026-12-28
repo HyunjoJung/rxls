@@ -14,6 +14,7 @@ use quick_xml::XmlVersion;
 ///
 /// Under XML 1.0 §3.3.3 (Attribute-Value Normalization), an attribute value
 /// containing no `&`, `\t`, `\r`, or `\n` is already normalized.
+#[cfg_attr(not(feature = "xlsx"), allow(dead_code))]
 pub(crate) fn decode_cow<'a>(attribute: &'a Attribute<'a>) -> Option<Cow<'a, str>> {
     let raw = attribute.value.as_ref();
     if !raw

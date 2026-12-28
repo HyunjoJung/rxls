@@ -186,9 +186,8 @@ fn intern_xlsx_cell_style(
     if let Some(mapped) = style_remap[style_idx] {
         return mapped;
     }
-    let mapped = u32::try_from(cell_styles.len()).ok().map(|idx| {
+    let mapped = u32::try_from(cell_styles.len()).ok().inspect(|_| {
         cell_styles.push(styles.cell_styles[style_idx].clone());
-        idx
     });
     style_remap[style_idx] = Some(mapped);
     mapped
