@@ -1420,6 +1420,37 @@
       ]
     },
     {
+      "declaration": "pub struct OpenOptions { /* private fields */ }",
+      "inherent_items": [
+        "pub fn codepage(self, codepage: u16) -> Self",
+        "pub fn codepage_override(&self) -> Option<u16>",
+        "pub fn image_bytes_limit(&self) -> usize",
+        "pub fn inflated_bytes_limit(&self) -> u64",
+        "pub fn max_image_bytes(self, bytes: usize) -> Self",
+        "pub fn max_inflated_bytes(self, bytes: u64) -> Self",
+        "pub fn max_retained_bytes(self, bytes: usize) -> Self",
+        "pub fn max_sheets(self, count: usize) -> Self",
+        "pub fn max_style_bytes(self, bytes: usize) -> Self",
+        "pub fn new() -> Self",
+        "pub fn open(&self, bytes: &[u8]) -> Result<Workbook>",
+        "pub fn retained_bytes_limit(&self) -> usize",
+        "pub fn selected_sheet_names(&self) -> Option<&[String]>",
+        "pub fn sheet_limit(&self) -> usize",
+        "pub fn sheet_names<I, S>(self, names: I) -> Selfwhere I: IntoIterator<Item = S>, S: Into<String>,",
+        "pub fn style_bytes_limit(&self) -> usize"
+      ],
+      "kind": "struct",
+      "path": "rxls::OpenOptions",
+      "trait_implementations": [
+        "impl Clone for OpenOptions",
+        "impl Debug for OpenOptions",
+        "impl Default for OpenOptions",
+        "impl Eq for OpenOptions",
+        "impl PartialEq for OpenOptions",
+        "impl StructuralPartialEq for OpenOptions"
+      ]
+    },
+    {
       "declaration": "pub struct PageSetup { pub landscape: bool, pub margins: Option<(f64, f64, f64, f64, f64, f64)>, pub print_area: Option<(u32, u16, u32, u16)>, pub repeat_rows: Option<(u32, u32)>, pub repeat_cols: Option<(u16, u16)>, pub fit_to_width: Option<u16>, pub fit_to_height: Option<u16>, pub header: Option<String>, pub footer: Option<String>, pub paper_size: Option<u16>, pub scale: Option<u16>, pub center_horizontally: bool, pub center_vertically: bool, pub first_page_number: Option<u16>, }",
       "inherent_items": [
         "pub fn new() -> Self",
@@ -1965,6 +1996,18 @@
       ]
     },
     {
+      "declaration": "pub struct SheetCellsReader<'a, R: Read + Seek> { /* private fields */ }",
+      "inherent_items": [
+        "pub fn next_cell(&mut self) -> Result<Option<StreamCell<'a>>>"
+      ],
+      "kind": "struct",
+      "path": "rxls::SheetCellsReader",
+      "trait_implementations": [
+        "impl<'a, R: Read + Seek> Iterator for SheetCellsReader<'a, R>",
+        "impl<R: Read + Seek> Debug for SheetCellsReader<'_, R>"
+      ]
+    },
+    {
       "declaration": "pub struct SheetMetadata { pub name: String, pub typ: SheetType, pub visible: SheetVisible, }",
       "inherent_items": [
         "pub fn is_hidden(&self) -> bool",
@@ -2118,6 +2161,43 @@
       ]
     },
     {
+      "declaration": "pub struct StreamCell<'a> { /* private fields */ }",
+      "inherent_items": [
+        "pub fn col(&self) -> u16",
+        "pub fn format_display(&self) -> Cow<'_, str>",
+        "pub fn into_cell(self) -> Cell",
+        "pub fn into_value(self) -> StreamValue<'a>",
+        "pub fn row(&self) -> u32",
+        "pub fn value(&self) -> &StreamValue<'a>"
+      ],
+      "kind": "struct",
+      "path": "rxls::StreamCell",
+      "trait_implementations": [
+        "impl Debug for StreamCell<'_>",
+        "impl PartialEq for StreamCell<'_>",
+        "impl<'a> Clone for StreamCell<'a>"
+      ]
+    },
+    {
+      "declaration": "#[non_exhaustive]pub enum StreamValue<'a> { Text(Cow<'a, str>), Number(f64), Date(f64), Bool(bool), Error(Cow<'a, str>), Formula { formula: String, cached: Box<StreamValue<'a>>, }, }",
+      "inherent_items": [
+        "pub fn as_bool(&self) -> Option<bool>",
+        "pub fn as_f64(&self) -> Option<f64>",
+        "pub fn as_str(&self) -> Option<&str>",
+        "pub fn formula(&self) -> Option<&str>",
+        "pub fn into_cell(self) -> Cell",
+        "pub fn to_cell(&self) -> Cell"
+      ],
+      "kind": "enum",
+      "path": "rxls::StreamValue",
+      "trait_implementations": [
+        "impl<'a> Clone for StreamValue<'a>",
+        "impl<'a> Debug for StreamValue<'a>",
+        "impl<'a> PartialEq for StreamValue<'a>",
+        "impl<'a> StructuralPartialEq for StreamValue<'a>"
+      ]
+    },
+    {
       "declaration": "#[non_exhaustive]pub enum StyleFidelity { Unavailable, Partial, Retained, Authored, }",
       "inherent_items": [],
       "kind": "enum",
@@ -2243,6 +2323,7 @@
         "pub fn new() -> Self",
         "pub fn open(bytes: &[u8]) -> Result<Self>",
         "pub fn open_with_codepage( bytes: &[u8], force_codepage: Option<u16>, ) -> Result<Self>",
+        "pub fn open_with_options(bytes: &[u8], options: &OpenOptions) -> Result<Self>",
         "pub fn parse_provenance(&self) -> ParseProvenance",
         "pub fn pictures(&self) -> Option<Vec<(String, Vec<u8>)>>",
         "pub fn pictures_with_metadata(&self) -> Vec<Picture>",
@@ -2310,6 +2391,25 @@
         "impl<'a> Eq for WorkbookMetadata<'a>",
         "impl<'a> PartialEq for WorkbookMetadata<'a>",
         "impl<'a> StructuralPartialEq for WorkbookMetadata<'a>"
+      ]
+    },
+    {
+      "declaration": "pub struct WorkbookReader<R: Read + Seek> { /* private fields */ }",
+      "inherent_items": [
+        "pub fn date1904(&self) -> bool",
+        "pub fn from_bytes(bytes: &'a [u8]) -> Result<Self>",
+        "pub fn from_bytes_with_options( bytes: &'a [u8], options: &OpenOptions, ) -> Result<Self>",
+        "pub fn open(reader: R) -> Result<Self>",
+        "pub fn open_with_options(reader: R, options: &OpenOptions) -> Result<Self>",
+        "pub fn sheet_metadata(&self) -> &[SheetMetadata]",
+        "pub fn sheet_names(&self) -> Vec<&str>",
+        "pub fn worksheet_cells(&mut self, name: &str) -> Result<SheetCellsReader<'_, R>>",
+        "pub fn worksheet_cells_at( &mut self, index: usize, ) -> Result<SheetCellsReader<'_, R>>"
+      ],
+      "kind": "struct",
+      "path": "rxls::WorkbookReader",
+      "trait_implementations": [
+        "impl<R: Read + Seek> Debug for WorkbookReader<R>"
       ]
     },
     {
@@ -2570,13 +2670,13 @@
   "summary": {
     "by_kind": {
       "constant": 4,
-      "enum": 43,
+      "enum": 44,
       "fn": 30,
       "module": 1,
-      "struct": 63,
+      "struct": 67,
       "trait": 2,
       "type": 6
     },
-    "items": 149
+    "items": 154
   }
 }

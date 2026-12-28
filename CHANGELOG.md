@@ -6,6 +6,33 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.3.0] - Unreleased
+
+This minor release adds caller-configurable loading budgets and selective sheet
+loading (`OpenOptions`), lazy workbook metadata inspection and `O(1)`-memory
+worksheet cell streaming (`WorkbookReader`, `SheetCellsReader`, `StreamCell`,
+`StreamValue`) for `.xlsx` and `.xlsb`, internal worksheet parsing and memory
+optimizations, and pinned `wasm-opt -Oz` optimization for the browser render
+worker. All existing 0.2.x public APIs and the Rust 1.88 MSRV remain unchanged.
+
+### Added
+
+- Added `OpenOptions` and `Workbook::open_with_options` to configure
+  `codepage`, `max_retained_bytes`, `max_inflated_bytes`, `max_style_bytes`,
+  `max_image_bytes`, `max_sheets`, and selective `sheet_names` loading across
+  `.xls`, `.xlsx`, `.xlsb`, and `.ods` while keeping 0.2.x defaults unchanged.
+- Added `WorkbookReader`, `SheetCellsReader`, `StreamCell`, and `StreamValue`
+  (under the `xlsx` feature, with `.xlsb` support when `xlsb` is enabled) for
+  lazy package opening and constant-memory cell streaming with on-demand Excel
+  display formatting and full ZIP/XML/BIFF12 security-budget parity.
+
+### Changed
+
+- Added a version-pinned Binaryen `wasm-opt -Oz` optimization step to the
+  `bindings/render-wasm` build script and release/browser CI workflows.
+- Updated `cargo-semver-checks` in CI and release workflows to validate minor
+  release compatibility against `0.2.2`.
+
 ## [0.2.2] - 2026-12-26
 
 This release covers the native Rust library and CLI. The public API and the
@@ -592,6 +619,7 @@ Apache POI, or runtime subprocess dependency.
   `quick-xml` migration.
 
 [Unreleased]: https://github.com/HyunjoJung/rxls/compare/v0.2.2...HEAD
+[0.3.0]: https://github.com/HyunjoJung/rxls/compare/v0.2.2...HEAD
 [0.2.2]: https://github.com/HyunjoJung/rxls/releases/tag/v0.2.2
 [0.2.1]: https://github.com/HyunjoJung/rxls/releases/tag/v0.2.1
 [0.2.0]: https://github.com/HyunjoJung/rxls/releases/tag/v0.2.0
