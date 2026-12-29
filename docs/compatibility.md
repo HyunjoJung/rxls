@@ -223,6 +223,28 @@ and exits with code 65 without partial CSV on stdout. Shell redirection may
 still create an empty file. The Rust example checks the corresponding
 `CsvExportError::OutputTooLarge { limit: 8 }`; no partial string is returned.
 
+### Selecting a worksheet and a CSV range
+
+Use `--sheet-name` for an exact, case-sensitive match when worksheets may
+change order. Use either `--sheet-name` or the zero-based `--sheet` index.
+The default is index 0. Chart sheets cannot be exported.
+
+With the workbook from the example above, this exports columns B and C
+and includes a blank third row.
+
+```sh
+cargo +1.88.0 run --locked --bin rxls -- csv target/csv-recipe/source.xlsx \
+  --sheet-name Data --range B1:C3 --max-output-bytes 1024
+```
+
+`--range` accepts one cell or an inclusive rectangle within A1:XFD1048576.
+The first cell is the top left corner. Empty fields and rows, including
+those outside the populated cells, stay in the output. The byte limit
+includes the BOM if requested, quoting, delimiters and every record
+separator, including the last one. Invalid selections and over-limit
+exports write no CSV to stdout. Omit `--range` for the usual whole-sheet
+output.
+
 ### Other interfaces
 
 `WorkbookReport` provides machine-readable sheet, cell, formula, document

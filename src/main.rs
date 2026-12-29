@@ -22,12 +22,14 @@ use std::io::Write as IoWrite;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
+mod a1_range;
+mod csv_field;
 #[cfg(any(feature = "xlsx", feature = "ods"))]
 mod zipname;
 
 use rxls::{
-    export_csv, Cell, CsvFormulaPolicy, CsvNewline, CsvOptions, DocProperties, Error, SheetType,
-    SheetView, SheetVisible, Workbook, WorkbookReport,
+    export_csv, Cell, CsvExportError, CsvFormulaPolicy, CsvNewline, CsvOptions, DocProperties,
+    Error, SheetType, SheetView, SheetVisible, Workbook, WorkbookReport,
 };
 
 fn main() -> ExitCode {
@@ -54,7 +56,7 @@ fn main() -> ExitCode {
             Err(code) => code,
         },
         "csv" => match parse_csv_args(&program, &mut args) {
-            Ok(args) => csv(&args.path, args.sheet, args.options),
+            Ok(args) => csv(args),
             Err(code) => code,
         },
         "sheet" => match parse_sheet_args(&program, "sheet", &mut args) {
@@ -219,44 +221,60 @@ fn dump(path: &str, sheet_index: usize, limit: usize) -> ExitCode {
     ExitCode::SUCCESS
 }
 
-fn csv(path: &str, sheet_index: usize, options: CsvOptions) -> ExitCode {
-    let (_bytes, workbook) = match read_workbook(path) {
+fn csv(args: CsvCliArgs) -> ExitCode {
+    let (_bytes, workbook) = match read_workbook(&args.path) {
         Ok(parsed) => parsed,
         Err(code) => return code,
     };
 
-    if workbook.sheets.get(sheet_index).is_none() {
-        eprintln!(
-            "sheet index {sheet_index} out of range (sheets={})",
-            workbook.sheets.len()
-        );
-        return ExitCode::from(65);
-    }
-    let Some(sheet) = workbook
-        .sheets
-        .get(sheet_index)
-        .filter(|sheet| sheet.sheet_type() == SheetType::WorkSheet)
-    else {
-        eprintln!("sheet index {sheet_index} is not a worksheet");
+    let sheet = match &args.sheet {
+        CsvSheet::Index(index) => workbook.sheets.get(*index),
+        CsvSheet::Name(name) => workbook.sheet_by_name(name),
+    };
+    let Some(sheet) = sheet else {
+        match args.sheet {
+            CsvSheet::Index(index) => eprintln!(
+                "sheet index {index} out of range (sheets={})",
+                workbook.sheets.len()
+            ),
+            CsvSheet::Name(name) => eprintln!("rxls csv: unknown sheet name {name:?}"),
+        }
         return ExitCode::from(65);
     };
-    let csv = match export_csv(sheet, options) {
+    if sheet.sheet_type() != SheetType::WorkSheet {
+        match args.sheet {
+            CsvSheet::Index(index) => eprintln!("sheet index {index} is not a worksheet"),
+            CsvSheet::Name(name) => eprintln!("sheet {name:?} is not a worksheet"),
+        }
+        return ExitCode::from(65);
+    }
+
+    let options = args.options;
+    let newline = match options.newline {
+        CsvNewline::Lf => "\n",
+        CsvNewline::CrLf => "\r\n",
+        _ => {
+            eprintln!("rxls csv: unsupported newline policy");
+            return ExitCode::from(65);
+        }
+    };
+    let result = match args.range {
+        Some(range) => csv_rectangle(sheet, range, options, newline),
+        None => export_csv(sheet, options),
+    };
+    let csv = match result {
         Ok(csv) => csv,
         Err(error) => {
             eprintln!("rxls csv: {error}");
             return ExitCode::from(65);
         }
     };
-
-    let newline = match options.newline {
-        CsvNewline::Lf => b"\n".as_slice(),
-        CsvNewline::CrLf => b"\r\n".as_slice(),
-        _ => {
-            eprintln!("rxls csv: unsupported newline policy");
-            return ExitCode::from(65);
-        }
+    let ending = if args.range.is_none() && !csv.is_empty() {
+        newline
+    } else {
+        ""
     };
-    if !csv.is_empty() && csv.len().saturating_add(newline.len()) > options.max_output_bytes {
+    if csv.len().saturating_add(ending.len()) > options.max_output_bytes {
         eprintln!(
             "rxls csv: CSV output exceeds the configured {}-byte limit",
             options.max_output_bytes
@@ -264,18 +282,59 @@ fn csv(path: &str, sheet_index: usize, options: CsvOptions) -> ExitCode {
         return ExitCode::from(65);
     }
     let mut stdout = std::io::stdout().lock();
-    let write_result = stdout.write_all(csv.as_bytes()).and_then(|()| {
-        if csv.is_empty() {
-            Ok(())
-        } else {
-            stdout.write_all(newline)
-        }
-    });
+    let write_result = stdout
+        .write_all(csv.as_bytes())
+        .and_then(|()| stdout.write_all(ending.as_bytes()));
     if let Err(error) = write_result {
         eprintln!("rxls csv: failed to write stdout: {error}");
         return ExitCode::from(74);
     }
     ExitCode::SUCCESS
+}
+
+fn csv_rectangle(
+    sheet: &rxls::Sheet,
+    (top, left, bottom, right): (u32, u16, u32, u16),
+    options: CsvOptions,
+    newline: &str,
+) -> Result<String, CsvExportError> {
+    let bom = if options.bom { "\u{feff}" } else { "" };
+    let limit = options.max_output_bytes;
+    let too_large = || CsvExportError::OutputTooLarge { limit };
+    // Every selected row, even a blank one, has the same separators and a terminator.
+    // Charge these first so a huge empty selection fails without traversing its grid.
+    let framing = usize::from(right - left) * options.delimiter.len_utf8() + newline.len();
+    let mut required = usize::try_from(bottom - top + 1)
+        .ok()
+        .and_then(|rows| rows.checked_mul(framing))
+        .and_then(|size| size.checked_add(bom.len()))
+        .filter(|&size| size <= limit)
+        .ok_or_else(too_large)?;
+    let cells = || sheet.display_cells_in_range(top, left, bottom, right);
+    for cell in cells() {
+        required = required
+            .checked_add(csv_field::csv_field_encoded_len(cell.formatted, options))
+            .filter(|&size| size <= limit)
+            .ok_or_else(too_large)?;
+    }
+
+    let mut out = String::new();
+    out.try_reserve_exact(required).map_err(|_| too_large())?;
+    out.push_str(bom);
+    let separators = |count: u16| std::iter::repeat_n(options.delimiter, usize::from(count));
+    let mut cells = cells().peekable();
+    for row in top..=bottom {
+        let mut col = left;
+        while let Some(cell) = cells.next_if(|cell| cell.row == row) {
+            out.extend(separators(cell.col - col));
+            csv_field::push_csv_field_unchecked(&mut out, cell.formatted, options);
+            col = cell.col;
+        }
+        out.extend(separators(right - col));
+        out.push_str(newline);
+    }
+    debug_assert_eq!(out.len(), required);
+    Ok(out)
 }
 
 fn inspect_sheet(path: &str, sheet_index: usize) -> ExitCode {
@@ -2571,7 +2630,9 @@ fn parse_csv_args(
         return Err(ExitCode::from(64));
     };
 
-    let mut sheet = 0usize;
+    let mut sheet = None;
+    let mut sheet_name = None;
+    let mut range = None;
     let mut options = CsvOptions::default();
     while let Some(arg) = args.next() {
         match arg.as_str() {
@@ -2581,12 +2642,30 @@ fn parse_csv_args(
                     return Err(ExitCode::from(64));
                 };
                 sheet = match value.parse() {
-                    Ok(value) => value,
+                    Ok(value) => Some(value),
                     Err(_) => {
                         eprintln!("{program} csv: invalid --sheet value {value:?}");
                         return Err(ExitCode::from(64));
                     }
                 };
+            }
+            "--sheet-name" => {
+                let Some(value) = args.next() else {
+                    eprintln!("{program} csv: --sheet-name requires a name");
+                    return Err(ExitCode::from(64));
+                };
+                sheet_name = Some(value);
+            }
+            "--range" => {
+                if range.is_some() {
+                    eprintln!("{program} csv: specify only one --range");
+                    return Err(ExitCode::from(64));
+                }
+                range = args.next().as_deref().and_then(a1_range::parse_a1_range);
+                if range.is_none() {
+                    eprintln!("{program} csv: --range requires an in-grid A1 range such as B3:E20");
+                    return Err(ExitCode::from(64));
+                }
             }
             "--delimiter" => {
                 let Some(value) = args.next() else {
@@ -2650,22 +2729,37 @@ fn parse_csv_args(
         }
     }
 
+    let sheet = match (sheet, sheet_name) {
+        (Some(_), Some(_)) => {
+            eprintln!("{program} csv: --sheet and --sheet-name are mutually exclusive");
+            return Err(ExitCode::from(64));
+        }
+        (_, Some(name)) => CsvSheet::Name(name),
+        (index, None) => CsvSheet::Index(index.unwrap_or(0)),
+    };
     Ok(CsvCliArgs {
         path,
         sheet,
+        range,
         options,
     })
 }
 
+enum CsvSheet {
+    Index(usize),
+    Name(String),
+}
+
 struct CsvCliArgs {
     path: String,
-    sheet: usize,
+    sheet: CsvSheet,
+    range: Option<(u32, u16, u32, u16)>,
     options: CsvOptions,
 }
 
 fn print_csv_usage(program: &str) {
     eprintln!(
-        "usage: {program} csv <file> [--sheet N] [--delimiter C] [--newline lf|crlf] [--bom] [--formula-injection preserve|escape] [--max-output-bytes N]"
+        "usage: {program} csv <file> [--sheet N | --sheet-name NAME] [--range A1:B2] [--delimiter C] [--newline lf|crlf] [--bom] [--formula-injection preserve|escape] [--max-output-bytes N]"
     );
 }
 
