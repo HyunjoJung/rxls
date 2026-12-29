@@ -3,9 +3,29 @@
 //! An attribute value is normalized as a whole, so one reference that cannot be
 //! resolved would discard the complete value.
 
+use std::borrow::Cow;
+
 use quick_xml::events::attributes::Attribute;
 use quick_xml::events::BytesStart;
 use quick_xml::XmlVersion;
+
+/// Borrow an attribute value directly when it needs no XML 1.0 normalization
+/// or entity decoding; otherwise fall back to [`decode`].
+///
+/// Under XML 1.0 §3.3.3 (Attribute-Value Normalization), an attribute value
+/// containing no `&`, `\t`, `\r`, or `\n` is already normalized.
+#[cfg_attr(not(feature = "xlsx"), allow(dead_code))]
+pub(crate) fn decode_cow<'a>(attribute: &'a Attribute<'a>) -> Option<Cow<'a, str>> {
+    let raw = attribute.value.as_ref();
+    if !raw
+        .as_bytes()
+        .iter()
+        .any(|&b| matches!(b, b'&' | b'\t' | b'\r' | b'\n'))
+    {
+        return Some(Cow::Borrowed(raw));
+    }
+    decode(attribute).map(Cow::Owned)
+}
 
 /// Decode an attribute value.
 ///
@@ -147,6 +167,7 @@ mod tests {
             ("&amp;#xFFFF;", "&#xFFFF;"),
         ] {
             assert_eq!(decode(&raw(value)).as_deref(), Some(expected));
+            assert_eq!(decode_cow(&raw(value)).as_deref(), Some(expected));
             assert_eq!(decode_sheet_name(&raw(value)).as_deref(), Some(expected));
         }
     }
@@ -163,6 +184,7 @@ mod tests {
             ("a\tb&#x0FFFF;", "a b\u{FFFD}", "a b&#x0FFFF;"),
         ] {
             assert_eq!(decode(&raw(value)).as_deref(), Some(decoded));
+            assert_eq!(decode_cow(&raw(value)).as_deref(), Some(decoded));
             assert_eq!(decode_sheet_name(&raw(value)).as_deref(), Some(sheet_name));
         }
     }
@@ -181,6 +203,7 @@ mod tests {
             ("a&#xFFFF;&nbsp;", "a&#xFFFF;&nbsp;"),
         ] {
             assert_eq!(decode(&raw(value)), None, "{value}");
+            assert_eq!(decode_cow(&raw(value)), None, "{value}");
             assert_eq!(
                 decode_sheet_name(&raw(value)).as_deref(),
                 Some(expected),

@@ -26,8 +26,8 @@ RELEASE_VERSIONS = {
     "CARGO_FUZZ_VERSION": "0.13.2",
 }
 SEMVER_CHECKS_VERSION = "0.51.0"
-SEMVER_BASELINE_VERSION = "0.1.3"
-SEMVER_RELEASE_TYPE = "patch"
+SEMVER_BASELINE_VERSION = "0.2.2"
+SEMVER_RELEASE_TYPE = "minor"
 CORE_RELEASE_TAG_PATTERN = "v[0-9]*.[0-9]*.[0-9]*"
 # The shared handoff executes in both read-only and privileged jobs. Changes to
 # its commands, budgets, or authentication require an explicit policy review.
@@ -204,7 +204,7 @@ ORACLE_HARDENING_WORKFLOW_SHA256 = (
     "4c840f66fb1ada93e9c69d244d232cc267cdb84b63ae9dc72a297f4feef193f0"
 )
 RENDER_PACKAGE_RELEASE_WORKFLOW_SHA256 = (
-    "b16958d157775353906ffcc51e2527614effd91ac68ddc958c190416b2903f98"
+    "6ca76ba0d9d1948caf8cc3fb04c0f64f71583174f661c1d6aa3117a91c836d95"
 )
 WASM_PACKAGE_RELEASE_WORKFLOW_SHA256 = (
     "905859fbc5387986fbcd90c1bcd70844ae5278bbd87953ddf6e2c329d97f52f0"

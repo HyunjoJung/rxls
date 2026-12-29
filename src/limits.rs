@@ -21,11 +21,9 @@ pub(crate) const MAX_SHEETS: usize = 4_096;
 pub(crate) const MAX_RETAINED_STYLE_BYTES: usize = 64 << 20;
 
 /// Workbook-wide retained embedded-image budget (256 MiB).
-#[cfg(any(feature = "xlsx", feature = "ods"))]
 pub(crate) const MAX_IMAGE_BYTES: usize = crate::MAX_TEXT_BYTES;
 
 /// Workbook-wide cumulative ZIP inflated-bytes budget (512 MiB).
-#[cfg(any(feature = "xlsx", feature = "ods"))]
 pub(crate) const MAX_WORKBOOK_INFLATED_BYTES: u64 = 512 << 20;
 
 /// Maximum UTF-8 byte length for font family names across all formats.
@@ -68,7 +66,7 @@ pub(crate) const MAX_RICH_RUNS_PER_CELL: usize = 4_096;
 
 /// Maximum UTF-8 bytes accumulated for one streaming cell or comment text
 /// (comfortably above Excel's 32,767-char limit and real-world 1 MiB fixtures).
-#[cfg(feature = "ods")]
+#[cfg(any(feature = "xlsx", feature = "ods"))]
 pub(crate) const MAX_CELL_TEXT_BYTES: usize = 2 << 20;
 
 /// Workbook-wide retained hyperlink entries.
@@ -163,12 +161,17 @@ impl Default for WorkbookBudget {
 }
 
 impl WorkbookBudget {
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn new() -> Self {
+        Self::from_options(&crate::OpenOptions::default())
+    }
+
+    pub(crate) fn from_options(options: &crate::OpenOptions) -> Self {
         Self {
-            text_remaining: crate::MAX_TEXT_BYTES,
-            style_remaining: MAX_RETAINED_STYLE_BYTES,
+            text_remaining: options.retained_bytes_limit(),
+            style_remaining: options.style_bytes_limit(),
             #[cfg(any(feature = "xlsx", feature = "ods"))]
-            image_remaining: MAX_IMAGE_BYTES,
+            image_remaining: options.image_bytes_limit(),
             formula_work_remaining: MAX_WORKBOOK_FORMULA_DECOMPILE_BYTES,
             truncated: false,
             hyperlinks: 0,
@@ -406,9 +409,8 @@ pub(crate) fn retained_style_cost(style: &CellStyle) -> usize {
 #[cfg(feature = "xlsb")]
 pub(crate) fn retained_cell_cost(entry: &CellEntry) -> usize {
     RETAINED_CELL_RECORD_BYTES
-        .saturating_add(entry.text.len())
+        .saturating_add(entry.text.explicit_len())
         .saturating_add(retained_cell_value_heap_bytes(&entry.value))
-        .saturating_add(retained_style_heap_bytes(entry.style.as_ref()))
 }
 
 pub(crate) fn retained_runs_cost(runs: &[TextRun]) -> usize {

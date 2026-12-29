@@ -14,7 +14,7 @@ use super::{
 };
 
 #[derive(Clone)]
-pub(super) struct XlsbTheme {
+pub(crate) struct XlsbTheme {
     pub(super) colors: [Option<Color>; 12],
     pub(super) major_latin_font_family: Option<String>,
     pub(super) minor_latin_font_family: Option<String>,
@@ -83,9 +83,9 @@ pub(super) fn add_style_loss(losses: &mut Vec<StyleLoss>, kind: StyleLossKind, o
 }
 
 #[derive(Clone, Default)]
-pub(super) struct Styles {
-    pub(super) xf_numfmt: Vec<u16>,
-    pub(super) custom: HashMap<u16, String>,
+pub(crate) struct Styles {
+    pub(crate) xf_numfmt: Vec<u16>,
+    pub(crate) custom: HashMap<u16, String>,
     pub(super) fonts: Vec<Font>,
     pub(super) fills: Vec<Fill>,
     pub(super) borders: Vec<Border>,
@@ -111,13 +111,6 @@ impl Styles {
     pub(super) fn custom_format(&self, style_idx: usize) -> Option<&str> {
         let id = self.xf_numfmt.get(style_idx).copied()?;
         self.custom.get(&id).map(String::as_str)
-    }
-
-    pub(super) fn render_text(&self, style_idx: usize, value: &str) -> String {
-        self.custom_format(style_idx).map_or_else(
-            || value.to_string(),
-            |code| format::render_text_format(value, code),
-        )
     }
 
     pub(super) fn cell_style(&self, style_idx: usize) -> Option<&CellStyle> {
@@ -940,7 +933,7 @@ fn verified_xlsb_style_provenance(
     }
 }
 
-pub(super) fn parse_styles(b: &[u8], theme: &XlsbTheme) -> Styles {
+pub(crate) fn parse_styles(b: &[u8], theme: &XlsbTheme) -> Styles {
     let mut s = Styles::default();
     if !theme.source_valid {
         add_style_loss(&mut s.losses, StyleLossKind::UnsupportedProperty, 1);

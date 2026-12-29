@@ -427,8 +427,8 @@ fn compact_display_index_bounds_large_sparse_range_and_point_queries() {
             row,
             col: 1,
             value: Cell::Number(f64::from(row)),
-            text: row.to_string(),
-            style: None,
+            text: crate::model::CellText::Explicit(row.to_string()),
+            style_idx: None,
             xlsx_font_size_pt: None,
             hyperlink: None,
         });
@@ -646,12 +646,13 @@ fn xlsx_cell_font_provenance_does_not_cross_inherited_font_layers() {
         let style = CellStyle::new().font_name("Source").set_font_size(14);
         let mut sheet = Sheet::new("provenance");
         sheet.default_format = Some(style.clone());
+        let style_idx = sheet.intern_cell_style(Some(style));
         sheet.cells.push(CellEntry {
             row: 0,
             col: 0,
             value: Cell::Text("value".to_string()),
-            text: "value".to_string(),
-            style: Some(style),
+            text: crate::model::CellText::SameAsValue,
+            style_idx,
             xlsx_font_size_pt: Some(14),
             hyperlink: None,
         });
@@ -930,4 +931,156 @@ fn authored_page_setup_populates_compatible_print_sidecar() {
     let mut fitted = Sheet::new("Fit");
     fitted.set_page_setup(PageSetup::new().with_scale(85).with_fit_to_pages(0, 0));
     assert_eq!(fitted.print_metadata().fit_to_page(), Some(true));
+}
+
+#[test]
+fn cell_entry_layout_is_compact_and_lazy_number_text_defers_allocation() {
+    assert!(
+        std::mem::size_of::<CellEntry>() <= 128,
+        "CellEntry should remain compact after style interning, got {} bytes",
+        std::mem::size_of::<CellEntry>()
+    );
+
+    let mut sheet = Sheet::new("Lazy");
+    sheet.cells.push(CellEntry {
+        row: 0,
+        col: 0,
+        value: Cell::Text("hello".to_string()),
+        text: super::CellText::SameAsValue,
+        style_idx: None,
+        xlsx_font_size_pt: None,
+        hyperlink: None,
+    });
+    sheet.cells.push(CellEntry {
+        row: 0,
+        col: 1,
+        value: Cell::Number(42.0),
+        text: super::CellText::LazyNumber,
+        style_idx: None,
+        xlsx_font_size_pt: None,
+        hyperlink: None,
+    });
+    sheet.cells.push(CellEntry {
+        row: 0,
+        col: 2,
+        value: Cell::Bool(true),
+        text: super::CellText::SameAsValue,
+        style_idx: None,
+        xlsx_font_size_pt: None,
+        hyperlink: None,
+    });
+    sheet.cells.push(CellEntry {
+        row: 0,
+        col: 3,
+        value: Cell::Number(1.23456789e-5),
+        text: super::CellText::LazyNumber,
+        style_idx: None,
+        xlsx_font_size_pt: None,
+        hyperlink: None,
+    });
+
+    // Typed cell iteration and `to_text` do not allocate the lazy display cache.
+    assert_eq!(sheet.cells().count(), 4);
+    assert_eq!(sheet.to_text(), "hello\t42\tTRUE\t1.23456789e-05");
+    assert!(sheet.lazy_formatted_texts.get().is_none());
+
+    // Borrowed display access for `SameAsValue` does not allocate the cache either.
+    assert_eq!(sheet.formatted(0, 0), Some("hello"));
+    assert_eq!(sheet.formatted(0, 2), Some("TRUE"));
+    assert!(sheet.lazy_formatted_texts.get().is_none());
+
+    // Reading a `LazyNumber` cell initializes only that slot on demand.
+    assert_eq!(sheet.formatted(0, 1), Some("42"));
+    assert!(sheet.lazy_formatted_texts.get().is_some());
+    assert_eq!(sheet.formatted(0, 3), Some("1.23456789e-05"));
+    assert_eq!(
+        sheet
+            .display_cells()
+            .map(|c| c.formatted)
+            .collect::<Vec<_>>(),
+        vec!["hello", "42", "TRUE", "1.23456789e-05"]
+    );
+}
+
+#[test]
+fn write_blank_styled_invalidates_lazy_formatted_texts_for_shifted_cells() {
+    let mut sheet = Sheet::new("LazyShift");
+    for (col, val) in [(0u16, 11.0), (1, 22.0), (2, 33.0)] {
+        sheet.cells.push(CellEntry {
+            row: 0,
+            col,
+            value: Cell::Number(val),
+            text: CellText::LazyNumber,
+            style_idx: None,
+            xlsx_font_size_pt: None,
+            hyperlink: None,
+        });
+    }
+
+    // Prime both `display_cell_index` and `lazy_formatted_texts`.
+    assert_eq!(sheet.formatted(0, 0), Some("11"));
+    assert_eq!(sheet.formatted(0, 1), Some("22"));
+    assert_eq!(sheet.formatted(0, 2), Some("33"));
+
+    // Replacing A1 with a styled blank removes index 0 and shifts B1/C1 down.
+    sheet.write_blank_styled(0, 0, &CellStyle::new());
+    assert_eq!(sheet.cell(0, 0), None);
+    assert_eq!(sheet.formatted(0, 0), None);
+    assert_eq!(sheet.cell(0, 1), Some(&Cell::Number(22.0)));
+    assert_eq!(sheet.formatted(0, 1), Some("22"));
+    assert_eq!(sheet.cell(0, 2), Some(&Cell::Number(33.0)));
+    assert_eq!(sheet.formatted(0, 2), Some("33"));
+    assert_eq!(
+        sheet
+            .display_cells()
+            .map(|c| (c.row, c.col, c.formatted))
+            .collect::<Vec<_>>(),
+        vec![(0, 1, "22"), (0, 2, "33")]
+    );
+    assert_eq!(sheet.to_text(), "22\t33");
+}
+
+#[cfg(feature = "xlsx")]
+#[test]
+fn write_blank_styled_after_xlsx_open_preserves_neighbor_formatted_values() {
+    let mut authored = Workbook::new();
+    let s = authored.add_sheet("S1");
+    s.write(0, 0, 11.0);
+    s.write(0, 1, 22.0);
+    s.write(0, 2, 33.0);
+    let bytes = authored.to_xlsx();
+
+    let mut wb = Workbook::open(&bytes).expect("reopen xlsx");
+    let sheet = &mut wb.sheets[0];
+    assert_eq!(sheet.formatted(0, 0), Some("11"));
+    assert_eq!(sheet.formatted(0, 1), Some("22"));
+    assert_eq!(sheet.formatted(0, 2), Some("33"));
+
+    sheet.write_blank_styled(0, 0, &CellStyle::new());
+    assert_eq!(sheet.formatted(0, 0), None);
+    assert_eq!(sheet.formatted(0, 1), Some("22"));
+    assert_eq!(sheet.formatted(0, 2), Some("33"));
+    assert_eq!(sheet.to_text(), "22\t33");
+}
+
+#[test]
+fn authoring_style_interning_switches_to_hash_index_and_deduplicates() {
+    let mut sheet = Sheet::new("ManyStyles");
+    for i in 0..128u32 {
+        let bytes = i.to_le_bytes();
+        let style = CellStyle::new().set_font_color([bytes[0], bytes[1], bytes[2]]);
+        sheet.write_styled(i, 0, f64::from(i), &style);
+    }
+    assert_eq!(sheet.cell_styles.len(), 128);
+    assert!(sheet.cell_style_index.is_some());
+
+    // Re-writing both pre-threshold (0) and post-threshold (100) styles must
+    // reuse their original interned slots without growing `cell_styles`.
+    for i in [0u32, 15, 16, 100, 127] {
+        let bytes = i.to_le_bytes();
+        let style = CellStyle::new().set_font_color([bytes[0], bytes[1], bytes[2]]);
+        sheet.write_styled(200 + i, 0, 1.0, &style);
+        assert_eq!(sheet.cell_style(200 + i, 0), Some(&style));
+    }
+    assert_eq!(sheet.cell_styles.len(), 128);
 }

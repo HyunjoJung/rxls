@@ -6,6 +6,43 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.3.0] - 2026-12-29
+
+This minor release covers the native Rust library and CLI, adding
+caller-configurable loading budgets and selective sheet loading
+(`OpenOptions`), lazy workbook metadata inspection and `O(1)`-memory worksheet
+cell streaming (`WorkbookReader`, `SheetCellsReader`, `StreamCell`,
+`StreamValue`) for `.xlsx` and `.xlsb`, internal worksheet parsing and memory
+optimizations, and WASM bundle size reductions. All existing 0.2.x public APIs
+and the Rust 1.88 MSRV remain unchanged.
+
+### Added
+
+- Added `OpenOptions` and `Workbook::open_with_options` to configure
+  `codepage`, `max_retained_bytes`, `max_inflated_bytes`, `max_style_bytes`,
+  `max_image_bytes`, `max_sheets`, and selective `sheet_names` loading across
+  `.xls`, `.xlsx`, `.xlsb`, and `.ods` while keeping 0.2.x defaults unchanged.
+  Selective sheet loading filters `local_defined_names` to the retained sheets
+  so filtered workbooks remain valid for checked `.xlsx` export.
+- Added `WorkbookReader`, `SheetCellsReader`, `StreamCell`, and `StreamValue`
+  (under the `xlsx` feature, with `.xlsb` support when `xlsb` is enabled) for
+  lazy package opening, budget accounting (`inflated_bytes_used`,
+  `remaining_inflated_bytes`, `into_inner`), and constant-memory cell streaming
+  with on-demand Excel display formatting. Streaming enforces the same ZIP
+  entry, cumulative inflation, XML entity-reference, formula-work, and
+  text-length budgets as `Workbook::open`; full-entry ZIP CRC-32 verification
+  applies when a worksheet is read to EOF (early termination at `</sheetData>`
+  or caller drop does not read trailing bytes).
+
+### Changed
+
+- Added a version-pinned Binaryen `wasm-opt -Oz` optimization step to the
+  `bindings/render-wasm` build script and release/browser CI workflows, and
+  aligned the `bindings/wasm` release profile (`opt-level = "z"`,
+  `panic = "abort"`, `strip = "symbols"`) with the browser worker size budget.
+- Updated `cargo-semver-checks` in CI and release workflows to validate minor
+  release compatibility against `0.2.2`.
+
 ## [0.2.2] - 2026-12-26
 
 This release covers the native Rust library and CLI. The public API and the
@@ -591,7 +628,8 @@ Apache POI, or runtime subprocess dependency.
   comments, metadata, charts, drawings, and editable package parts after the
   `quick-xml` migration.
 
-[Unreleased]: https://github.com/HyunjoJung/rxls/compare/v0.2.2...HEAD
+[Unreleased]: https://github.com/HyunjoJung/rxls/compare/v0.3.0...HEAD
+[0.3.0]: https://github.com/HyunjoJung/rxls/releases/tag/v0.3.0
 [0.2.2]: https://github.com/HyunjoJung/rxls/releases/tag/v0.2.2
 [0.2.1]: https://github.com/HyunjoJung/rxls/releases/tag/v0.2.1
 [0.2.0]: https://github.com/HyunjoJung/rxls/releases/tag/v0.2.0

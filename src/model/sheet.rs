@@ -1,5 +1,7 @@
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::hash_map::RandomState;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt;
+use std::hash::BuildHasher;
 use std::sync::OnceLock;
 
 use super::{
@@ -10,17 +12,92 @@ use super::{
     Range, SheetType, SheetView, SheetVisible, Sparkline, StyleFidelity, StyleLoss, Table,
     TableStyleApplication, TextRun, WorksheetMetadata, XlsbDefaultColumnWidth,
 };
+/// Display-text representation for one retained cell.
+///
+/// Keeping plain text/bool/error and unformatted General numbers out of an
+/// eager heap `String` avoids duplicating `Cell::Text` buffers and skips
+/// upfront float formatting when callers only inspect typed values.
+#[derive(Debug, Clone)]
+pub(crate) enum CellText {
+    /// Pre-rendered display string (custom format, date/time, percent, or
+    /// authored override).
+    Explicit(String),
+    /// Display text matches `Cell::Text(s)`, `Cell::Error(s)`, `Cell::Bool(b)`
+    /// (`"TRUE"` / `"FALSE"`), or a `Cell::Formula` wrapping one of those.
+    #[cfg_attr(not(feature = "xlsx"), allow(dead_code))]
+    SameAsValue,
+    /// Unformatted General numeric value formatted on demand via
+    /// [`crate::format_number`].
+    #[cfg_attr(not(feature = "xlsx"), allow(dead_code))]
+    LazyNumber,
+}
+
+impl CellText {
+    /// Borrow display text directly when it does not require lazy numeric
+    /// formatting. Returns `None` only for [`CellText::LazyNumber`].
+    #[inline]
+    pub(crate) fn borrowed<'a>(&'a self, value: &'a Cell) -> Option<&'a str> {
+        match self {
+            Self::Explicit(text) => Some(text.as_str()),
+            Self::SameAsValue => Some(Self::same_as_value_str(value)),
+            Self::LazyNumber => None,
+        }
+    }
+
+    fn same_as_value_str(mut value: &Cell) -> &str {
+        loop {
+            match value {
+                Cell::Text(s) | Cell::Error(s) => return s.as_str(),
+                Cell::Bool(true) => return "TRUE",
+                Cell::Bool(false) => return "FALSE",
+                Cell::Formula { cached, .. } => value = cached,
+                Cell::Number(_) | Cell::Date(_) => return "",
+            }
+        }
+    }
+
+    fn lazy_number_value(mut value: &Cell) -> Option<f64> {
+        loop {
+            match value {
+                Cell::Number(n) | Cell::Date(n) => return Some(*n),
+                Cell::Formula { cached, .. } => value = cached,
+                Cell::Text(_) | Cell::Error(_) | Cell::Bool(_) => return None,
+            }
+        }
+    }
+
+    /// Retained heap length of explicit display text (0 for borrowed/lazy).
+    #[inline]
+    #[cfg_attr(not(any(feature = "xlsx", feature = "ods")), allow(dead_code))]
+    pub(crate) fn explicit_len(&self) -> usize {
+        match self {
+            Self::Explicit(text) => text.len(),
+            Self::SameAsValue | Self::LazyNumber => 0,
+        }
+    }
+
+    /// Materialize an owned display string for unit tests inspecting raw entries.
+    #[cfg(test)]
+    pub(crate) fn to_string_for(&self, value: &Cell) -> String {
+        match self.borrowed(value) {
+            Some(s) => s.to_string(),
+            None => Self::lazy_number_value(value)
+                .map(crate::format_number)
+                .unwrap_or_default(),
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub(crate) struct CellEntry {
     pub(crate) row: u32,
     pub(crate) col: u16,
     pub(crate) value: Cell,
-    /// Display text used by [`Sheet::to_text`] (e.g. `50%`, `TRUE`).
-    pub(crate) text: String,
-    /// Inline authoring style (`None` for cells produced by the reader). Read
-    /// only by the `.xlsx` writer.
-    #[cfg_attr(not(feature = "xlsx"), allow(dead_code))]
-    pub(crate) style: Option<CellStyle>,
+    /// Display text used by [`Sheet::to_text`] / [`Sheet::formatted`] (e.g.
+    /// `50%`, `TRUE`), borrowed from `value` or lazily formatted when possible.
+    pub(crate) text: CellText,
+    /// Index into [`Sheet::cell_styles`] for this cell's explicit style.
+    pub(crate) style_idx: Option<u32>,
     /// Exact integral XLSX source font size for this cell's retained XF.
     ///
     /// This private provenance is absent for authored cells, other container
@@ -135,6 +212,101 @@ impl DisplayCellIndex {
     }
 }
 
+const CELL_STYLE_INDEX_THRESHOLD: usize = 16;
+
+/// Lazily allocated hash index from `CellStyle` hash to indices in
+/// [`Sheet::cell_styles`], avoiding quadratic authoring lookups and duplicate
+/// `CellStyle` key clones while keeping reader-created sheets at zero heap cost.
+#[derive(Debug, Clone)]
+pub(crate) struct CellStyleIndex {
+    hasher: RandomState,
+    buckets: HashMap<u64, CellStyleBucket>,
+}
+
+#[derive(Debug, Clone)]
+enum CellStyleBucket {
+    One(u32),
+    Many(Vec<u32>),
+}
+
+impl CellStyleIndex {
+    fn from_styles(styles: &[CellStyle]) -> Self {
+        let hasher = RandomState::new();
+        let mut buckets = HashMap::with_capacity(styles.len().saturating_mul(2));
+        for (pos, style) in styles.iter().enumerate() {
+            if let Ok(idx) = u32::try_from(pos) {
+                let hash = hasher.hash_one(style);
+                Self::insert_bucket(&mut buckets, hash, idx);
+            }
+        }
+        Self { hasher, buckets }
+    }
+
+    fn insert_bucket(buckets: &mut HashMap<u64, CellStyleBucket>, hash: u64, idx: u32) {
+        match buckets.get_mut(&hash) {
+            None => {
+                buckets.insert(hash, CellStyleBucket::One(idx));
+            }
+            Some(CellStyleBucket::One(first)) => {
+                let first = *first;
+                buckets.insert(hash, CellStyleBucket::Many(vec![first, idx]));
+            }
+            Some(CellStyleBucket::Many(list)) => {
+                list.push(idx);
+            }
+        }
+    }
+
+    fn find(&self, hash: u64, styles: &[CellStyle], target: &CellStyle) -> Option<u32> {
+        match self.buckets.get(&hash)? {
+            CellStyleBucket::One(idx) => {
+                (styles.get(*idx as usize) == Some(target)).then_some(*idx)
+            }
+            CellStyleBucket::Many(list) => list
+                .iter()
+                .copied()
+                .find(|&idx| styles.get(idx as usize) == Some(target)),
+        }
+    }
+
+    /// Look up `target` in `styles`, returning `Ok(idx)` when present or
+    /// `Err(hash)` when absent (with `Some(hash)` once the hash index is live).
+    pub(crate) fn lookup(
+        styles: &[CellStyle],
+        index: &mut Option<Box<Self>>,
+        target: &CellStyle,
+    ) -> Result<u32, Option<u64>> {
+        if index.is_none() && styles.len() < CELL_STYLE_INDEX_THRESHOLD {
+            return match styles.iter().position(|existing| existing == target) {
+                Some(pos) => u32::try_from(pos).map_err(|_| None),
+                None => Err(None),
+            };
+        }
+        let table = index.get_or_insert_with(|| Box::new(Self::from_styles(styles)));
+        let hash = table.hasher.hash_one(target);
+        match table.find(hash, styles, target) {
+            Some(existing) => Ok(existing),
+            None => Err(Some(hash)),
+        }
+    }
+
+    /// Append a newly accepted `style` to `styles` and record it in `index` if
+    /// the hash index has been initialized.
+    pub(crate) fn push_new(
+        styles: &mut Vec<CellStyle>,
+        index: &mut Option<Box<Self>>,
+        hash: Option<u64>,
+        style: CellStyle,
+    ) -> Option<u32> {
+        let idx = u32::try_from(styles.len()).ok()?;
+        styles.push(style);
+        if let (Some(table), Some(hash)) = (index.as_mut(), hash) {
+            Self::insert_bucket(&mut table.buckets, hash, idx);
+        }
+        Some(idx)
+    }
+}
+
 /// One worksheet: a name, its non-empty cells, and layout/structure (authoring).
 #[derive(Debug, Clone)]
 pub struct Sheet {
@@ -150,11 +322,21 @@ pub struct Sheet {
     /// Parsed sheet type for metadata when the source format exposes it.
     pub(crate) sheet_type: Option<SheetType>,
     pub(crate) cells: Vec<CellEntry>,
+    /// Interned per-cell explicit styles indexed by [`CellEntry::style_idx`].
+    /// Keeps repeated cell styles out of each `CellEntry` so reader cells do
+    /// not clone `CellStyle` or font names per cell.
+    pub(crate) cell_styles: Vec<CellStyle>,
+    /// Lazily built hash index for [`Self::intern_cell_style`] during authoring.
+    pub(crate) cell_style_index: Option<Box<CellStyleIndex>>,
     /// Lazily built compact last-write-wins coordinate index used by whole-sheet,
     /// range, and point display access. Readers finish populating `cells` before
     /// any public access; authoring writes invalidate this cache before appending
     /// a new record.
     pub(crate) display_cell_index: OnceLock<DisplayCellIndex>,
+    /// On-demand formatted display strings for [`CellText::LazyNumber`] cells,
+    /// parallel to [`Self::cells`]. Unallocated until a display accessor reads
+    /// a lazy numeric cell, and cleared on authoring mutations.
+    pub(crate) lazy_formatted_texts: OnceLock<Box<[OnceLock<String>]>>,
     /// Per-column widths in character units, populated by readers and authoring.
     pub(crate) col_widths: BTreeMap<u16, f32>,
     /// Raw XLSB `BrtColInfo.coldx` widths parallel to imported `col_widths`.
@@ -594,7 +776,10 @@ impl Default for Sheet {
             display_date1904: false,
             sheet_type: None,
             cells: Vec::default(),
+            cell_styles: Vec::default(),
+            cell_style_index: None,
             display_cell_index: OnceLock::new(),
+            lazy_formatted_texts: OnceLock::new(),
             col_widths: BTreeMap::default(),
             xlsb_col_widths_256: BTreeMap::default(),
             xlsb_default_col_width: None,
@@ -673,30 +858,37 @@ impl Sheet {
     /// left-to-right.
     pub fn to_text(&self) -> String {
         // Last-write-wins per (row, col) — agree with `cell()`/`rows()` and Excel,
-        // rather than emitting a re-written coordinate twice. A BTreeMap keyed by
-        // coordinate both dedups (later insert wins) and sorts.
-        let mut by_coord: BTreeMap<(u32, u16), &str> = BTreeMap::new();
-        for c in &self.cells {
-            by_coord.insert((c.row, c.col), c.text.as_str());
-        }
+        // rather than emitting a re-written coordinate twice.
         let mut out = String::new();
         let mut cur_row: Option<u32> = None;
-        for ((row, _col), text) in &by_coord {
+        for indexed in &self.display_cell_index().cells {
+            let entry = &self.cells[indexed.source_index];
+            let borrowed = entry.text.borrowed(&entry.value);
+            let lazy = if borrowed.is_none() {
+                CellText::lazy_number_value(&entry.value)
+            } else {
+                None
+            };
             // Skip value-less cells (e.g. a formula with a blank cached result):
             // they carry identity for `cells()`/`rows()` but contribute no token.
-            if text.is_empty() {
+            if borrowed.is_some_and(str::is_empty) || (borrowed.is_none() && lazy.is_none()) {
                 continue;
             }
+            let row = entry.row;
             match cur_row {
-                Some(r) if r == *row => out.push('\t'),
+                Some(r) if r == row => out.push('\t'),
                 _ => {
                     if cur_row.is_some() {
                         out.push('\n');
                     }
-                    cur_row = Some(*row);
+                    cur_row = Some(row);
                 }
             }
-            out.push_str(text);
+            if let Some(text) = borrowed {
+                out.push_str(text);
+            } else if let Some(n) = lazy {
+                crate::push_formatted_number(&mut out, n);
+            }
         }
         out
     }
@@ -876,6 +1068,67 @@ impl Sheet {
         self.display_cell_from_index_with_read_hyperlink(entry_index, read_hyperlink_index)
     }
 
+    /// Clear all cell-index caches whenever [`Self::cells`] is modified,
+    /// truncated, or reordered so neither coordinate lookup nor lazy display
+    /// text slots can drift out of sync with `self.cells`.
+    #[inline]
+    fn invalidate_cell_caches(&mut self) {
+        self.display_cell_index.take();
+        self.lazy_formatted_texts.take();
+    }
+
+    /// Resolve the interned explicit style attached to a cell entry, if any.
+    pub(crate) fn entry_style(&self, entry: &CellEntry) -> Option<&CellStyle> {
+        entry
+            .style_idx
+            .and_then(|idx| self.cell_styles.get(idx as usize))
+    }
+
+    /// Intern an explicit per-cell style into [`Self::cell_styles`].
+    ///
+    /// Small tables scan linearly with zero index allocation; once a sheet
+    /// reaches [`CELL_STYLE_INDEX_THRESHOLD`] distinct styles during authoring,
+    /// a lazily allocated hash index keeps lookups `O(1)` average without
+    /// cloning `CellStyle` keys.
+    pub(crate) fn intern_cell_style(&mut self, style: Option<CellStyle>) -> Option<u32> {
+        let style = style?;
+        match CellStyleIndex::lookup(&self.cell_styles, &mut self.cell_style_index, &style) {
+            Ok(idx) => Some(idx),
+            Err(hash) => CellStyleIndex::push_new(
+                &mut self.cell_styles,
+                &mut self.cell_style_index,
+                hash,
+                style,
+            ),
+        }
+    }
+
+    /// Resolve the display text of `self.cells[entry_index]`, formatting
+    /// [`CellText::LazyNumber`] cells on demand and caching them per cell.
+    pub(crate) fn entry_text(&self, entry_index: usize) -> &str {
+        let Some(entry) = self.cells.get(entry_index) else {
+            return "";
+        };
+        if let Some(text) = entry.text.borrowed(&entry.value) {
+            return text;
+        }
+        let cache = self.lazy_formatted_texts.get_or_init(|| {
+            (0..self.cells.len())
+                .map(|_| OnceLock::new())
+                .collect::<Vec<_>>()
+                .into_boxed_slice()
+        });
+        let Some(slot) = cache.get(entry_index) else {
+            return "";
+        };
+        slot.get_or_init(|| {
+            CellText::lazy_number_value(&entry.value)
+                .map(crate::format_number)
+                .unwrap_or_default()
+        })
+        .as_str()
+    }
+
     fn display_cell_from_index_with_read_hyperlink(
         &self,
         entry_index: usize,
@@ -887,8 +1140,8 @@ impl Sheet {
             row: entry.row,
             col: entry.col,
             value: &entry.value,
-            formatted: &entry.text,
-            explicit_style: entry.style.as_ref(),
+            formatted: self.entry_text(entry_index),
+            explicit_style: self.entry_style(entry),
             rich_text: self.rich.get(&coordinate).map(Vec::as_slice),
             hyperlink: entry.hyperlink.as_deref().or_else(|| {
                 read_hyperlink_index
@@ -919,15 +1172,15 @@ impl Sheet {
     /// wins per coordinate, matching [`Sheet::cell`]. Returns `None` when the
     /// cell is empty.
     pub fn formatted(&self, row: u32, col: u16) -> Option<&str> {
-        self.effective_cell_entry(row, col)
-            .map(|entry| entry.text.as_str())
+        let source_index = self.display_cell_index().source_index(row, col)?;
+        Some(self.entry_text(source_index))
     }
 
     /// Effective cell style at `(row, col)`, when retained by the reader or set
     /// explicitly for authoring. A format-only blank cell is also surfaced.
     pub fn cell_style(&self, row: u32, col: u16) -> Option<&CellStyle> {
         self.effective_cell_entry(row, col)
-            .and_then(|entry| entry.style.as_ref())
+            .and_then(|entry| self.entry_style(entry))
             .or_else(|| self.blank_styles.get(&(row, col)))
     }
 
@@ -1279,7 +1532,9 @@ impl Sheet {
                 .as_ref()
                 .and_then(|style| style.font.as_ref())
             {
-                let retained_font = entry.style.as_ref().and_then(|style| style.font.as_ref());
+                let retained_font = self
+                    .entry_style(entry)
+                    .and_then(|style| style.font.as_ref());
                 if self.xlsx_normal_font_size_pt != Some(points)
                     || retained_font != Some(default_font)
                 {
@@ -1360,7 +1615,7 @@ impl Sheet {
         // Style index zero is represented by the worksheet default instead of
         // an explicit retained cell style. Do not transfer its source evidence
         // through a mutable row, column, or table font layer.
-        if entry.style.is_none() {
+        if entry.style_idx.is_none() {
             let inherited_points = if self.row_formats.contains_key(&row) {
                 self.xlsb_row_font_sizes_pt.get(&row).copied()
             } else if self.col_formats.contains_key(&col) {
@@ -1395,9 +1650,8 @@ impl Sheet {
             return None;
         }
 
-        let retained_font = entry
-            .style
-            .as_ref()
+        let retained_font = self
+            .entry_style(entry)
             .or_else(|| self.row_formats.get(&row))
             .or_else(|| self.col_formats.get(&col))
             .or(self.default_format.as_ref())
@@ -1734,7 +1988,8 @@ impl Sheet {
         Range::from_borrowed_cells(
             self.cells
                 .iter()
-                .map(|cell| (cell.row, cell.col, &cell.value, cell.text.as_str())),
+                .enumerate()
+                .map(|(idx, cell)| (cell.row, cell.col, &cell.value, self.entry_text(idx))),
         )
     }
     /// Write a value at `(row, col)`.
@@ -1867,7 +2122,7 @@ impl Sheet {
     /// Write a format-only blank cell at `(row, col)` with an inline style.
     pub fn write_blank_styled(&mut self, row: u32, col: u16, style: &CellStyle) {
         self.rich.remove(&(row, col));
-        self.display_cell_index.take();
+        self.invalidate_cell_caches();
         if self.xlsb_cell_font_sizes_pt.len() == self.cells.len() {
             let source_font_sizes = std::mem::take(&mut self.xlsb_cell_font_sizes_pt);
             let mut retained_font_sizes = Vec::with_capacity(source_font_sizes.len());
@@ -2284,14 +2539,19 @@ impl Sheet {
         self.rich.remove(&(row, col));
         self.blank_styles.remove(&(row, col));
         let num_fmt = self.effective_authored_num_fmt(row, col, style.as_ref());
-        let text = display_text_with_num_fmt(&value, num_fmt, self.display_date1904);
-        self.display_cell_index.take();
+        let text = CellText::Explicit(display_text_with_num_fmt(
+            &value,
+            num_fmt,
+            self.display_date1904,
+        ));
+        let style_idx = self.intern_cell_style(style);
+        self.invalidate_cell_caches();
         self.cells.push(CellEntry {
             row,
             col,
             value,
             text,
-            style,
+            style_idx,
             xlsx_font_size_pt: None,
             hyperlink,
         });
@@ -2340,13 +2600,17 @@ impl Sheet {
             .cells
             .iter()
             .map(|cell| {
-                self.effective_authored_num_fmt(cell.row, cell.col, cell.style.as_ref())
+                self.effective_authored_num_fmt(cell.row, cell.col, self.entry_style(cell))
                     .map(str::to_string)
             })
             .collect();
+        self.invalidate_cell_caches();
         for (cell, num_fmt) in self.cells.iter_mut().zip(formats) {
-            cell.text =
-                display_text_with_num_fmt(&cell.value, num_fmt.as_deref(), self.display_date1904);
+            cell.text = CellText::Explicit(display_text_with_num_fmt(
+                &cell.value,
+                num_fmt.as_deref(),
+                self.display_date1904,
+            ));
         }
     }
 }

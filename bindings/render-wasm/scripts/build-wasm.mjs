@@ -1,4 +1,4 @@
-import { mkdir, readFile, rm } from "node:fs/promises";
+import { mkdir, readFile, rename, rm } from "node:fs/promises";
 import { spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
 
@@ -55,7 +55,11 @@ if (probe.error?.code === "ENOENT") {
     ],
     { cwd: root, stdio: "inherit" }
   );
-  process.exit(generated.status ?? 1);
+  if (generated.status !== 0) {
+    process.exit(generated.status ?? 1);
+  }
+  await optimizeWasm();
+  process.exit(0);
 }
 if (
   probe.status !== 0 ||
@@ -72,7 +76,44 @@ const build = spawnSync(
   ["build", "--target", "web", "--release", "--out-dir", "pkg", "--locked"],
   { cwd: root, stdio: "inherit", env: buildEnvironment }
 );
-process.exit(build.status ?? 1);
+if (build.status !== 0) {
+  process.exit(build.status ?? 1);
+}
+await optimizeWasm();
+process.exit(0);
+
+async function optimizeWasm() {
+  const wasmOptBin = process.env.RXLS_WASM_OPT || "wasm-opt";
+  const expected = `wasm-opt version ${lock.wasmOpt.version} (${lock.wasmOpt.tag})`;
+  const optProbe = spawnSync(wasmOptBin, ["--version"], probeOptions);
+  const actual = (optProbe.stdout ?? "").trim();
+  if (optProbe.status !== 0 || actual !== expected) {
+    console.error(`expected ${expected}; got ${actual || "missing wasm-opt"}`);
+    process.exit(2);
+  }
+  const wasmUrl = new URL("../pkg/rxls_render_wasm_bg.wasm", import.meta.url);
+  const tmpUrl = new URL("../pkg/rxls_render_wasm_bg.wasm.opt", import.meta.url);
+  await rm(tmpUrl, { force: true });
+  const opt = spawnSync(
+    wasmOptBin,
+    [
+      "-Oz",
+      "--enable-bulk-memory",
+      "--enable-nontrapping-float-to-int",
+      "--enable-sign-ext",
+      "--enable-mutable-globals",
+      "-o",
+      "pkg/rxls_render_wasm_bg.wasm.opt",
+      "pkg/rxls_render_wasm_bg.wasm"
+    ],
+    { cwd: root, stdio: "inherit" }
+  );
+  if (opt.status !== 0) {
+    await rm(tmpUrl, { force: true });
+    process.exit(opt.status ?? 1);
+  }
+  await rename(tmpUrl, wasmUrl);
+}
 
 function rustupBinary(name, toolchain) {
   const located = spawnSync(

@@ -50,7 +50,7 @@ pub use range::{
     Dimensions, FormulaRange, FormulaRangeRow, FormulaRangeRowCells, FormulaRangeRowUsedCells,
     FormulaRangeRows, Range, RangeRow, RangeRowCells, RangeRowUsedCells, RangeRows,
 };
-pub(crate) use sheet::CellEntry;
+pub(crate) use sheet::{CellEntry, CellText};
 pub use sheet::{DisplayCell, Sheet};
 #[cfg(test)]
 use sheet::{DisplayCellIndexEntry, RenderStyleRange, RenderStyleRangeIndex};

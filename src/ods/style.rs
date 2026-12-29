@@ -89,6 +89,7 @@ pub(super) struct OdsStyleProps {
     border_top: Option<(BorderStyle, Option<Color>)>,
     border_bottom: Option<(BorderStyle, Option<Color>)>,
     num_fmt: Option<String>,
+    pub(super) intern_id: usize,
     unresolved_number_format: bool,
     decimal_places: Option<usize>,
     decimal_places_invalid: bool,
@@ -610,7 +611,9 @@ impl OdsStyleDefinitions {
             );
             match family.as_str() {
                 "table-cell" => {
-                    resolved.cell.insert(name, style.props);
+                    let mut props = style.props;
+                    props.intern_id = resolved.cell.len() + 1;
+                    resolved.cell.insert(name, props);
                 }
                 "table-row" => {
                     resolved.row.insert(name, style.props);
@@ -2286,16 +2289,13 @@ pub(super) fn ods_frame(
     }
 }
 
-pub(super) fn ods_named_cell_style(
+pub(super) fn ods_named_cell_style_with_id(
     styles: &OdsResolvedStyles,
     name: Option<&str>,
-) -> Option<CellStyle> {
-    name.map(|name| {
-        styles
-            .cell
-            .get(name)
-            .map(OdsStyleProps::to_cell_style)
-            .unwrap_or_default()
+) -> Option<(usize, CellStyle)> {
+    name.map(|name| match styles.cell.get(name) {
+        Some(props) => (props.intern_id, props.to_cell_style()),
+        None => (0, CellStyle::default()),
     })
 }
 

@@ -385,7 +385,7 @@ pub(crate) fn validate(wb: &Workbook) -> Result<(), WriteError> {
             } else {
                 validate_cell_xml_text(&cell.value, cell.row, cell.col)?;
             }
-            if let Some(style) = &cell.style {
+            if let Some(style) = sheet.entry_style(cell) {
                 validate_style_xml_text(style)?;
             }
             if let Some(target) = &cell.hyperlink {
@@ -668,7 +668,7 @@ fn estimated_output_size(wb: &Workbook) -> usize {
             if let Some(target) = &cell.hyperlink {
                 bytes = add_escaped_string(bytes, target);
             }
-            if let Some(style) = &cell.style {
+            if let Some(style) = sheet.entry_style(cell) {
                 bytes = add_style_payload(bytes, style);
             }
         }

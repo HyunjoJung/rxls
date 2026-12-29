@@ -20,7 +20,7 @@ use quick_xml::Reader;
 use crate::error::{Error, Result};
 use crate::model::ImportedAxisMeasure;
 use crate::{
-    Cell, CellEntry, CellStyle, Color, Comment, DataValidation, DocProperties,
+    Cell, CellEntry, CellStyle, CellText, Color, Comment, DataValidation, DocProperties,
     DrawingAnchorBehavior, DrawingCrop, DrawingMetadata, DrawingObjectKind, DvKind, DvOp, Font,
     Image, ImageFmt, PageSetup, PrintMetadata, Sheet, StyleFidelity, StyleLoss, StyleLossKind,
     Table, Workbook,
@@ -29,11 +29,12 @@ use crate::{
 use self::style::{
     add_ods_style_loss, apply_ods_column_style, apply_ods_row_style_attrs, flush_ods_run,
     ods_cell_base_font, ods_cell_number_format, ods_frame, ods_named_cell_number_format_state,
-    ods_named_cell_style, ods_number_format_state, ods_table_default_cell_style, ods_text_font,
-    read_ods_style_definitions, record_missing_ods_style, record_ods_cell_style_reference,
-    record_ods_manual_breaks, table_page_setup, table_print_metadata, table_protected,
-    table_style_options, OdsCellNumberFormat, OdsNumberFormatState, OdsResolvedStyles,
-    OdsStyleDefinitions, MAX_ODS_LAYOUT_ENTRIES, MAX_ODS_STYLE_NAME,
+    ods_named_cell_style_with_id, ods_number_format_state, ods_table_default_cell_style,
+    ods_text_font, read_ods_style_definitions, record_missing_ods_style,
+    record_ods_cell_style_reference, record_ods_manual_breaks, table_page_setup,
+    table_print_metadata, table_protected, table_style_options, OdsCellNumberFormat,
+    OdsNumberFormatState, OdsResolvedStyles, OdsStyleDefinitions, MAX_ODS_LAYOUT_ENTRIES,
+    MAX_ODS_STYLE_NAME,
 };
 
 const ODS_MIME: &str = "application/vnd.oasis.opendocument.spreadsheet";
@@ -53,7 +54,6 @@ const MAX_ROW_REPEAT: u32 = 1 << 20;
 const CELL_COST: usize = 2048;
 const MAX_TABLE_COLUMNS: usize = 16_384;
 const MAX_IMAGE_PART: u64 = 64 << 20;
-const MAX_IMAGE_BYTES: usize = crate::MAX_TEXT_BYTES;
 const MAX_ODS_DRAWINGS: usize = 16_384;
 const MAX_ODS_DRAWING_TEXT: usize = 4_096;
 
@@ -138,9 +138,10 @@ fn normalize_package_path(path: &str) -> Option<String> {
 fn read_image_parts_with_budget(
     zip: &mut zip::ZipArchive<std::io::Cursor<&[u8]>>,
     inflate_budget: &mut crate::ziputil::ZipInflateBudget,
+    max_image_bytes: usize,
 ) -> ImageParts {
     let mut images = HashMap::new();
-    let mut remaining = MAX_IMAGE_BYTES;
+    let mut remaining = max_image_bytes;
     for idx in 0..zip.len() {
         let Ok(file) = zip.by_index(idx) else {
             continue;
@@ -223,22 +224,30 @@ fn read_ods_xml_part(
     inflate_budget.read_string(zip, idx, max_part)
 }
 
+#[cfg_attr(not(feature = "xlsx"), allow(dead_code))]
 pub(crate) fn open(bytes: &[u8]) -> Result<Workbook> {
+    open_with_options(bytes, &crate::OpenOptions::default())
+}
+
+pub(crate) fn open_with_options(bytes: &[u8], options: &crate::OpenOptions) -> Result<Workbook> {
     crate::ziputil::check_zip_entry_budget(bytes, crate::ziputil::MAX_ZIP_ENTRIES)?;
     let mut zip = zip::ZipArchive::new(std::io::Cursor::new(bytes))
         .map_err(|_| Error::Zip("not a valid .ods ZIP container"))?;
-    crate::ziputil::validate_compression(&mut zip)?;
+    crate::ziputil::validate_compression_with_limit(&mut zip, options.inflated_bytes_limit())?;
     if has_encrypted_manifest(&mut zip) {
         return Err(Error::EncryptedOpenDocument);
     }
-    let mut inflate_budget = crate::ziputil::ZipInflateBudget::default();
-    let content = read_ods_xml_part(&mut zip, "content.xml", 256 << 20, &mut inflate_budget)
+    let mut inflate_budget =
+        crate::ziputil::ZipInflateBudget::with_limit(options.inflated_bytes_limit());
+    let max_part = inflate_budget.max_part();
+    let meta_cap = (16 << 20).min(max_part);
+    let content = read_ods_xml_part(&mut zip, "content.xml", max_part, &mut inflate_budget)
         .ok_or(Error::MissingWorkbook)?;
-    let styles_xml = read_ods_xml_part(&mut zip, "styles.xml", 256 << 20, &mut inflate_budget)
+    let styles_xml = read_ods_xml_part(&mut zip, "styles.xml", max_part, &mut inflate_budget)
         .unwrap_or_default();
     let meta_xml =
-        read_ods_xml_part(&mut zip, "meta.xml", 16 << 20, &mut inflate_budget).unwrap_or_default();
-    let settings_xml = read_ods_xml_part(&mut zip, "settings.xml", 16 << 20, &mut inflate_budget)
+        read_ods_xml_part(&mut zip, "meta.xml", meta_cap, &mut inflate_budget).unwrap_or_default();
+    let settings_xml = read_ods_xml_part(&mut zip, "settings.xml", meta_cap, &mut inflate_budget)
         .unwrap_or_default();
     if [&content, &styles_xml, &meta_xml, &settings_xml]
         .into_iter()
@@ -246,12 +255,13 @@ pub(crate) fn open(bytes: &[u8]) -> Result<Workbook> {
     {
         return Err(Error::Xml("xml has too many entity references"));
     }
-    let image_parts = read_image_parts_with_budget(&mut zip, &mut inflate_budget);
+    let image_parts =
+        read_image_parts_with_budget(&mut zip, &mut inflate_budget, options.image_bytes_limit());
     let mut style_definitions = OdsStyleDefinitions::default();
     read_ods_style_definitions(&styles_xml, &mut style_definitions);
     read_ods_style_definitions(&content, &mut style_definitions);
     let styles = style_definitions.into_resolved();
-    let mut workbook = parse_content(&content, &styles, &image_parts)?;
+    let mut workbook = parse_content(&content, &styles, &image_parts, options)?;
     workbook.properties = parse_meta_properties(&meta_xml);
     apply_ods_settings(&mut workbook, parse_settings(&settings_xml));
     Ok(workbook)
@@ -316,6 +326,7 @@ struct CellMetadata<'a> {
     comment: Option<&'a PendingComment>,
     validation: Option<&'a DataValidation>,
     images: &'a [PendingImage],
+    style_id: usize,
     style: Option<&'a CellStyle>,
     number_format_state: Option<OdsNumberFormatState>,
     row_formats: &'a BTreeMap<u32, CellStyle>,
@@ -1000,9 +1011,9 @@ fn table_from_database_range(
         return OdsTableBuild::Exhausted;
     }
     let mut header_row: HashMap<u16, &str> = HashMap::new();
-    for cell in &sheet.cells {
+    for (idx, cell) in sheet.cells.iter().enumerate() {
         if cell.row == r0 && cell.col >= c0 && cell.col <= c1 {
-            let trimmed = cell.text.trim();
+            let trimmed = sheet.entry_text(idx).trim();
             if !trimmed.is_empty() {
                 header_row.entry(cell.col).or_insert(trimmed);
             }
@@ -1284,17 +1295,22 @@ fn parse_content(
     xml: &str,
     styles: &OdsResolvedStyles,
     image_parts: &ImageParts,
+    options: &crate::OpenOptions,
 ) -> Result<Workbook> {
     let mut r = Reader::from_str(xml);
     let mut sheets: Vec<Sheet> = Vec::new();
+    let mut total_tables: usize = 0;
+    let mut skip_table_depth: usize = 0;
     let mut defined_names: Vec<(String, String)> = Vec::new();
     let mut validation_rules: ValidationRules = HashMap::new();
     let mut autofilters: AutoFilters = HashMap::new();
     let mut database_ranges: Vec<DatabaseRange> = Vec::new();
-    let mut wb_budget = crate::limits::WorkbookBudget::new();
+    let mut wb_budget = crate::limits::WorkbookBudget::from_options(options);
 
     // Per-sheet state.
     let mut cells: Vec<CellEntry> = Vec::new();
+    let mut cell_styles: Vec<CellStyle> = Vec::new();
+    let mut cell_style_remap: Vec<Option<Option<u32>>> = Vec::new();
     let mut merges: Merges = Vec::new();
     let mut read_hyperlinks: Hyperlinks = Vec::new();
     let mut read_comments: Comments = Vec::new();
@@ -1413,13 +1429,23 @@ fn parse_content(
                     }
                 }
                 b"table" => {
-                    if sheets.len() >= crate::limits::MAX_SHEETS {
+                    if skip_table_depth > 0 {
+                        skip_table_depth += 1;
+                        continue;
+                    }
+                    if total_tables >= options.sheet_limit() {
                         return Err(Error::Xml("workbook has too many sheets"));
                     }
-                    name = crate::limits::truncate_utf8(
+                    total_tables += 1;
+                    let table_name = crate::limits::truncate_utf8(
                         crate::xmlattr::sheet_name(&e).unwrap_or_default(),
                         crate::limits::MAX_NAME_BYTES,
                     );
+                    if !options.includes_sheet(&table_name) {
+                        skip_table_depth = 1;
+                        continue;
+                    }
+                    name = table_name;
                     style_losses = styles.losses.clone();
                     let table_style_name = attr(&e, b"style-name");
                     let default_cell_name = attr(&e, b"default-cell-style-name");
@@ -1481,6 +1507,7 @@ fn parse_content(
                     row = 0;
                     table_column = 0;
                     deferred_row_layouts.clear();
+                    cell_style_remap.clear();
                     pending_row_repeat = None;
                     in_table = true;
                     row_group_depth = 0;
@@ -1542,7 +1569,7 @@ fn parse_content(
                             .min(MAX_REPEAT);
                     }
                 }
-                b"table-row" => {
+                b"table-row" if in_table => {
                     col = 0;
                     row_start = cells.len();
                     row_hyperlink_start = read_hyperlinks.len();
@@ -1786,13 +1813,20 @@ fn parse_content(
                     }
                 }
                 b"table" => {
-                    if sheets.len() >= crate::limits::MAX_SHEETS {
+                    if skip_table_depth > 0 {
+                        continue;
+                    }
+                    if total_tables >= options.sheet_limit() {
                         return Err(Error::Xml("workbook has too many sheets"));
                     }
+                    total_tables += 1;
                     let name = crate::limits::truncate_utf8(
                         crate::xmlattr::sheet_name(&e).unwrap_or_default(),
                         crate::limits::MAX_NAME_BYTES,
                     );
+                    if !options.includes_sheet(&name) {
+                        continue;
+                    }
                     let mut style_losses = styles.losses.clone();
                     let table_style_name = attr(&e, b"style-name");
                     let default_cell_name = attr(&e, b"default-cell-style-name");
@@ -1862,9 +1896,9 @@ fn parse_content(
                         &mut style_losses,
                     );
                     let resolved_style = if a.style_name_invalid {
-                        Some(CellStyle::default())
+                        Some((0usize, CellStyle::default()))
                     } else {
-                        ods_named_cell_style(styles, a.style_name.as_deref())
+                        ods_named_cell_style_with_id(styles, a.style_name.as_deref())
                     };
                     let validation = a
                         .validation_name
@@ -1872,6 +1906,8 @@ fn parse_content(
                         .and_then(|name| validation_rules.get(name));
                     let mut sink = CellSink {
                         cells: &mut cells,
+                        cell_styles: &mut cell_styles,
+                        cell_style_remap: &mut cell_style_remap,
                         merges: &mut merges,
                         read_hyperlinks: &mut read_hyperlinks,
                         read_comments: &mut read_comments,
@@ -1893,7 +1929,8 @@ fn parse_content(
                             comment: None,
                             validation,
                             images: &[],
-                            style: resolved_style.as_ref(),
+                            style_id: resolved_style.as_ref().map_or(0, |(id, _)| *id),
+                            style: resolved_style.as_ref().map(|(_, style)| style),
                             number_format_state: if a.style_name_invalid {
                                 Some(OdsNumberFormatState::Unresolved)
                             } else {
@@ -1990,7 +2027,7 @@ fn parse_content(
                             .min(MAX_REPEAT);
                     }
                 }
-                b"table-row" => {
+                b"table-row" if in_table => {
                     let rep = attr(&e, b"number-rows-repeated")
                         .and_then(|s| s.parse().ok())
                         .unwrap_or(1)
@@ -2243,12 +2280,14 @@ fn parse_content(
                             .as_deref()
                             .and_then(|name| validation_rules.get(name));
                         let resolved_style = if a.style_name_invalid {
-                            Some(CellStyle::default())
+                            Some((0usize, CellStyle::default()))
                         } else {
-                            ods_named_cell_style(styles, a.style_name.as_deref())
+                            ods_named_cell_style_with_id(styles, a.style_name.as_deref())
                         };
                         let mut sink = CellSink {
                             cells: &mut cells,
+                            cell_styles: &mut cell_styles,
+                            cell_style_remap: &mut cell_style_remap,
                             merges: &mut merges,
                             read_hyperlinks: &mut read_hyperlinks,
                             read_comments: &mut read_comments,
@@ -2270,7 +2309,8 @@ fn parse_content(
                                 comment: pending_comment.as_ref(),
                                 validation,
                                 images: &cell_images,
-                                style: resolved_style.as_ref(),
+                                style_id: resolved_style.as_ref().map_or(0, |(id, _)| *id),
+                                style: resolved_style.as_ref().map(|(_, style)| style),
                                 number_format_state: if a.style_name_invalid {
                                     Some(OdsNumberFormatState::Unresolved)
                                 } else {
@@ -2314,7 +2354,7 @@ fn parse_content(
                         in_annotation_creator = false;
                     }
                 }
-                b"table-row" => {
+                b"table-row" if in_table => {
                     let row_has_content = cells.len() > row_start
                         || read_comments.len() > row_comment_start
                         || read_data_validations.len() > row_validation_start
@@ -2393,12 +2433,9 @@ fn parse_content(
                                 // styled, nor empty-text repeated row can amplify.
                                 let hyperlink = hyperlink_template.get(&c.col).map(String::as_str);
                                 let cost = CELL_COST
-                                    .saturating_add(c.text.len())
+                                    .saturating_add(c.text.explicit_len())
                                     .saturating_add(crate::limits::retained_cell_value_heap_bytes(
                                         &c.value,
-                                    ))
-                                    .saturating_add(crate::limits::retained_style_heap_bytes(
-                                        c.style.as_ref(),
                                     ))
                                     .saturating_add(hyperlink.map(str::len).unwrap_or(0));
                                 if !wb_budget.charge_cell(cost) {
@@ -2525,6 +2562,9 @@ fn parse_content(
                 b"table-row-group" if row_group_depth > 0 => {
                     row_group_depth = row_group_depth.saturating_sub(1);
                 }
+                b"table" if skip_table_depth > 0 => {
+                    skip_table_depth -= 1;
+                }
                 b"table" if in_table => {
                     // Retain bounded trailing empty row layouts (preserving small
                     // hidden, grouped, and styled trailing regions while capping
@@ -2571,6 +2611,7 @@ fn parse_content(
                         ),
                         style_fidelity,
                         cells: std::mem::take(&mut cells),
+                        cell_styles: std::mem::take(&mut cell_styles),
                         default_format: default_format.take(),
                         row_formats: std::mem::take(&mut row_formats),
                         col_formats: std::mem::take(&mut col_formats),
@@ -2608,6 +2649,7 @@ fn parse_content(
                         ..Default::default()
                     });
                     deferred_row_layouts.clear();
+                    cell_style_remap.clear();
                     pending_row_repeat = None;
                     in_table = false;
                     row_group_depth = 0;
@@ -2657,6 +2699,8 @@ fn parse_content(
 
 struct CellSink<'a> {
     cells: &'a mut Vec<CellEntry>,
+    cell_styles: &'a mut Vec<CellStyle>,
+    cell_style_remap: &'a mut Vec<Option<Option<u32>>>,
     merges: &'a mut Merges,
     read_hyperlinks: &'a mut Hyperlinks,
     read_comments: &'a mut Comments,
@@ -2689,7 +2733,29 @@ fn finish_cell(
             }
         }
         let value_heap = crate::limits::retained_cell_value_heap_bytes(&value);
-        let style_heap = crate::limits::retained_style_heap_bytes(metadata.style);
+        let style_idx = metadata.style.and_then(|style| {
+            let id = metadata.style_id;
+            if id >= sink.cell_style_remap.len() {
+                sink.cell_style_remap.resize(id + 1, None);
+            }
+            if let Some(mapped) = sink.cell_style_remap[id] {
+                return mapped;
+            }
+            let cost = crate::limits::retained_style_cost(style);
+            // Charge unique valued-cell styles against the workbook text/metadata
+            // pool (matching pre-interning accounting) so interned valued-cell
+            // styles never starve the separate ODS layout/blank-style budget.
+            let mapped = if sink.wb_budget.charge_metadata(cost) {
+                u32::try_from(sink.cell_styles.len()).ok().inspect(|_| {
+                    sink.cell_styles.push(style.clone());
+                })
+            } else {
+                add_ods_style_loss(sink.style_losses, StyleLossKind::LimitExceeded, 1);
+                None
+            };
+            sink.cell_style_remap[id] = Some(mapped);
+            mapped
+        });
         // Replicate a *valued* cell across the full repeat run, bounded by the
         // allocation budget (an empty cell has no value and just advances the
         // column cursor). Each clone costs its full retained heap footprint
@@ -2725,7 +2791,6 @@ fn finish_cell(
             let cost = CELL_COST
                 .saturating_add(display.len())
                 .saturating_add(value_heap)
-                .saturating_add(style_heap)
                 .saturating_add(metadata.hyperlink.map(str::len).unwrap_or(0));
             if !sink.wb_budget.charge_cell(cost) {
                 break;
@@ -2735,8 +2800,8 @@ fn finish_cell(
                 row,
                 col: out_col,
                 value: value.clone(),
-                text: display,
-                style: metadata.style.cloned(),
+                text: CellText::Explicit(display),
+                style_idx,
                 xlsx_font_size_pt: None,
                 hyperlink: None,
             });

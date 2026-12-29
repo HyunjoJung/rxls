@@ -82,6 +82,7 @@ mod model;
 #[cfg(feature = "ods")]
 mod ods;
 mod ole;
+mod options;
 #[cfg(feature = "xlsx")]
 mod package;
 mod provenance;
@@ -90,6 +91,8 @@ mod report;
 #[cfg(feature = "xlsx")]
 mod spreadsheet;
 mod sst;
+#[cfg(feature = "xlsx")]
+mod stream;
 pub mod wasm;
 #[cfg(feature = "xlsx")]
 mod write;
@@ -149,6 +152,7 @@ pub use model::{
 };
 #[cfg(feature = "chrono")]
 pub use model::{excel_serial_to_duration, excel_serial_to_naive_datetime};
+pub use options::OpenOptions;
 pub use provenance::{ContainerParseMode, ParseProvenance, RecoveryCode, MAX_PARSE_RECOVERY_CODES};
 pub use report::{
     ReportEvaluation, ReportFeatures, ReportProperties, ReportStats, WorkbookReport,
@@ -163,6 +167,8 @@ pub fn number_format_displays_datetime(value: f64, format_code: &str) -> bool {
 
 #[cfg(feature = "xlsx")]
 pub use spreadsheet::{EditCapability, EditReadOnlyReason, Spreadsheet};
+#[cfg(feature = "xlsx")]
+pub use stream::{SheetCellsReader, StreamCell, StreamValue, WorkbookReader};
 /// The error type returned by [`Workbook::to_xlsx_checked`].
 #[cfg(feature = "xlsx")]
 pub use write::WriteError;
@@ -172,7 +178,7 @@ pub use write::WriteError;
 // readers. The `.xls` reader (`xls.rs`) imports it from `model` directly, so
 // this root re-export only exists for the optional readers.
 #[cfg(any(feature = "xlsx", feature = "ods"))]
-pub(crate) use model::CellEntry;
+pub(crate) use model::{CellEntry, CellText};
 
 /// Upper bound on total accumulated cell-text bytes per workbook. Caps
 /// shared-string reference amplification — a small file that references one
@@ -239,21 +245,56 @@ impl Workbook {
     /// # }
     /// ```
     pub fn open(bytes: &[u8]) -> Result<Self> {
+        Self::open_with_options(bytes, &OpenOptions::default())
+    }
+
+    /// Parse a workbook from raw bytes using caller-supplied [`OpenOptions`].
+    ///
+    /// Detects the format (`.xlsb`, `.ods`, `.xlsx`, or legacy `.xls`) and
+    /// applies the resource budgets, codepage override, and optional worksheet
+    /// filter configured on `options`.
+    ///
+    /// # Errors
+    ///
+    /// Returns a typed [`Error`] for malformed, encrypted, unsupported, or
+    /// over-budget input. Enabled format features determine which ZIP-based
+    /// workbook kinds are recognized.
+    ///
+    /// # Panics
+    ///
+    /// This function does not intentionally panic for malformed input. Resource
+    /// exhaustion remains outside Rust's recoverable error model.
+    ///
+    /// # Examples
+    ///
+    /// ```no_run
+    /// # fn workbook_bytes() -> Vec<u8> { todo!() }
+    /// # fn main() -> Result<(), rxls::Error> {
+    /// let bytes = workbook_bytes();
+    /// let opts = rxls::OpenOptions::new()
+    ///     .max_retained_bytes(32 << 20)
+    ///     .max_sheets(64);
+    /// let workbook = rxls::Workbook::open_with_options(&bytes, &opts)?;
+    /// println!("{} worksheets", workbook.sheets.len());
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub fn open_with_options(bytes: &[u8], options: &OpenOptions) -> Result<Self> {
         // `.xlsb` and `.xlsx` are both ZIP packages, so probe `.xlsb` (binary
         // `workbook.bin`) before the generic OOXML magic.
         #[cfg(feature = "xlsb")]
         if xlsb::is_xlsb(bytes) {
-            return xlsb::open(bytes);
+            return xlsb::open_with_options(bytes, options);
         }
         #[cfg(feature = "ods")]
         if ods::is_ods(bytes) {
-            return ods::open(bytes);
+            return ods::open_with_options(bytes, options);
         }
         #[cfg(feature = "xlsx")]
         if xlsx::is_xlsx(bytes) {
-            return xlsx::open(bytes);
+            return xlsx::open_with_options(bytes, options);
         }
-        Self::open_with_codepage(bytes, None)
+        xls::open_with_options(bytes, options)
     }
 
     /// Serialize this workbook to a modern **`.xlsx`** (SpreadsheetML) byte
@@ -306,15 +347,69 @@ pub(crate) fn rk_to_f64(rk: u32) -> f64 {
     }
 }
 
+#[inline]
+fn format_i64_into(out: &mut String, v: i64) {
+    let neg = v < 0;
+    let mut u = v.unsigned_abs();
+    let mut buf = [0u8; 24];
+    let mut idx = buf.len();
+    if u == 0 {
+        idx -= 1;
+        buf[idx] = b'0';
+    } else {
+        while u > 0 {
+            idx -= 1;
+            buf[idx] = b'0' + (u % 10) as u8;
+            u /= 10;
+        }
+        if neg {
+            idx -= 1;
+            buf[idx] = b'-';
+        }
+    }
+    if let Ok(s) = std::str::from_utf8(&buf[idx..]) {
+        out.push_str(s);
+    }
+}
+
+/// Append a formatted plain numeric cell value to `out` without an intermediate
+/// heap allocation for whole integers.
+pub(crate) fn push_formatted_number(out: &mut String, f: f64) {
+    if f == 0.0 {
+        out.push('0');
+    } else if f.is_finite() && f.fract() == 0.0 && f >= (i64::MIN as f64) && f < (i64::MAX as f64) {
+        format_i64_into(out, f as i64);
+    } else if f.is_finite() && f.fract() == 0.0 && f.abs() <= i64::MAX as f64 {
+        use std::fmt::Write;
+        let _ = write!(out, "{f:.0}");
+    } else {
+        let text = format!("{f:?}");
+        if !text.as_bytes().contains(&b'e') {
+            out.push_str(&text);
+        } else {
+            out.push_str(&normalize_scientific_exponent(&text));
+        }
+    }
+}
+
 /// Render a numeric cell value the way search indexing expects: whole numbers
 /// without a trailing `.0`. Shared with the `ptg` formula decompiler.
 pub(crate) fn format_number(f: f64) -> String {
     if f == 0.0 {
         "0".to_string()
+    } else if f.is_finite() && f.fract() == 0.0 && f >= (i64::MIN as f64) && f < (i64::MAX as f64) {
+        let mut out = String::new();
+        format_i64_into(&mut out, f as i64);
+        out
     } else if f.is_finite() && f.fract() == 0.0 && f.abs() <= i64::MAX as f64 {
         format!("{f:.0}")
     } else {
-        normalize_scientific_exponent(&format!("{f:?}"))
+        let text = format!("{f:?}");
+        if !text.as_bytes().contains(&b'e') {
+            text
+        } else {
+            normalize_scientific_exponent(&text)
+        }
     }
 }
 
@@ -372,6 +467,39 @@ mod tests {
     fn format_number_keeps_signed_zero_normalized() {
         assert_eq!(super::format_number(0.0), "0");
         assert_eq!(super::format_number(-0.0), "0");
+    }
+
+    #[test]
+    fn format_number_and_push_agree_across_integer_boundaries() {
+        let cases = [
+            0.0,
+            -0.0,
+            1.0,
+            -1.0,
+            42.0,
+            -42.0,
+            9_007_199_254_740_992.0,
+            -9_007_199_254_740_992.0,
+            i64::MIN as f64,
+            i64::MAX as f64,
+            4.234,
+            -8.2345,
+            1.23456789e-5,
+            1.0e20,
+        ];
+        for f in cases {
+            let expected = if f == 0.0 {
+                "0".to_string()
+            } else if f.is_finite() && f.fract() == 0.0 && f.abs() <= i64::MAX as f64 {
+                format!("{f:.0}")
+            } else {
+                super::normalize_scientific_exponent(&format!("{f:?}"))
+            };
+            assert_eq!(super::format_number(f), expected, "format_number({f:?})");
+            let mut pushed = String::new();
+            super::push_formatted_number(&mut pushed, f);
+            assert_eq!(pushed, expected, "push_formatted_number({f:?})");
+        }
     }
 
     #[test]
