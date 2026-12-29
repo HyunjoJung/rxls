@@ -69,6 +69,9 @@
     )
 )]
 
+#[cfg(feature = "xlsx")]
+mod a1_range;
+mod csv_field;
 mod error;
 mod eval;
 mod export;
