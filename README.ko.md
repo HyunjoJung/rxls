@@ -323,6 +323,17 @@ bindings/mcp/target/release/rxls-mcp --root /path/to/spreadsheets
 [Code of Conduct](.github/CODE_OF_CONDUCT.md)와
 [Security Policy](.github/SECURITY.md)도 함께 적용됩니다.
 
+### 기여자
+
+`rxls`에 기여해 주신 분들입니다.
+
+- [@Runeville](https://github.com/Runeville)
+- [@vhmns14](https://github.com/vhmns14)
+- [@yungSNAT](https://github.com/yungSNAT)
+
+전체 목록은 [기여자 그래프](https://github.com/HyunjoJung/rxls/graphs/contributors)에서
+볼 수 있습니다.
+
 ## 라이선스
 
 [MIT License](LICENSE)로 배포합니다. 서드파티 의존성 라이선스는
