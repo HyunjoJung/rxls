@@ -45,7 +45,7 @@ cargo +1.88.0 run --locked --bin rxls -- info target/first-success.xlsx
 The output identifies worksheet `Data`. For a registry installation instead:
 
 ```sh
-cargo install rxls --version =0.2.2 --locked
+cargo install rxls --version =0.3.0 --locked
 rxls info target/first-success.xlsx
 ```
 

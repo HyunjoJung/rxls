@@ -20,7 +20,7 @@ performs no Office automation, and spawns no subprocesses. Its parsers use
 bounded inputs and typed failures for malformed or unsupported documents.
 
 ```sh
-cargo add rxls@0.2.2 --features full
+cargo add rxls@0.3.0 --features full
 ```
 
 Want to help? Start with a [good first issue](https://github.com/HyunjoJung/rxls/issues?q=is%3Aissue%20is%3Aopen%20label%3A%22good%20first%20issue%22)
@@ -287,7 +287,7 @@ API documentation is published on [docs.rs](https://docs.rs/rxls). The
   workbook bytes never enter protocol messages or a network listener.
 
 ```sh
-cargo install rxls --version =0.2.2 --locked
+cargo install rxls --version =0.3.0 --locked
 rxls info book.xlsx
 rxls diagnose book.xlsx
 rxls csv book.xlsx --sheet 0 --max-output-bytes 1048576

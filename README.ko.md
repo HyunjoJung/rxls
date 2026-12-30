@@ -21,7 +21,7 @@ XLS, XLSX, XLSB, ODS를 하나의 타입 모델로 읽습니다. XLSX를 새로 
 panic 대신 처리 범위가 제한된 타입 오류로 반환합니다.
 
 ```sh
-cargo add rxls@0.2.2 --features full
+cargo add rxls@0.3.0 --features full
 ```
 
 기여하고 싶다면 [첫 기여용 이슈](https://github.com/HyunjoJung/rxls/issues?q=is%3Aissue%20is%3Aopen%20label%3A%22good%20first%20issue%22)와
@@ -287,7 +287,7 @@ XLSX/XLSM 복사본은 호스트 애플리케이션에서 저장합니다.
   보존합니다. 워크북 바이트는 프로토콜 메시지나 네트워크로 나가지 않습니다.
 
 ```sh
-cargo install rxls --version =0.2.2 --locked
+cargo install rxls --version =0.3.0 --locked
 rxls info book.xlsx
 rxls diagnose book.xlsx
 rxls csv book.xlsx --sheet 0 --max-output-bytes 1048576
