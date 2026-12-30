@@ -303,11 +303,11 @@ bindings/mcp/target/release/rxls-mcp --root /path/to/spreadsheets
 See the [MCP server guide](bindings/mcp/README.md) for its nine tools, client
 configuration, filesystem boundary, and resource limits.
 
-The native library and CLI in [0.2.2](https://crates.io/crates/rxls/0.2.2)
+The native library and CLI in [0.3.0](https://crates.io/crates/rxls/0.3.0)
 require Rust 1.88 or newer. On Rust 1.85, pin
 [`rxls = "=0.1.4"`](https://crates.io/crates/rxls/0.1.4). The videos and
 historical corpus results above describe 0.1.3. See the
-[0.2.2 changelog](CHANGELOG.md#022---2026-12-26) and
+[0.3.0 changelog](CHANGELOG.md#030---2026-12-29) and
 [compatibility boundaries](docs/compatibility.md#release-and-source-boundaries).
 The renderer,
 `@rxls/render-worker`, local MCP server, and VS Code preview are separately

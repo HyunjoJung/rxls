@@ -4,7 +4,7 @@
 
 Choose one path. Run repository commands from the project root. The examples
 use synthetic data or project samples. The core and CLI instructions target
-0.2.2 on Rust 1.88+. The worker, VS Code extension and MCP adapter have
+0.3.0 on Rust 1.88+. The worker, VS Code extension and MCP adapter have
 [separate versions](compatibility.md#release-and-source-boundaries).
 
 ## Rust: typed records without an input file
@@ -31,7 +31,7 @@ cargo +1.88.0 run --locked --example api_journeys -- target/first-success.xlsx
 
 That example checks the operations and writes a workbook with worksheet `Data` and value `84`
 in A2. To use typed rows in a separate application, select
-`rxls = { version = "=0.2.2", features = ["xlsx", "serde"] }`
+`rxls = { version = "=0.3.0", features = ["xlsx", "serde"] }`
 and `serde` with its `derive` feature.
 
 ## CLI: inspect the generated file
