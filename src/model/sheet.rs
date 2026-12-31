@@ -337,17 +337,23 @@ pub(crate) struct ColSpanRecord {
     pub(crate) outline_level: Option<u8>,
 }
 
-/// Lazily materialized column-span sidecar backed by `OnceLock` caches so
-/// public `&BTreeMap`/`&BTreeSet` accessors remain bit-for-bit identical.
+#[derive(Debug, Clone, Default)]
+struct MaterializedColSpans {
+    widths: BTreeMap<u16, f32>,
+    measures: BTreeMap<u16, ImportedAxisMeasure>,
+    styles: BTreeMap<u16, CellStyle>,
+    hidden: BTreeSet<u16>,
+    outline: BTreeMap<u16, u8>,
+}
+
+/// Lazily materialized column-span sidecar backed by one `OnceLock` cache so
+/// public `&BTreeMap`/`&BTreeSet` accessors remain bit-for-bit identical while
+/// keeping WASM code size minimal.
 #[derive(Debug, Clone, Default)]
 pub(crate) struct LazyColSpans {
     pub(crate) spans: Vec<ColSpanRecord>,
     pub(crate) styles: Vec<CellStyle>,
-    widths_cache: OnceLock<BTreeMap<u16, f32>>,
-    measures_cache: OnceLock<BTreeMap<u16, ImportedAxisMeasure>>,
-    styles_cache: OnceLock<BTreeMap<u16, CellStyle>>,
-    hidden_cache: OnceLock<BTreeSet<u16>>,
-    outline_cache: OnceLock<BTreeMap<u16, u8>>,
+    cache: OnceLock<Box<MaterializedColSpans>>,
 }
 
 impl LazyColSpans {
@@ -362,85 +368,46 @@ impl LazyColSpans {
         None
     }
 
-    pub(crate) fn widths(&self, base: &BTreeMap<u16, f32>) -> &BTreeMap<u16, f32> {
-        self.widths_cache.get_or_init(|| {
-            let mut out = base.clone();
+    fn materialize(&self, sheet: &Sheet) -> &MaterializedColSpans {
+        self.cache.get_or_init(|| {
+            let mut out = MaterializedColSpans {
+                widths: sheet.col_widths.clone(),
+                measures: sheet.imported_column_axis_measures.clone(),
+                styles: sheet.col_formats.clone(),
+                hidden: sheet.hidden_cols.clone(),
+                outline: sheet.col_outline.clone(),
+            };
             for span in &self.spans {
                 if let Some(width) = span.width {
                     for col in span.first..=span.last {
-                        out.insert(col, width);
-                    }
-                }
-            }
-            out
-        })
-    }
-
-    pub(crate) fn measures(
-        &self,
-        base: &BTreeMap<u16, ImportedAxisMeasure>,
-    ) -> &BTreeMap<u16, ImportedAxisMeasure> {
-        self.measures_cache.get_or_init(|| {
-            let mut out = base.clone();
-            for span in &self.spans {
-                if span.width.is_some() {
-                    match span.axis_measure {
-                        Some(measure) => {
-                            for col in span.first..=span.last {
-                                out.insert(col, measure);
+                        out.widths.insert(col, width);
+                        match span.axis_measure {
+                            Some(measure) => {
+                                out.measures.insert(col, measure);
                             }
-                        }
-                        None => {
-                            for col in span.first..=span.last {
-                                out.remove(&col);
+                            None => {
+                                out.measures.remove(&col);
                             }
                         }
                     }
                 }
-            }
-            out
-        })
-    }
-
-    pub(crate) fn styles(&self, base: &BTreeMap<u16, CellStyle>) -> &BTreeMap<u16, CellStyle> {
-        self.styles_cache.get_or_init(|| {
-            let mut out = base.clone();
-            for span in &self.spans {
                 if let Some(style) = span.style_idx.and_then(|idx| self.styles.get(idx as usize)) {
                     for col in span.first..=span.last {
-                        out.insert(col, style.clone());
+                        out.styles.insert(col, style.clone());
                     }
                 }
-            }
-            out
-        })
-    }
-
-    pub(crate) fn hidden(&self, base: &BTreeSet<u16>) -> &BTreeSet<u16> {
-        self.hidden_cache.get_or_init(|| {
-            let mut out = base.clone();
-            for span in &self.spans {
                 if span.hidden {
                     for col in span.first..=span.last {
-                        out.insert(col);
+                        out.hidden.insert(col);
                     }
                 }
-            }
-            out
-        })
-    }
-
-    pub(crate) fn outline(&self, base: &BTreeMap<u16, u8>) -> &BTreeMap<u16, u8> {
-        self.outline_cache.get_or_init(|| {
-            let mut out = base.clone();
-            for span in &self.spans {
                 if let Some(level) = span.outline_level {
                     for col in span.first..=span.last {
-                        out.insert(col, level);
+                        out.outline.insert(col, level);
                     }
                 }
             }
-            out
+            Box::new(out)
         })
     }
 }
@@ -1002,65 +969,15 @@ impl RenderStyleRangeIndex {
         stats
     }
 
-    pub(super) fn for_each_relevant_sheet_direct_cell_format(
+    fn visit_direct_entries<'a>(
         &self,
-        sheet: &Sheet,
+        entries: impl Iterator<Item = (u32, u16, &'a CellStyleOverlay)>,
         mut visit: impl FnMut(u32, u16, &CellStyleOverlay),
     ) -> RenderStyleTraversalStats {
-        if sheet.direct_cell_overlay_table.is_empty() {
-            return self.for_each_relevant_direct_cell_format(&sheet.direct_cell_formats, visit);
-        }
-        if sheet.direct_cell_formats.is_empty() {
-            let mut stats = RenderStyleTraversalStats::default();
-            let mut coverage = ColumnCoverageTree::new(self.column_boundaries.len());
-            let mut event_index = 0_usize;
-            for indexed in &sheet.display_cell_index().cells {
-                let entry = &sheet.cells[indexed.source_index];
-                let Some(overlay) = entry
-                    .direct_overlay_idx
-                    .and_then(|idx| sheet.direct_cell_overlay_table.get(idx as usize))
-                else {
-                    continue;
-                };
-                stats.direct_entries_visited = stats.direct_entries_visited.saturating_add(1);
-                while let Some(event) = self
-                    .row_events
-                    .get(event_index)
-                    .filter(|event| event.row <= u64::from(entry.row))
-                {
-                    coverage.add(event.first_col_index, event.delta);
-                    coverage.add(event.after_last_col_index, -event.delta);
-                    event_index += 1;
-                    stats.row_events_applied = stats.row_events_applied.saturating_add(1);
-                }
-                stats.membership_queries = stats.membership_queries.saturating_add(1);
-                let boundary_count = self
-                    .column_boundaries
-                    .partition_point(|boundary| *boundary <= u32::from(entry.col));
-                if coverage.prefix_sum(boundary_count) > 0 {
-                    stats.selected_entries = stats.selected_entries.saturating_add(1);
-                    visit(entry.row, entry.col, overlay);
-                }
-            }
-            return stats;
-        }
-        let mut merged = BTreeMap::<(u32, u16), &CellStyleOverlay>::new();
-        for indexed in &sheet.display_cell_index().cells {
-            let entry = &sheet.cells[indexed.source_index];
-            if let Some(overlay) = entry
-                .direct_overlay_idx
-                .and_then(|idx| sheet.direct_cell_overlay_table.get(idx as usize))
-            {
-                merged.insert((entry.row, entry.col), overlay);
-            }
-        }
-        for (&coord, overlay) in &sheet.direct_cell_formats {
-            merged.insert(coord, overlay);
-        }
         let mut stats = RenderStyleTraversalStats::default();
         let mut coverage = ColumnCoverageTree::new(self.column_boundaries.len());
         let mut event_index = 0_usize;
-        for ((row, col), overlay) in merged {
+        for (row, col, overlay) in entries {
             stats.direct_entries_visited = stats.direct_entries_visited.saturating_add(1);
             while let Some(event) = self
                 .row_events
@@ -1082,6 +999,49 @@ impl RenderStyleRangeIndex {
             }
         }
         stats
+    }
+
+    pub(super) fn for_each_relevant_sheet_direct_cell_format(
+        &self,
+        sheet: &Sheet,
+        visit: impl FnMut(u32, u16, &CellStyleOverlay),
+    ) -> RenderStyleTraversalStats {
+        if sheet.direct_cell_overlay_table.is_empty() {
+            return self.for_each_relevant_direct_cell_format(&sheet.direct_cell_formats, visit);
+        }
+        if sheet.direct_cell_formats.is_empty() {
+            let iter = sheet
+                .display_cell_index()
+                .cells
+                .iter()
+                .filter_map(|indexed| {
+                    let entry = &sheet.cells[indexed.source_index];
+                    let overlay = entry
+                        .direct_overlay_idx
+                        .and_then(|idx| sheet.direct_cell_overlay_table.get(idx as usize))?;
+                    Some((entry.row, entry.col, overlay))
+                });
+            return self.visit_direct_entries(iter, visit);
+        }
+        let mut merged = BTreeMap::<(u32, u16), &CellStyleOverlay>::new();
+        for indexed in &sheet.display_cell_index().cells {
+            let entry = &sheet.cells[indexed.source_index];
+            if let Some(overlay) = entry
+                .direct_overlay_idx
+                .and_then(|idx| sheet.direct_cell_overlay_table.get(idx as usize))
+            {
+                merged.insert((entry.row, entry.col), overlay);
+            }
+        }
+        for (&coord, overlay) in &sheet.direct_cell_formats {
+            merged.insert(coord, overlay);
+        }
+        self.visit_direct_entries(
+            merged
+                .into_iter()
+                .map(|((row, col), overlay)| (row, col, overlay)),
+            visit,
+        )
     }
 
     pub(super) fn relevant_sheet_direct_cell_format_count(
@@ -1759,7 +1719,7 @@ impl Sheet {
     /// Column-default styles keyed by zero-based column index.
     pub fn column_styles(&self) -> &BTreeMap<u16, CellStyle> {
         match self.lazy_col_spans.as_deref() {
-            Some(spans) => spans.styles(&self.col_formats),
+            Some(spans) => &spans.materialize(self).styles,
             None => &self.col_formats,
         }
     }
@@ -1827,7 +1787,7 @@ impl Sheet {
     /// Explicit column widths in character units, keyed by 0-based column.
     pub fn column_widths(&self) -> &BTreeMap<u16, f32> {
         match self.lazy_col_spans.as_deref() {
-            Some(spans) => spans.widths(&self.col_widths),
+            Some(spans) => &spans.materialize(self).widths,
             None => &self.col_widths,
         }
     }
@@ -1883,7 +1843,7 @@ impl Sheet {
     #[doc(hidden)]
     pub fn imported_column_axis_measures(&self) -> &BTreeMap<u16, ImportedAxisMeasure> {
         match self.lazy_col_spans.as_deref() {
-            Some(spans) => spans.measures(&self.imported_column_axis_measures),
+            Some(spans) => &spans.materialize(self).measures,
             None => &self.imported_column_axis_measures,
         }
     }
@@ -2156,7 +2116,7 @@ impl Sheet {
     /// Explicitly hidden columns, as 0-based indexes.
     pub fn hidden_columns(&self) -> &BTreeSet<u16> {
         match self.lazy_col_spans.as_deref() {
-            Some(spans) => spans.hidden(&self.hidden_cols),
+            Some(spans) => &spans.materialize(self).hidden,
             None => &self.hidden_cols,
         }
     }
@@ -2204,7 +2164,7 @@ impl Sheet {
     /// Column outline levels keyed by 0-based column index.
     pub fn col_outline_levels(&self) -> &BTreeMap<u16, u8> {
         match self.lazy_col_spans.as_deref() {
-            Some(spans) => spans.outline(&self.col_outline),
+            Some(spans) => &spans.materialize(self).outline,
             None => &self.col_outline,
         }
     }

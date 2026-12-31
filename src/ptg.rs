@@ -141,7 +141,6 @@ pub(crate) fn exp_anchor(rgce: &[u8], rgb_extra: &[u8], biff12: bool) -> Option<
 }
 
 /// Append a decimal `u32` directly into `out` without `fmt::Display` overhead.
-#[inline]
 fn push_u32(out: &mut String, mut value: u32) {
     let mut buf = [0u8; 10];
     let mut pos = buf.len();

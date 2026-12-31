@@ -131,33 +131,51 @@ pub(super) struct ParsedTableStyle {
     pub(super) losses: Vec<StyleLoss>,
 }
 
+fn is_stylesheet_section(name: &[u8]) -> bool {
+    matches!(
+        name,
+        b"numFmts"
+            | b"fonts"
+            | b"fills"
+            | b"borders"
+            | b"cellStyleXfs"
+            | b"cellXfs"
+            | b"cellStyles"
+            | b"dxfs"
+            | b"tableStyles"
+            | b"colors"
+            | b"extLst"
+    )
+}
+
 fn parse_indexed_colors(xml: &str, losses: &mut Vec<StyleLoss>) -> Vec<Color> {
     let mut r = Reader::from_str(xml);
     let mut colors = Vec::new();
     let mut in_indexed_colors = false;
     loop {
         match r.read_event() {
-            Ok(Event::Start(e)) => match local(e.name().as_ref()) {
-                b"indexedColors" => in_indexed_colors = true,
-                b"rgbColor" if in_indexed_colors => {
-                    if let Some(color) = attr(&e, b"rgb").as_deref().and_then(parse_color) {
-                        if colors.len() < MAX_XLSX_INDEXED_COLORS {
-                            colors.push(color);
-                        } else {
-                            add_differential_loss(losses, StyleLossKind::LimitExceeded, 1);
+            Ok(Event::Start(e)) => {
+                let qname = e.name();
+                let name = local(qname.as_ref());
+                match name {
+                    b"indexedColors" => in_indexed_colors = true,
+                    b"rgbColor" if in_indexed_colors => {
+                        if let Some(color) = attr(&e, b"rgb").as_deref().and_then(parse_color) {
+                            if colors.len() < MAX_XLSX_INDEXED_COLORS {
+                                colors.push(color);
+                            } else {
+                                add_differential_loss(losses, StyleLossKind::LimitExceeded, 1);
+                            }
                         }
                     }
-                }
-                b"numFmts" | b"fonts" | b"fills" | b"borders" | b"cellStyleXfs" | b"cellXfs"
-                | b"cellStyles" | b"dxfs" | b"tableStyles" | b"extLst"
-                    if !in_indexed_colors =>
-                {
-                    if r.read_to_end(e.name()).is_err() {
-                        break;
+                    _ if !in_indexed_colors && name != b"colors" && is_stylesheet_section(name) => {
+                        if r.read_to_end(qname).is_err() {
+                            break;
+                        }
                     }
+                    _ => {}
                 }
-                _ => {}
-            },
+            }
             Ok(Event::Empty(e)) if in_indexed_colors && local(e.name().as_ref()) == b"rgbColor" => {
                 if let Some(color) = attr(&e, b"rgb").as_deref().and_then(parse_color) {
                     if colors.len() < MAX_XLSX_INDEXED_COLORS {
@@ -223,20 +241,21 @@ pub(crate) fn parse_styles(xml: &str, theme: &ThemeColors) -> Styles {
     let mut in_cell_xfs = false;
     loop {
         match r.read_event() {
-            Ok(Event::Start(e)) => match local(e.name().as_ref()) {
-                b"numFmt" => retain_custom_number_format(&mut styles, &e),
-                b"cellXfs" => in_cell_xfs = true,
-                b"xf" if in_cell_xfs => retain_cell_xf_number_format(&mut styles, &e),
-                b"fonts" | b"fills" | b"borders" | b"cellStyleXfs" | b"cellStyles" | b"dxfs"
-                | b"tableStyles" | b"colors" | b"extLst"
-                    if !in_cell_xfs =>
-                {
-                    if r.read_to_end(e.name()).is_err() {
-                        break;
+            Ok(Event::Start(e)) => {
+                let qname = e.name();
+                let name = local(qname.as_ref());
+                match name {
+                    b"numFmt" => retain_custom_number_format(&mut styles, &e),
+                    b"cellXfs" => in_cell_xfs = true,
+                    b"xf" if in_cell_xfs => retain_cell_xf_number_format(&mut styles, &e),
+                    _ if !in_cell_xfs && name != b"numFmts" && is_stylesheet_section(name) => {
+                        if r.read_to_end(qname).is_err() {
+                            break;
+                        }
                     }
+                    _ => {}
                 }
-                _ => {}
-            },
+            }
             Ok(Event::Empty(e)) => match local(e.name().as_ref()) {
                 b"numFmt" => retain_custom_number_format(&mut styles, &e),
                 b"xf" if in_cell_xfs => retain_cell_xf_number_format(&mut styles, &e),
@@ -401,20 +420,7 @@ fn parse_differential_styles(
                 let name = local(qname.as_ref());
                 if name == b"dxfs" {
                     in_dxfs = true;
-                } else if matches!(
-                    name,
-                    b"numFmts"
-                        | b"fonts"
-                        | b"fills"
-                        | b"borders"
-                        | b"cellStyleXfs"
-                        | b"cellXfs"
-                        | b"cellStyles"
-                        | b"tableStyles"
-                        | b"colors"
-                        | b"extLst"
-                ) && reader.read_to_end(qname).is_err()
-                {
+                } else if is_stylesheet_section(name) && reader.read_to_end(qname).is_err() {
                     break;
                 }
             }
@@ -812,20 +818,7 @@ pub(super) fn parse_table_styles(
                 let name = local(qname.as_ref());
                 if name == b"tableStyles" {
                     in_table_styles = true;
-                } else if matches!(
-                    name,
-                    b"numFmts"
-                        | b"fonts"
-                        | b"fills"
-                        | b"borders"
-                        | b"cellStyleXfs"
-                        | b"cellXfs"
-                        | b"cellStyles"
-                        | b"dxfs"
-                        | b"colors"
-                        | b"extLst"
-                ) && reader.read_to_end(qname).is_err()
-                {
+                } else if is_stylesheet_section(name) && reader.read_to_end(qname).is_err() {
                     break;
                 }
             }
@@ -1344,12 +1337,11 @@ pub(super) fn parse_font_table(
                             };
                         }
                     }
-                    b"numFmts" | b"fills" | b"borders" | b"cellStyleXfs" | b"cellXfs"
-                    | b"cellStyles" | b"dxfs" | b"tableStyles" | b"colors" | b"extLst"
-                        if can_skip_non_font_sections
-                            && !is_empty
-                            && element_depth == 1
-                            && !in_fonts =>
+                    _ if can_skip_non_font_sections
+                        && !is_empty
+                        && element_depth == 1
+                        && !in_fonts
+                        && is_stylesheet_section(name) =>
                     {
                         if reader.read_to_end(qualified_name).is_err() {
                             provenance_complete = false;
@@ -1621,14 +1613,13 @@ pub(super) fn verified_xlsx_normal_font_size(
                             saw_normal_style = true;
                         }
                     }
-                    b"numFmts" | b"fonts" | b"fills" | b"borders" | b"dxfs" | b"tableStyles"
-                    | b"colors" | b"extLst"
-                        if can_skip_unrelated
-                            && !is_empty
-                            && element_depth == 1
-                            && !in_cell_style_xfs
-                            && !in_cell_xfs
-                            && !in_cell_styles =>
+                    _ if can_skip_unrelated
+                        && !is_empty
+                        && element_depth == 1
+                        && !in_cell_style_xfs
+                        && !in_cell_xfs
+                        && !in_cell_styles
+                        && is_stylesheet_section(local(e.name().as_ref())) =>
                     {
                         reader.read_to_end(e.name()).ok()?;
                         continue;
@@ -1827,13 +1818,12 @@ fn verified_xlsx_cell_xf_font_sizes(
                             current_xf_depth = Some(element_depth);
                         }
                     }
-                    b"numFmts" | b"fonts" | b"fills" | b"borders" | b"cellStyles" | b"dxfs"
-                    | b"tableStyles" | b"colors" | b"extLst"
-                        if can_skip_unrelated
-                            && !is_empty
-                            && element_depth == 1
-                            && !in_cell_style_xfs
-                            && !in_cell_xfs =>
+                    _ if can_skip_unrelated
+                        && !is_empty
+                        && element_depth == 1
+                        && !in_cell_style_xfs
+                        && !in_cell_xfs
+                        && is_stylesheet_section(local(e.name().as_ref())) =>
                     {
                         if reader.read_to_end(e.name()).is_err() {
                             return Vec::new();
@@ -1958,20 +1948,7 @@ fn parse_fill_table(
                 let name = local(qname.as_ref());
                 if name == b"fills" {
                     in_fills = true;
-                } else if matches!(
-                    name,
-                    b"numFmts"
-                        | b"fonts"
-                        | b"borders"
-                        | b"cellStyleXfs"
-                        | b"cellXfs"
-                        | b"cellStyles"
-                        | b"dxfs"
-                        | b"tableStyles"
-                        | b"colors"
-                        | b"extLst"
-                ) && reader.read_to_end(qname).is_err()
-                {
+                } else if is_stylesheet_section(name) && reader.read_to_end(qname).is_err() {
                     break;
                 }
             }
@@ -2077,20 +2054,7 @@ fn parse_border_table(
                 let name = local(qname.as_ref());
                 if name == b"borders" {
                     in_borders = true;
-                } else if matches!(
-                    name,
-                    b"numFmts"
-                        | b"fonts"
-                        | b"fills"
-                        | b"cellStyleXfs"
-                        | b"cellXfs"
-                        | b"cellStyles"
-                        | b"dxfs"
-                        | b"tableStyles"
-                        | b"colors"
-                        | b"extLst"
-                ) && reader.read_to_end(qname).is_err()
-                {
+                } else if is_stylesheet_section(name) && reader.read_to_end(qname).is_err() {
                     break;
                 }
             }
@@ -2305,60 +2269,62 @@ fn parse_cell_styles(
     let mut style_budget = crate::limits::MAX_RETAINED_STYLE_BYTES;
     loop {
         match reader.read_event() {
-            Ok(Event::Start(e)) => match local(e.name().as_ref()) {
-                b"cellXfs" => in_cell_xfs = true,
-                b"numFmts" | b"fonts" | b"fills" | b"borders" | b"cellStyleXfs" | b"cellStyles"
-                | b"dxfs" | b"tableStyles" | b"colors" | b"extLst"
-                    if !in_cell_xfs =>
-                {
-                    if reader.read_to_end(e.name()).is_err() {
-                        break;
+            Ok(Event::Start(e)) => {
+                let qname = e.name();
+                let name = local(qname.as_ref());
+                match name {
+                    b"cellXfs" => in_cell_xfs = true,
+                    _ if !in_cell_xfs && is_stylesheet_section(name) => {
+                        if reader.read_to_end(qname).is_err() {
+                            break;
+                        }
                     }
-                }
-                b"xf" if in_cell_xfs => {
-                    if styles.len() >= MAX_XLSX_STYLE_RECORDS || style_budget == 0 {
-                        add_differential_loss(losses, StyleLossKind::LimitExceeded, 1);
-                        current = None;
-                        continue;
+                    b"xf" if in_cell_xfs => {
+                        if styles.len() >= MAX_XLSX_STYLE_RECORDS || style_budget == 0 {
+                            add_differential_loss(losses, StyleLossKind::LimitExceeded, 1);
+                            current = None;
+                            continue;
+                        }
+                        current = Some((
+                            cell_style_from_xf(&e, fonts, &fills, &borders, custom),
+                            cell_style_overlay_from_xf(&e, fonts, &fills, &borders, custom),
+                            attr(&e, b"applyAlignment")
+                                .as_deref()
+                                .and_then(parse_bool_attr),
+                            attr(&e, b"applyProtection")
+                                .as_deref()
+                                .and_then(parse_bool_attr),
+                        ));
                     }
-                    current = Some((
-                        cell_style_from_xf(&e, fonts, &fills, &borders, custom),
-                        cell_style_overlay_from_xf(&e, fonts, &fills, &borders, custom),
-                        attr(&e, b"applyAlignment")
-                            .as_deref()
-                            .and_then(parse_bool_attr),
-                        attr(&e, b"applyProtection")
-                            .as_deref()
-                            .and_then(parse_bool_attr),
-                    ));
-                }
-                b"alignment" if current.is_some() => {
-                    let alignment = parse_alignment(&e);
-                    let Some((resolved, overlay, apply_alignment, _)) = current.as_mut() else {
-                        continue;
-                    };
-                    resolved.align = Some(alignment.clone());
-                    if *apply_alignment != Some(false) {
-                        overlay.style.align = Some(alignment);
-                        overlay.replace_alignment = true;
+                    b"alignment" if current.is_some() => {
+                        let alignment = parse_alignment(&e);
+                        let Some((resolved, overlay, apply_alignment, _)) = current.as_mut() else {
+                            continue;
+                        };
+                        resolved.align = Some(alignment.clone());
+                        if *apply_alignment != Some(false) {
+                            overlay.style.align = Some(alignment);
+                            overlay.replace_alignment = true;
+                        }
                     }
-                }
-                b"protection" if current.is_some() => {
-                    let protection = CellProtection {
-                        locked: attr(&e, b"locked").as_deref().and_then(parse_bool_attr),
-                        hidden: attr(&e, b"hidden").as_deref().is_some_and(attr_true),
-                    };
-                    let Some((resolved, overlay, _, apply_protection)) = current.as_mut() else {
-                        continue;
-                    };
-                    resolved.protection = Some(protection.clone());
-                    if *apply_protection != Some(false) {
-                        overlay.style.protection = Some(protection);
-                        overlay.replace_protection = true;
+                    b"protection" if current.is_some() => {
+                        let protection = CellProtection {
+                            locked: attr(&e, b"locked").as_deref().and_then(parse_bool_attr),
+                            hidden: attr(&e, b"hidden").as_deref().is_some_and(attr_true),
+                        };
+                        let Some((resolved, overlay, _, apply_protection)) = current.as_mut()
+                        else {
+                            continue;
+                        };
+                        resolved.protection = Some(protection.clone());
+                        if *apply_protection != Some(false) {
+                            overlay.style.protection = Some(protection);
+                            overlay.replace_protection = true;
+                        }
                     }
+                    _ => {}
                 }
-                _ => {}
-            },
+            }
             Ok(Event::Empty(e)) => match local(e.name().as_ref()) {
                 b"xf" if in_cell_xfs => {
                     if styles.len() >= MAX_XLSX_STYLE_RECORDS || style_budget == 0 {
