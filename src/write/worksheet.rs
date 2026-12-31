@@ -131,7 +131,7 @@ fn write_blank_cell(out: &mut String, row: u32, col: u16, xf: u32, budget: &mut 
 
 #[derive(Clone, Copy)]
 enum GridEntry<'a> {
-    Value(&'a CellEntry),
+    Value(usize, &'a CellEntry),
     Blank {
         row: u32,
         col: u16,
@@ -142,14 +142,14 @@ enum GridEntry<'a> {
 impl<'a> GridEntry<'a> {
     fn col(self) -> u16 {
         match self {
-            GridEntry::Value(entry) => entry.col,
+            GridEntry::Value(_, entry) => entry.col,
             GridEntry::Blank { col, .. } => col,
         }
     }
 
     fn explicit_style(self, sheet: &'a Sheet) -> Option<&'a CellStyle> {
         match self {
-            GridEntry::Value(entry) => sheet.entry_style(entry),
+            GridEntry::Value(_, entry) => sheet.entry_style(entry),
             GridEntry::Blank { style, .. } => Some(style),
         }
     }
@@ -505,8 +505,8 @@ pub(super) fn worksheet_xml(
     }
     let entries: Vec<(usize, &CellEntry)> = dedup.into_values().collect();
     let mut grid: BTreeMap<(u32, u16), GridEntry<'_>> = BTreeMap::new();
-    for &(_, entry) in &entries {
-        grid.insert((entry.row, entry.col), GridEntry::Value(entry));
+    for &(idx, entry) in &entries {
+        grid.insert((entry.row, entry.col), GridEntry::Value(idx, entry));
     }
     for (&(row, col), style) in sheet.blank_cell_styles() {
         if row > MAX_ROW || col > MAX_COL || under_merge(&sheet.merges, row, col) {
@@ -801,7 +801,7 @@ pub(super) fn worksheet_xml(
                 entry.explicit_style(sheet),
             );
             match entry {
-                GridEntry::Value(e) => {
+                GridEntry::Value(entry_idx, e) => {
                     let is_date = needs_date_style(&e.value);
                     let Some(xf) =
                         styles.intern_with_budget(resolved_style.as_ref(), is_date, budget)
@@ -831,13 +831,13 @@ pub(super) fn worksheet_xml(
                         write_cell(&mut sx, e.row, e.col, &e.value, xf, &mut cell_ctx)
                     };
                     if wrote {
-                        if let Some(url) = &e.hyperlink {
+                        if let Some(url) = sheet.authored_hyperlink(entry_idx) {
                             let relationship_cost = sheet_relationship_budget_cost(
                                 !links.is_empty(),
                                 hyperlink_relationship_xml_len(links.len() + 1, url),
                             );
                             if consume_budget(budget, relationship_cost) {
-                                links.push((a1(e.row, e.col), url.clone()));
+                                links.push((a1(e.row, e.col), url.to_string()));
                             }
                         }
                     }

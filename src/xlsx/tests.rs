@@ -4899,3 +4899,83 @@ fn unclosed_value_tag_cannot_leak_into_later_worksheet_sections() {
         Some("ReportHeader")
     );
 }
+
+#[test]
+fn single_pass_styles_is_section_order_independent() {
+    // Place tableStyles before dxfs, dxfs before numFmts, and cellXfs before
+    // fonts/fills/borders to verify deferred resolution in single-pass parsing.
+    let xml = r#"<styleSheet>
+        <tableStyles count="1">
+            <tableStyle name="ReorderedTable">
+                <tableStyleElement type="headerRow" dxfId="0"/>
+            </tableStyle>
+        </tableStyles>
+        <dxfs count="1">
+            <dxf><font><b/></font><numFmt numFmtId="164"/></dxf>
+        </dxfs>
+        <cellXfs count="1">
+            <xf numFmtId="164" fontId="0" fillId="0" borderId="0"
+                applyFont="1" applyNumberFormat="1"/>
+        </cellXfs>
+        <numFmts count="1">
+            <numFmt numFmtId="164" formatCode="0.00"/>
+        </numFmts>
+        <fonts count="1">
+            <font><sz val="12"/><name val="Arial"/></font>
+        </fonts>
+        <fills count="1"><fill><patternFill patternType="none"/></fill></fills>
+        <borders count="1"><border><left style="thin"/></border></borders>
+    </styleSheet>"#;
+    let theme = ThemeColors::default();
+    let styles = parse_styles(xml, &theme);
+
+    assert_eq!(styles.cell_styles.len(), 1);
+    assert_eq!(styles.cell_styles[0].num_fmt.as_deref(), Some("0.00"));
+    assert_eq!(
+        styles.cell_styles[0]
+            .font
+            .as_ref()
+            .and_then(|f| f.name.as_deref()),
+        Some("Arial")
+    );
+    assert_eq!(styles.differential_styles.len(), 1);
+    assert_eq!(
+        styles.differential_styles[0].style.num_fmt.as_deref(),
+        Some("0.00")
+    );
+    let table = styles
+        .table_style("ReorderedTable", &theme)
+        .expect("reordered tableStyle must resolve dxf");
+    assert!(table
+        .definition
+        .get(TableStyleRegion::HeaderRow)
+        .and_then(|e| e.style.font.as_ref())
+        .is_some_and(|f| f.bold));
+}
+
+#[test]
+fn deferred_empty_cells_and_fast_c_attrs_preserve_implicit_columns_and_entities() {
+    let theme = ThemeColors::default();
+    let styles = Styles::default();
+    // Mix explicit empty `<c r="..."/>`, implicit empty `<c/>`, fast ASCII `<c>`,
+    // single-quoted `<c>`, and entity-bearing attributes.
+    let xml = r#"<worksheet><sheetData>
+        <row r="1">
+            <c r="B1" s="0"/>
+            <c/>
+            <c><v>10</v></c>
+            <c r='F1' t='b'><v>1</v></c>
+            <c r="G1" t="inlineStr" extra="a&amp;b"><is><t>ok</t></is></c>
+        </row>
+    </sheetData></worksheet>"#;
+    let mut budget = crate::MAX_TEXT_BYTES;
+    let parsed = parse_sheet(xml, &[], &styles, &theme, false, &mut budget);
+    assert_eq!(parsed.cells.len(), 3);
+    // B1 (col 1) + 1 empty `<c/>` (col 2) -> next `<c>` lands on D1 (col 3).
+    assert_eq!((parsed.cells[0].row, parsed.cells[0].col), (0, 3));
+    assert_eq!(parsed.cells[0].value, Cell::Number(10.0));
+    assert_eq!((parsed.cells[1].row, parsed.cells[1].col), (0, 5));
+    assert_eq!(parsed.cells[1].value, Cell::Bool(true));
+    assert_eq!((parsed.cells[2].row, parsed.cells[2].col), (0, 6));
+    assert_eq!(parsed.cells[2].value, Cell::Text("ok".to_string()));
+}

@@ -652,12 +652,30 @@ fn render_general(
     Some(out)
 }
 
+struct StackDecimalBuf {
+    buf: [u8; 64],
+    len: usize,
+}
+
+impl std::fmt::Write for StackDecimalBuf {
+    fn write_str(&mut self, s: &str) -> std::fmt::Result {
+        let bytes = s.as_bytes();
+        if self.len + bytes.len() > self.buf.len() {
+            return Err(std::fmt::Error);
+        }
+        self.buf[self.len..self.len + bytes.len()].copy_from_slice(bytes);
+        self.len += bytes.len();
+        Ok(())
+    }
+}
+
 fn render_fixed(
     atoms: &[Atom],
     plan: Option<&FixedPlan>,
     value: f64,
     automatic_minus: bool,
 ) -> Option<String> {
+    use std::fmt::Write;
     let Some(plan) = plan else {
         let mut out = String::new();
         render_atoms_literal(&mut out, atoms, &[]);
@@ -667,8 +685,18 @@ fn render_fixed(
     let scaled = value * plan.percent_scale / plan.scaling_divisor;
     let precision = plan.fraction_pattern.len();
     let rounded = round_to_precision(scaled, precision);
-    let rendered = format!("{rounded:.precision$}");
-    let (integer_digits, fraction_digits) = rendered.split_once('.').unwrap_or((&rendered, ""));
+    let mut stack = StackDecimalBuf {
+        buf: [0; 64],
+        len: 0,
+    };
+    let heap_rendered: String;
+    let rendered: &str = if write!(&mut stack, "{rounded:.precision$}").is_ok() {
+        std::str::from_utf8(&stack.buf[..stack.len]).unwrap_or_default()
+    } else {
+        heap_rendered = format!("{rounded:.precision$}");
+        &heap_rendered
+    };
+    let (integer_digits, fraction_digits) = rendered.split_once('.').unwrap_or((rendered, ""));
 
     let mut out = String::with_capacity(rendered.len() + 16);
     if automatic_minus {

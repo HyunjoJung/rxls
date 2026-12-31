@@ -55,20 +55,81 @@ impl<'a> Cursor<'a> {
     }
 
     fn skip(&mut self, mut n: usize) {
-        while n > 0 && self.u8().is_some() {
-            n -= 1;
+        while n > 0 && self.ci < self.chunks.len() {
+            let rem = self.chunks[self.ci].len().saturating_sub(self.off);
+            if rem == 0 {
+                self.ci += 1;
+                self.off = 0;
+                continue;
+            }
+            let take = n.min(rem);
+            self.off += take;
+            n -= take;
         }
     }
 
-    /// Read `cch` code units, honoring the CONTINUE-boundary rule that the
-    /// compression flag (`grbit`) is **re-read** as the first byte of each
-    /// continuation chunk. `grbit` is the flag in effect on entry.
-    fn read_units(&mut self, cch: usize, mut grbit: u8) -> Vec<u16> {
-        let mut units: Vec<u16> = Vec::with_capacity(cch.min(1 << 20));
+    /// Read `cch` code units into a UTF-8 `String`, honoring the
+    /// CONTINUE-boundary rule that the compression flag (`grbit`) is
+    /// **re-read** as the first byte of each continuation chunk. `grbit` is
+    /// the flag in effect on entry.
+    fn read_chars(&mut self, cch: usize, mut grbit: u8, utf16_scratch: &mut Vec<u16>) -> String {
+        if cch == 0 {
+            return String::new();
+        }
+        // Advance past any exhausted chunk before inspecting the fast path;
+        // a string header that ends exactly at a chunk boundary still re-reads
+        // its compression flag from the first byte of the CONTINUE chunk.
+        while self.ci < self.chunks.len() && self.off >= self.chunks[self.ci].len() {
+            self.ci += 1;
+            self.off = 0;
+            if self.ci < self.chunks.len() && !self.chunks[self.ci].is_empty() {
+                grbit = self.chunks[self.ci][0];
+                self.off = 1;
+            }
+        }
+        if self.ci >= self.chunks.len() {
+            return String::new();
+        }
+
+        // Fast path: the entire character payload fits in the current chunk.
+        let chunk = self.chunks[self.ci];
+        let avail = chunk.len() - self.off;
+        if grbit & 0x01 == 0 {
+            if avail >= cch {
+                let slice = &chunk[self.off..self.off + cch];
+                self.off += cch;
+                if slice.is_ascii() {
+                    if let Ok(s) = std::str::from_utf8(slice) {
+                        return s.to_owned();
+                    }
+                }
+                let mut out = String::with_capacity(cch.saturating_mul(2));
+                for &b in slice {
+                    out.push(char::from(b));
+                }
+                return out;
+            }
+        } else if let Some(byte_len) = cch.checked_mul(2) {
+            if avail >= byte_len {
+                let slice = &chunk[self.off..self.off + byte_len];
+                self.off += byte_len;
+                utf16_scratch.clear();
+                utf16_scratch.extend(
+                    slice
+                        .as_chunks::<2>()
+                        .0
+                        .iter()
+                        .map(|&pair| u16::from_le_bytes(pair)),
+                );
+                return String::from_utf16_lossy(utf16_scratch);
+            }
+        }
+
+        // Multi-chunk path: decode across CONTINUE boundaries into the shared
+        // UTF-16 scratch buffer so surrogate pairs spanning a split stay intact.
+        utf16_scratch.clear();
         let mut read = 0usize;
         while read < cch {
-            // Cross into the next chunk if the current one is exhausted; the
-            // first byte after a split re-specifies the compression flag.
             while self.ci < self.chunks.len() && self.off >= self.chunks[self.ci].len() {
                 self.ci += 1;
                 self.off = 0;
@@ -80,28 +141,48 @@ impl<'a> Cursor<'a> {
             if self.ci >= self.chunks.len() {
                 break;
             }
+            let chunk = self.chunks[self.ci];
+            let avail = chunk.len() - self.off;
+            let rem = cch - read;
             if grbit & 0x01 != 0 {
-                // fHighByte: uncompressed UTF-16LE (2 bytes/char). The split is
-                // on a character boundary, so both bytes are in this chunk.
-                let (Some(lo), Some(hi)) = (self.u8(), self.u8()) else {
-                    break;
-                };
-                units.push(u16::from_le_bytes([lo, hi]));
+                // fHighByte: uncompressed UTF-16LE (2 bytes/char).
+                let pairs = (avail / 2).min(rem);
+                if pairs > 0 {
+                    let byte_len = pairs * 2;
+                    utf16_scratch.extend(
+                        chunk[self.off..self.off + byte_len]
+                            .as_chunks::<2>()
+                            .0
+                            .iter()
+                            .map(|&pair| u16::from_le_bytes(pair)),
+                    );
+                    self.off += byte_len;
+                    read += pairs;
+                } else {
+                    let (Some(lo), Some(hi)) = (self.u8(), self.u8()) else {
+                        break;
+                    };
+                    utf16_scratch.push(u16::from_le_bytes([lo, hi]));
+                    read += 1;
+                }
             } else {
                 // Compressed: 1 byte = the low byte of the code unit (Latin-1).
-                match self.u8() {
-                    Some(b) => units.push(u16::from(b)),
-                    None => break,
-                }
+                let take = rem.min(avail);
+                utf16_scratch.extend(
+                    chunk[self.off..self.off + take]
+                        .iter()
+                        .map(|&b| u16::from(b)),
+                );
+                self.off += take;
+                read += take;
             }
-            read += 1;
         }
-        units
+        String::from_utf16_lossy(utf16_scratch)
     }
 
     /// Read one `XLUnicodeRichExtendedString` (an SST entry), handling CONTINUE
     /// splits and skipping its trailing rich-run / phonetic data.
-    fn read_string(&mut self) -> Option<String> {
+    fn read_string(&mut self, utf16_scratch: &mut Vec<u16>) -> Option<String> {
         let cch = self.u16()? as usize;
         let grbit = self.u8()?;
         let rich = if grbit & 0x08 != 0 {
@@ -114,20 +195,20 @@ impl<'a> Cursor<'a> {
         } else {
             0
         };
-        let units = self.read_units(cch, grbit);
+        let s = self.read_chars(cch, grbit, utf16_scratch);
         // Rich-formatting runs (4 bytes each) and extended (phonetic) data
         // trail the character array and never carry a continuation grbit.
         self.skip(rich.saturating_mul(4));
         self.skip(ext);
-        Some(String::from_utf16_lossy(&units))
+        Some(s)
     }
 
     /// Read one plain `XLUnicodeString` (`cch` + `grbit` + chars, no rich/ext
     /// run tables), handling CONTINUE splits. Used for `LABEL`/`STRING` cells.
-    fn read_plain(&mut self) -> Option<String> {
+    fn read_plain(&mut self, utf16_scratch: &mut Vec<u16>) -> Option<String> {
         let cch = self.u16()? as usize;
         let grbit = self.u8()?;
-        Some(String::from_utf16_lossy(&self.read_units(cch, grbit)))
+        Some(self.read_chars(cch, grbit, utf16_scratch))
     }
 }
 
@@ -141,8 +222,9 @@ pub(crate) fn parse(chunks: &[&[u8]]) -> Vec<String> {
     let _total = cur.u32();
     let unique = cur.u32().unwrap_or(0) as usize;
     let mut out = Vec::with_capacity(unique.min(1 << 20));
+    let mut utf16_scratch = Vec::new();
     for _ in 0..unique {
-        match cur.read_string() {
+        match cur.read_string(&mut utf16_scratch) {
             Some(s) => out.push(s),
             None => break,
         }
@@ -157,7 +239,8 @@ pub(crate) fn parse(chunks: &[&[u8]]) -> Vec<String> {
 pub(crate) fn read_continued_plain(chunks: &[&[u8]], skip: usize) -> Option<String> {
     let mut cur = Cursor::new(chunks);
     cur.skip(skip);
-    cur.read_plain()
+    let mut utf16_scratch = Vec::new();
+    cur.read_plain(&mut utf16_scratch)
 }
 
 /// Read one `XLUnicodeRichExtendedString` outside the SST (for BIFF8
@@ -165,7 +248,8 @@ pub(crate) fn read_continued_plain(chunks: &[&[u8]], skip: usize) -> Option<Stri
 pub(crate) fn read_continued_rich(chunks: &[&[u8]], skip: usize) -> Option<String> {
     let mut cur = Cursor::new(chunks);
     cur.skip(skip);
-    cur.read_string()
+    let mut utf16_scratch = Vec::new();
+    cur.read_string(&mut utf16_scratch)
 }
 
 #[cfg(test)]
@@ -209,5 +293,32 @@ mod tests {
 
         let strings = parse(&[&head, &cont]);
         assert_eq!(strings, vec!["ABCD".to_string()]);
+    }
+
+    #[test]
+    fn compressed_latin1_high_bytes_are_not_misread_as_utf8() {
+        // 0xC3 0xA9 is valid UTF-8 for "é", but BIFF8 compressed strings
+        // (grbit & 1 == 0) are Latin-1 code points U+0000..=U+00FF ("Ã©").
+        let mut body = Vec::new();
+        body.extend_from_slice(&2u32.to_le_bytes());
+        body.extend_from_slice(&2u32.to_le_bytes());
+        // String 1: Latin-1 high bytes that happen to form valid UTF-8.
+        body.extend_from_slice(&2u16.to_le_bytes());
+        body.push(0x00);
+        body.extend_from_slice(&[0xC3, 0xA9]);
+        // String 2: compressed string with rich-run and phonetic tails skipped.
+        body.extend_from_slice(&2u16.to_le_bytes());
+        body.push(0x0C); // fRichSt (0x08) | fExtSt (0x04)
+        body.extend_from_slice(&1u16.to_le_bytes()); // cRun = 1 (4 bytes)
+        body.extend_from_slice(&3u32.to_le_bytes()); // cbExtRst = 3 bytes
+        body.extend_from_slice(b"OK");
+        body.extend_from_slice(&[0u8; 4]); // rich run
+        body.extend_from_slice(&[0u8; 3]); // phonetic ext
+
+        let strings = parse(&[&body]);
+        assert_eq!(
+            strings,
+            vec!["\u{00C3}\u{00A9}".to_string(), "OK".to_string()]
+        );
     }
 }

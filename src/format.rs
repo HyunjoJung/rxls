@@ -187,8 +187,20 @@ pub(crate) struct Formats {
     xf_ifmt: Vec<u16>,
     /// Custom format strings keyed by their format index (`FORMAT` records).
     custom: HashMap<u16, String>,
-    /// Pre-compiled custom format tables parallel to `custom`.
-    compiled_custom: HashMap<u16, CompiledCustomFormat>,
+    /// Lazily compiled custom format slots, populated on first use of each
+    /// referenced `ifmt` so unused default `FORMAT` records pay zero setup cost.
+    compiled_slots: Vec<CompiledCustomFormat>,
+    /// Map from custom `ifmt` to slot index in `compiled_slots`.
+    compiled_ifmt_slot: HashMap<u16, u32>,
+    /// Dense per-`ixfe` cache: `0` = unresolved, `1` = no custom override,
+    /// `slot + 2` = index into `compiled_slots`.
+    xf_compiled_slot: Vec<u32>,
+    /// `true` when at least one custom format code overrides built-in General/Text
+    /// index `0` or `49`.
+    has_custom_0_or_49: bool,
+    /// `true` when at least one custom format code contains 3+ `;` delimiters
+    /// (the minimum needed to declare a fourth text section).
+    has_potential_text_section: bool,
 }
 
 impl Formats {
@@ -214,17 +226,24 @@ impl Formats {
     pub(crate) fn push_format(&mut self, data: &[u8], decode: impl FnOnce() -> Option<String>) {
         if let Some(ifmt) = read_u16(data, 0) {
             if let Some(s) = decode() {
-                self.compiled_custom
-                    .insert(ifmt, CompiledCustomFormat::compile(&s));
-                self.custom.insert(ifmt, s);
+                self.insert_custom_format(ifmt, s);
             }
         }
     }
 
     /// Record an explicit `(ifmt, code)` pair (used by BIFF2/3/4 `FORMAT` records).
     pub(crate) fn insert_custom_format(&mut self, ifmt: u16, code: String) {
-        self.compiled_custom
-            .insert(ifmt, CompiledCustomFormat::compile(&code));
+        if matches!(ifmt, 0 | 49) {
+            self.has_custom_0_or_49 = true;
+        }
+        if !self.has_potential_text_section
+            && code.as_bytes().iter().filter(|&&b| b == b';').count() >= 3
+        {
+            self.has_potential_text_section = true;
+        }
+        if self.compiled_ifmt_slot.remove(&ifmt).is_some() {
+            self.xf_compiled_slot.clear();
+        }
         self.custom.insert(ifmt, code);
     }
 
@@ -234,8 +253,54 @@ impl Formats {
     }
 
     /// Resolve the effective format index for a cell's `ixfe`.
+    #[inline]
     fn ifmt_for(&self, ixfe: u16) -> u16 {
         self.xf_ifmt.get(ixfe as usize).copied().unwrap_or(0)
+    }
+
+    fn resolve_ifmt_slot(&mut self, ifmt: u16) -> Option<usize> {
+        if self.custom.is_empty() {
+            return None;
+        }
+        if let Some(&slot) = self.compiled_ifmt_slot.get(&ifmt) {
+            return Some(slot as usize);
+        }
+        let code = self.custom.get(&ifmt)?;
+        let compiled = CompiledCustomFormat::compile(code);
+        let slot = self.compiled_slots.len();
+        self.compiled_slots.push(compiled);
+        if let Ok(slot_u32) = u32::try_from(slot) {
+            self.compiled_ifmt_slot.insert(ifmt, slot_u32);
+        }
+        Some(slot)
+    }
+
+    #[inline]
+    fn resolve_xf_slot(&mut self, ixfe: u16, ifmt: u16) -> Option<usize> {
+        if self.custom.is_empty() {
+            return None;
+        }
+        let idx = usize::from(ixfe);
+        if idx < self.xf_compiled_slot.len() {
+            let tag = self.xf_compiled_slot[idx];
+            if tag == 1 {
+                return None;
+            }
+            if tag >= 2 {
+                return Some((tag - 2) as usize);
+            }
+        }
+        let slot = self.resolve_ifmt_slot(ifmt);
+        if idx < self.xf_ifmt.len() {
+            if idx >= self.xf_compiled_slot.len() {
+                self.xf_compiled_slot.resize(self.xf_ifmt.len(), 0);
+            }
+            self.xf_compiled_slot[idx] = match slot {
+                Some(s) => (s as u32).saturating_add(2),
+                None => 1,
+            };
+        }
+        slot
     }
 
     /// Resolve a number-format code for style retention. Locale-dependent
@@ -249,35 +314,34 @@ impl Formats {
 
     /// Render a numeric cell value according to its format (unit tests).
     #[cfg(test)]
-    pub(crate) fn render(&self, value: f64, ixfe: u16) -> String {
+    pub(crate) fn render(&mut self, value: f64, ixfe: u16) -> String {
         let ifmt = self.ifmt_for(ixfe);
-        match self.compiled_custom.get(&ifmt) {
-            Some(compiled) => compiled.render_number(value, self.datemode_1904),
-            None => render_indexed(value, ifmt, self.datemode_1904),
+        let is_1904 = self.datemode_1904;
+        match self.resolve_xf_slot(ixfe, ifmt) {
+            Some(slot) => self.compiled_slots[slot].render_number(value, is_1904),
+            None => render_indexed(value, ifmt, is_1904),
         }
     }
 
     /// Classify and render a numeric cell value, returning `CellText::LazyNumber`
     /// whenever the format matches unformatted General display semantics.
+    #[inline]
     pub(crate) fn render_cell_number(
-        &self,
+        &mut self,
         value: f64,
         ixfe: u16,
     ) -> (bool, crate::model::CellText) {
-        self.render_cell_number_by_ifmt(value, self.ifmt_for(ixfe))
-    }
-
-    /// Classify and render a numeric cell value using a direct format index `ifmt`.
-    pub(crate) fn render_cell_number_by_ifmt(
-        &self,
-        value: f64,
-        ifmt: u16,
-    ) -> (bool, crate::model::CellText) {
-        if let Some(compiled) = self.compiled_custom.get(&ifmt) {
+        let ifmt = self.ifmt_for(ixfe);
+        if matches!(ifmt, 0 | 49) && !self.has_custom_0_or_49 {
+            return (false, crate::model::CellText::LazyNumber);
+        }
+        let is_1904 = self.datemode_1904;
+        if let Some(slot) = self.resolve_xf_slot(ixfe, ifmt) {
+            let compiled = &self.compiled_slots[slot];
             if compiled.is_bare_general() && value.to_bits() != (-0.0_f64).to_bits() {
                 return (false, crate::model::CellText::LazyNumber);
             }
-            let text = compiled.render_number(value, self.datemode_1904);
+            let text = compiled.render_number(value, is_1904);
             (
                 compiled.kind.is_datetime(),
                 crate::model::CellText::Explicit(text),
@@ -286,27 +350,69 @@ impl Formats {
             (false, crate::model::CellText::LazyNumber)
         } else {
             let kind = classify_builtin(ifmt);
-            let text = render_indexed(value, ifmt, self.datemode_1904);
+            let text = render_indexed(value, ifmt, is_1904);
+            (kind.is_datetime(), crate::model::CellText::Explicit(text))
+        }
+    }
+
+    /// Classify and render a numeric cell value using a direct format index `ifmt`.
+    pub(crate) fn render_cell_number_by_ifmt(
+        &mut self,
+        value: f64,
+        ifmt: u16,
+    ) -> (bool, crate::model::CellText) {
+        if matches!(ifmt, 0 | 49) && !self.has_custom_0_or_49 {
+            return (false, crate::model::CellText::LazyNumber);
+        }
+        let is_1904 = self.datemode_1904;
+        if let Some(slot) = self.resolve_ifmt_slot(ifmt) {
+            let compiled = &self.compiled_slots[slot];
+            if compiled.is_bare_general() && value.to_bits() != (-0.0_f64).to_bits() {
+                return (false, crate::model::CellText::LazyNumber);
+            }
+            let text = compiled.render_number(value, is_1904);
+            (
+                compiled.kind.is_datetime(),
+                crate::model::CellText::Explicit(text),
+            )
+        } else if matches!(ifmt, 0 | 49) {
+            (false, crate::model::CellText::LazyNumber)
+        } else {
+            let kind = classify_builtin(ifmt);
+            let text = render_indexed(value, ifmt, is_1904);
             (kind.is_datetime(), crate::model::CellText::Explicit(text))
         }
     }
 
     /// Apply an explicit fourth text section for a cell XF, borrowing the cell's
     /// own string (`CellText::SameAsValue`) when no text section applies.
-    pub(crate) fn render_cell_text(&self, value: &str, ixfe: u16) -> crate::model::CellText {
-        self.render_cell_text_by_ifmt(value, self.ifmt_for(ixfe))
+    #[inline]
+    pub(crate) fn render_cell_text(&mut self, value: &str, ixfe: u16) -> crate::model::CellText {
+        if !self.has_potential_text_section {
+            return crate::model::CellText::SameAsValue;
+        }
+        let ifmt = self.ifmt_for(ixfe);
+        match self
+            .resolve_xf_slot(ixfe, ifmt)
+            .and_then(|slot| self.compiled_slots[slot].render_text(value))
+        {
+            Some(rendered) => crate::model::CellText::Explicit(rendered),
+            None => crate::model::CellText::SameAsValue,
+        }
     }
 
     /// Apply an explicit fourth text section using a direct format index `ifmt`.
     pub(crate) fn render_cell_text_by_ifmt(
-        &self,
+        &mut self,
         value: &str,
         ifmt: u16,
     ) -> crate::model::CellText {
+        if !self.has_potential_text_section {
+            return crate::model::CellText::SameAsValue;
+        }
         match self
-            .compiled_custom
-            .get(&ifmt)
-            .and_then(|c| c.render_text(value))
+            .resolve_ifmt_slot(ifmt)
+            .and_then(|slot| self.compiled_slots[slot].render_text(value))
         {
             Some(rendered) => crate::model::CellText::Explicit(rendered),
             None => crate::model::CellText::SameAsValue,
@@ -315,10 +421,10 @@ impl Formats {
 
     /// Apply an explicit fourth text section for a cell XF.
     #[cfg(test)]
-    pub(crate) fn render_text(&self, value: &str, ixfe: u16) -> String {
+    pub(crate) fn render_text(&mut self, value: &str, ixfe: u16) -> String {
         let ifmt = self.ifmt_for(ixfe);
-        match self.compiled_custom.get(&ifmt) {
-            Some(compiled) => compiled
+        match self.resolve_xf_slot(ixfe, ifmt) {
+            Some(slot) => self.compiled_slots[slot]
                 .render_text(value)
                 .unwrap_or_else(|| value.to_string()),
             None => value.to_string(),

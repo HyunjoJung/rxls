@@ -70,6 +70,12 @@ pub(crate) fn parse_xlsx_number(raw: &str) -> Option<f64> {
     s.parse::<f64>().ok()
 }
 
+pub(super) enum BuildCell {
+    Empty,
+    BudgetExceeded,
+    Entry(CellEntry),
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) fn build_cell(
     row: u32,
@@ -81,15 +87,29 @@ pub(super) fn build_cell(
     shared: &[SharedString],
     styles: &Styles,
     date1904: bool,
-) -> Option<CellEntry> {
+    text_budget_remaining: usize,
+) -> BuildCell {
     // The cached value (the displayed result), if one is present and parseable.
     let cached: Option<(Cell, CellText)> = match ctype {
-        CellType::SharedString => value
+        CellType::SharedString => match value
             .trim()
             .parse::<usize>()
             .ok()
             .and_then(|idx| shared.get(idx))
-            .map(|shared| {
+        {
+            Some(shared) => {
+                // Avoid cloning a huge shared string only to discard it when the
+                // workbook text budget is already insufficient for the entry.
+                let min_cost = RETAINED_CELL_RECORD_BYTES
+                    .saturating_add(shared.text.len())
+                    .saturating_add(if formula.is_empty() {
+                        0
+                    } else {
+                        formula.len().saturating_add(RETAINED_BOXED_CELL_BYTES)
+                    });
+                if min_cost > text_budget_remaining {
+                    return BuildCell::BudgetExceeded;
+                }
                 let text = match styles.compiled_custom_format(style_idx) {
                     Some(compiled) => match compiled.render_text(&shared.text) {
                         Some(rendered) => CellText::Explicit(rendered),
@@ -97,8 +117,10 @@ pub(super) fn build_cell(
                     },
                     None => CellText::SameAsValue,
                 };
-                (Cell::Text(shared.text.clone()), text)
-            }),
+                Some((Cell::Text(shared.text.clone()), text))
+            }
+            None => None,
+        },
         CellType::FormulaString | CellType::InlineString if !value.is_empty() => {
             let text = match styles.compiled_custom_format(style_idx) {
                 Some(compiled) => match compiled.render_text(value) {
@@ -195,9 +217,9 @@ pub(super) fn build_cell(
             },
             CellText::SameAsValue,
         ),
-        (None, true) => return None,
+        (None, true) => return BuildCell::Empty,
     };
-    Some(CellEntry {
+    BuildCell::Entry(CellEntry {
         row,
         col,
         value,
@@ -205,7 +227,6 @@ pub(super) fn build_cell(
         style_idx: None,
         direct_overlay_idx: None,
         xlsx_font_size_pt: styles.xlsx_cell_font_size_pt(style_idx),
-        hyperlink: None,
     })
 }
 

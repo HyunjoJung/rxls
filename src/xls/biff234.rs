@@ -128,14 +128,14 @@ fn biff2_format_ref(data: &[u8], pending_ixfe: &mut Option<u16>) -> Option<Legac
     Some(LegacyFormatRef::DirectIfmt(u16::from(attr1 & 0x3F)))
 }
 
-fn render_number(formats: &Formats, value: f64, fmt: LegacyFormatRef) -> (bool, CellText) {
+fn render_number(formats: &mut Formats, value: f64, fmt: LegacyFormatRef) -> (bool, CellText) {
     match fmt {
         LegacyFormatRef::Xf(ixfe) => formats.render_cell_number(value, ixfe),
         LegacyFormatRef::DirectIfmt(ifmt) => formats.render_cell_number_by_ifmt(value, ifmt),
     }
 }
 
-fn render_text(formats: &Formats, value: &str, fmt: LegacyFormatRef) -> CellText {
+fn render_text(formats: &mut Formats, value: &str, fmt: LegacyFormatRef) -> CellText {
     match fmt {
         LegacyFormatRef::Xf(ixfe) => formats.render_cell_text(value, ixfe),
         LegacyFormatRef::DirectIfmt(ifmt) => formats.render_cell_text_by_ifmt(value, ifmt),
@@ -155,7 +155,7 @@ fn push_number_cell(
     col: u16,
     value: f64,
     fmt: LegacyFormatRef,
-    formats: &Formats,
+    formats: &mut Formats,
     wb_budget: &mut crate::limits::WorkbookBudget,
 ) {
     let (is_date, text) = render_number(formats, value, fmt);
@@ -174,7 +174,6 @@ fn push_number_cell(
             style_idx: None,
             direct_overlay_idx: None,
             xlsx_font_size_pt: None,
-            hyperlink: None,
         },
         wb_budget,
     );
@@ -186,7 +185,7 @@ fn push_text_cell(
     col: u16,
     s: String,
     fmt: LegacyFormatRef,
-    formats: &Formats,
+    formats: &mut Formats,
     wb_budget: &mut crate::limits::WorkbookBudget,
 ) {
     let text = render_text(formats, &s, fmt);
@@ -200,7 +199,6 @@ fn push_text_cell(
             style_idx: None,
             direct_overlay_idx: None,
             xlsx_font_size_pt: None,
-            hyperlink: None,
         },
         wb_budget,
     );
@@ -212,7 +210,7 @@ fn decode_formula_cached(
     col: u16,
     result_bytes: &[u8],
     fmt: LegacyFormatRef,
-    formats: &Formats,
+    formats: &mut Formats,
     wb_budget: &mut crate::limits::WorkbookBudget,
 ) -> Option<PendingStringFormula> {
     if result_bytes.len() < 8 {
@@ -236,7 +234,6 @@ fn decode_formula_cached(
                         style_idx: None,
                         direct_overlay_idx: None,
                         xlsx_font_size_pt: None,
-                        hyperlink: None,
                     },
                     wb_budget,
                 );
@@ -253,7 +250,6 @@ fn decode_formula_cached(
                         style_idx: None,
                         direct_overlay_idx: None,
                         xlsx_font_size_pt: None,
-                        hyperlink: None,
                     },
                     wb_budget,
                 );
@@ -515,7 +511,7 @@ pub(super) fn open_with_options(bytes: &[u8], options: &crate::OpenOptions) -> R
                             col,
                             f64::from(val),
                             fmt,
-                            &formats,
+                            &mut formats,
                             &mut wb_budget,
                         );
                     }
@@ -536,7 +532,7 @@ pub(super) fn open_with_options(bytes: &[u8], options: &crate::OpenOptions) -> R
                                 col,
                                 val,
                                 fmt,
-                                &formats,
+                                &mut formats,
                                 &mut wb_budget,
                             );
                         }
@@ -558,7 +554,7 @@ pub(super) fn open_with_options(bytes: &[u8], options: &crate::OpenOptions) -> R
                                 col,
                                 val,
                                 LegacyFormatRef::Xf(ixfe),
-                                &formats,
+                                &mut formats,
                                 &mut wb_budget,
                             );
                         }
@@ -581,7 +577,7 @@ pub(super) fn open_with_options(bytes: &[u8], options: &crate::OpenOptions) -> R
                                 col,
                                 val,
                                 LegacyFormatRef::Xf(ixfe),
-                                &formats,
+                                &mut formats,
                                 &mut wb_budget,
                             );
                         }
@@ -604,7 +600,7 @@ pub(super) fn open_with_options(bytes: &[u8], options: &crate::OpenOptions) -> R
                                 col,
                                 s,
                                 fmt,
-                                &formats,
+                                &mut formats,
                                 &mut wb_budget,
                             );
                         }
@@ -627,7 +623,7 @@ pub(super) fn open_with_options(bytes: &[u8], options: &crate::OpenOptions) -> R
                                 col,
                                 s,
                                 LegacyFormatRef::Xf(ixfe),
-                                &formats,
+                                &mut formats,
                                 &mut wb_budget,
                             );
                         }
@@ -655,7 +651,6 @@ pub(super) fn open_with_options(bytes: &[u8], options: &crate::OpenOptions) -> R
                                 style_idx: None,
                                 direct_overlay_idx: None,
                                 xlsx_font_size_pt: None,
-                                hyperlink: None,
                             },
                             &mut wb_budget,
                         );
@@ -682,7 +677,6 @@ pub(super) fn open_with_options(bytes: &[u8], options: &crate::OpenOptions) -> R
                                 style_idx: None,
                                 direct_overlay_idx: None,
                                 xlsx_font_size_pt: None,
-                                hyperlink: None,
                             },
                             &mut wb_budget,
                         );
@@ -703,7 +697,7 @@ pub(super) fn open_with_options(bytes: &[u8], options: &crate::OpenOptions) -> R
                             col,
                             result_bytes,
                             fmt,
-                            &formats,
+                            &mut formats,
                             &mut wb_budget,
                         );
                     }
@@ -723,7 +717,7 @@ pub(super) fn open_with_options(bytes: &[u8], options: &crate::OpenOptions) -> R
                             col,
                             result_bytes,
                             LegacyFormatRef::Xf(ixfe),
-                            &formats,
+                            &mut formats,
                             &mut wb_budget,
                         );
                     }
@@ -744,7 +738,7 @@ pub(super) fn open_with_options(bytes: &[u8], options: &crate::OpenOptions) -> R
                                     pending.col,
                                     s,
                                     pending.fmt,
-                                    &formats,
+                                    &mut formats,
                                     &mut wb_budget,
                                 );
                             }
@@ -767,7 +761,7 @@ pub(super) fn open_with_options(bytes: &[u8], options: &crate::OpenOptions) -> R
                                     pending.col,
                                     s,
                                     pending.fmt,
-                                    &formats,
+                                    &mut formats,
                                     &mut wb_budget,
                                 );
                             }

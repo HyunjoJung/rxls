@@ -87,6 +87,7 @@ pub(super) struct XlsStyles {
     normal_style_xf: Option<u16>,
     pub(super) fonts: Vec<Option<Font>>,
     pub(super) xfs: Vec<Option<CellStyle>>,
+    xf_costs: Vec<usize>,
     compiled: bool,
 }
 
@@ -147,6 +148,11 @@ impl XlsStyles {
                     .map(|raw| raw.components.into_cell_style())
             })
             .collect();
+        self.xf_costs = self
+            .xfs
+            .iter()
+            .map(|style| style.as_ref().map_or(0, retained_style_cost))
+            .collect();
         self.compiled = true;
     }
 
@@ -154,14 +160,15 @@ impl XlsStyles {
         self.xfs.len()
     }
 
+    #[inline]
     pub(super) fn xf_style_and_cost(&self, index: u16) -> Option<(&CellStyle, usize)> {
-        let style = self.xfs.get(usize::from(index))?.as_ref()?;
-        Some((style, retained_style_cost(style)))
+        let idx = usize::from(index);
+        let style = self.xfs.get(idx)?.as_ref()?;
+        Some((style, self.xf_costs[idx]))
     }
 
     pub(super) fn clone_xf(&self, index: u16, budget: &mut usize) -> Option<CellStyle> {
-        let style = self.xfs.get(usize::from(index))?.as_ref()?;
-        let cost = retained_style_cost(style);
+        let (style, cost) = self.xf_style_and_cost(index)?;
         if cost > *budget {
             *budget = 0;
             return None;

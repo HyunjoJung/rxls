@@ -358,7 +358,7 @@ pub(crate) fn validate(wb: &Workbook) -> Result<(), WriteError> {
     for sheet in &wb.sheets {
         validate_sheet_view(sheet)?;
         validate_sheet_layout(sheet)?;
-        for cell in &sheet.cells {
+        for (entry_idx, cell) in sheet.cells.iter().enumerate() {
             if cell.row > MAX_ROW || cell.col > MAX_COL {
                 return Err(WriteError::CellOutOfGrid {
                     row: cell.row,
@@ -388,7 +388,7 @@ pub(crate) fn validate(wb: &Workbook) -> Result<(), WriteError> {
             if let Some(style) = sheet.entry_style(cell) {
                 validate_style_xml_text(style)?;
             }
-            if let Some(target) = &cell.hyperlink {
+            if let Some(target) = sheet.authored_hyperlink(entry_idx) {
                 validate_hyperlink_target(cell.row, cell.col, target)?;
             }
         }
@@ -663,9 +663,9 @@ fn estimated_output_size(wb: &Workbook) -> usize {
         );
         bytes = bytes.saturating_add(sheet.merges.len().saturating_mul(128));
 
-        for cell in &sheet.cells {
+        for (entry_idx, cell) in sheet.cells.iter().enumerate() {
             bytes = add_cell_payload(bytes, &cell.value);
-            if let Some(target) = &cell.hyperlink {
+            if let Some(target) = sheet.authored_hyperlink(entry_idx) {
                 bytes = add_escaped_string(bytes, target);
             }
             if let Some(style) = sheet.entry_style(cell) {

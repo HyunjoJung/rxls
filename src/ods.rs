@@ -2806,7 +2806,6 @@ fn finish_cell(
                 style_idx,
                 direct_overlay_idx: None,
                 xlsx_font_size_pt: None,
-                hyperlink: None,
             });
             if let Some(url) = metadata.hyperlink {
                 if sink.wb_budget.hyperlinks < crate::limits::MAX_WORKBOOK_HYPERLINKS {
