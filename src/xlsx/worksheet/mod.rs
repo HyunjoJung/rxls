@@ -731,11 +731,10 @@ pub(super) fn parse_sheet_bounded(
                                 .get_or_insert_with(|| Box::new(LazyColSpans::default()));
                             if let (Some(idx), Some(style)) = (style_index, style) {
                                 let cost = crate::limits::retained_style_cost(style);
-                                let affordable = if cost == 0 {
-                                    span_len
-                                } else {
-                                    (wb_budget.style_remaining / cost).min(span_len)
-                                };
+                                let affordable = wb_budget
+                                    .style_remaining
+                                    .checked_div(cost)
+                                    .map_or(span_len, |n| n.min(span_len));
                                 let interned_style = if affordable > 0 {
                                     wb_budget.style_remaining -= affordable.saturating_mul(cost);
                                     if idx >= col_style_remap.len() {
