@@ -1587,6 +1587,23 @@ impl Sheet {
         })
     }
 
+    fn materialize_direct_cell_overlays(&mut self) {
+        if self.direct_cell_overlay_table.is_empty() {
+            return;
+        }
+        let table = std::mem::take(&mut self.direct_cell_overlay_table);
+        for entry in &mut self.cells {
+            if let Some(idx) = entry.direct_overlay_idx.take() {
+                if let Some(overlay) = table.get(idx as usize) {
+                    self.direct_cell_formats
+                        .insert((entry.row, entry.col), overlay.clone());
+                }
+            } else if !self.direct_cell_formats.is_empty() {
+                self.direct_cell_formats.remove(&(entry.row, entry.col));
+            }
+        }
+    }
+
     fn materialize_lazy_col_spans(&mut self) {
         let Some(spans) = self.lazy_col_spans.take() else {
             return;
@@ -3036,6 +3053,9 @@ impl Sheet {
             self.materialize_lazy_blank_styles();
         }
         self.blank_styles.remove(&(row, col));
+        if !self.direct_cell_overlay_table.is_empty() {
+            self.materialize_direct_cell_overlays();
+        }
         if !self.direct_cell_formats.is_empty() {
             self.direct_cell_formats.remove(&(row, col));
         }
