@@ -361,8 +361,10 @@ pub(super) fn open_with_options(bytes: &[u8], options: &crate::OpenOptions) -> R
                             if sheets.len() >= options.sheet_limit() {
                                 return Err(Error::Biff("workbook has too many sheets"));
                             }
-                            sheets.push(make_sheet("Sheet 1".to_string(), sheet_type, false));
-                            cur_sheet = Some(0);
+                            let name = "Sheet 1".to_string();
+                            let included = options.includes_sheet(&name);
+                            sheets.push(make_sheet(name, sheet_type, false));
+                            cur_sheet = included.then_some(0);
                         } else {
                             return Err(Error::Biff("unsupported BIFF2-4 substream type"));
                         }
@@ -373,14 +375,17 @@ pub(super) fn open_with_options(bytes: &[u8], options: &crate::OpenOptions) -> R
                                 sheets[sheet_idx].sheet_type = Some(sheet_type);
                                 sheets[sheet_idx].is_worksheet = sheet_type == SheetType::WorkSheet;
                             }
-                            cur_sheet = Some(sheet_idx);
+                            cur_sheet = options
+                                .includes_sheet(&sheets[sheet_idx].name)
+                                .then_some(sheet_idx);
                         } else if let Some(sheet_type) = sheet_type_from_dt(dt) {
                             if sheets.len() >= options.sheet_limit() {
                                 return Err(Error::Biff("workbook has too many sheets"));
                             }
                             let name = format!("Sheet {}", sheets.len() + 1);
+                            let included = options.includes_sheet(&name);
                             sheets.push(make_sheet(name, sheet_type, false));
-                            cur_sheet = Some(sheets.len() - 1);
+                            cur_sheet = included.then_some(sheets.len() - 1);
                         } else {
                             cur_sheet = None;
                         }

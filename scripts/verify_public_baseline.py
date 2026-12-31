@@ -189,7 +189,7 @@ def validation_block(baseline: dict) -> str:
             f"files from Apache POI and calamine at immutable upstream commits: {by_ext['.xls']['files']} `.xls`,",
             f"{by_ext['.xlsx']['files']} `.xlsx`, {by_ext['.xlsm']['files']} `.xlsm`, {by_ext['.xlsb']['files']} `.xlsb`, and {by_ext['.ods']['files']} `.ods`. `rxls corpus-report` opens",
             f"{corpus['opened']}; the remaining {corpus['expected_rejections']} are explicit expected rejections for encrypted input,",
-            "unsupported legacy BIFF, malformed containers, structurally invalid BIFF streams, or malformed OOXML package relationships.",
+            "malformed containers, structurally invalid BIFF streams, or malformed OOXML package relationships.",
             f"The report records {corpus['unexpected_failures']} unexpected failures and {corpus['unexpected_accepts']} unexpected accepts. Public visible-value checks report:",
             "",
             "| Format | Comparable files | Result |",

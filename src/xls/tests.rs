@@ -3924,3 +3924,47 @@ fn biff234_enforces_encryption_framing_and_budgets() {
     assert!(wb.text_truncated);
     assert!(wb.sheets[0].cells.len() < 20);
 }
+
+#[test]
+fn biff4w_sheet_name_filter_skips_unselected_sheet_before_budget_charge() {
+    let mut biff4w = rec(0x0409, &[0x00, 0x00, 0x00, 0x01, 0xD3, 0x10]);
+    let mut bs1 = vec![0, 0, 0, 0, 0, 0, 5];
+    bs1.extend_from_slice(b"Heavy");
+    let mut bs2 = vec![0, 0, 0, 0, 0, 0, 4];
+    bs2.extend_from_slice(b"Keep");
+    biff4w.extend_from_slice(&rec(0x0085, &bs1));
+    biff4w.extend_from_slice(&rec(0x0085, &bs2));
+    biff4w.extend_from_slice(&rec(EOF, &[]));
+
+    // Sheet 1 ("Heavy"): enough text to easily exceed a 512-byte retained budget.
+    biff4w.extend_from_slice(&rec(0x0409, &[0x00, 0x00, 0x10, 0x00, 0xD3, 0x10]));
+    for row in 0..30u16 {
+        let mut lbl = Vec::new();
+        lbl.extend_from_slice(&row.to_le_bytes());
+        lbl.extend_from_slice(&0u16.to_le_bytes());
+        lbl.extend_from_slice(&0u16.to_le_bytes());
+        lbl.extend_from_slice(&60u16.to_le_bytes());
+        lbl.extend_from_slice(&[b'X'; 60]);
+        biff4w.extend_from_slice(&rec(0x0204, &lbl));
+    }
+    biff4w.extend_from_slice(&rec(EOF, &[]));
+
+    // Sheet 2 ("Keep"): small selected sheet.
+    biff4w.extend_from_slice(&rec(0x0409, &[0x00, 0x00, 0x10, 0x00, 0xD3, 0x10]));
+    let mut keep_lbl = vec![0, 0, 0, 0, 0, 0, 9, 0];
+    keep_lbl.extend_from_slice(b"Preserved");
+    biff4w.extend_from_slice(&rec(0x0204, &keep_lbl));
+    biff4w.extend_from_slice(&rec(EOF, &[]));
+
+    let opts = crate::OpenOptions::new()
+        .max_retained_bytes(512)
+        .sheet_names(["Keep"]);
+    let wb = Workbook::open_with_options(&biff4w, &opts).expect("filtered BIFF4W opens");
+    assert!(!wb.text_truncated);
+    assert_eq!(wb.sheets.len(), 1);
+    assert_eq!(wb.sheets[0].name, "Keep");
+    assert_eq!(
+        wb.sheets[0].cell(0, 0),
+        Some(&Cell::Text("Preserved".to_string()))
+    );
+}

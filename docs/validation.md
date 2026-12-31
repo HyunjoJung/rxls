@@ -14,7 +14,7 @@ benchmarks.
 files from Apache POI and calamine at immutable upstream commits: 448 `.xls`,
 413 `.xlsx`, 18 `.xlsm`, 21 `.xlsb`, and 16 `.ods`. `rxls corpus-report` opens
 870; the remaining 46 are explicit expected rejections for encrypted input,
-unsupported legacy BIFF, malformed containers, structurally invalid BIFF streams, or malformed OOXML package relationships.
+malformed containers, structurally invalid BIFF streams, or malformed OOXML package relationships.
 The report records 0 unexpected failures and 0 unexpected accepts. Public visible-value checks report:
 
 | Format | Comparable files | Result |
