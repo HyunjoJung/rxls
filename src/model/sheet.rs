@@ -2627,24 +2627,39 @@ impl Sheet {
             self.direct_cell_formats.remove(&(row, col));
         }
         self.invalidate_cell_caches();
-        if self.xlsb_cell_font_sizes_pt.len() == self.cells.len() {
-            let source_font_sizes = std::mem::take(&mut self.xlsb_cell_font_sizes_pt);
-            let mut retained_font_sizes = Vec::with_capacity(source_font_sizes.len());
-            let mut source_index = 0;
-            self.cells.retain(|entry| {
-                let retain = entry.row != row || entry.col != col;
-                if retain {
+        let has_xlsb_sizes = self.xlsb_cell_font_sizes_pt.len() == self.cells.len();
+        let source_font_sizes = if has_xlsb_sizes {
+            std::mem::take(&mut self.xlsb_cell_font_sizes_pt)
+        } else {
+            self.xlsb_cell_font_sizes_pt.clear();
+            Vec::new()
+        };
+        let mut retained_font_sizes = Vec::with_capacity(source_font_sizes.len());
+        let mut source_hyperlinks = std::mem::take(&mut self.authored_hyperlinks);
+        let has_hyperlinks = !source_hyperlinks.is_empty();
+        let mut retained_hyperlinks = BTreeMap::new();
+        let mut source_index = 0usize;
+        let mut next_index = 0usize;
+        self.cells.retain(|entry| {
+            let retain = entry.row != row || entry.col != col;
+            if retain {
+                if has_xlsb_sizes {
                     retained_font_sizes.push(source_font_sizes[source_index]);
                 }
-                source_index += 1;
-                retain
-            });
+                if has_hyperlinks {
+                    if let Some(target) = source_hyperlinks.remove(&source_index) {
+                        retained_hyperlinks.insert(next_index, target);
+                    }
+                }
+                next_index += 1;
+            }
+            source_index += 1;
+            retain
+        });
+        if has_xlsb_sizes {
             self.xlsb_cell_font_sizes_pt = retained_font_sizes;
-        } else {
-            self.cells
-                .retain(|entry| entry.row != row || entry.col != col);
-            self.xlsb_cell_font_sizes_pt.clear();
         }
+        self.authored_hyperlinks = retained_hyperlinks;
         self.blank_styles.insert((row, col), style.clone());
     }
     /// Write a format-only blank cell at `(row, col)` with a [`Format`].

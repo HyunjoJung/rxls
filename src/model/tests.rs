@@ -1153,3 +1153,49 @@ fn workbook_text_matches_joined_sheet_to_text_and_keeps_authored_hyperlinks() {
         Some("https://example.com")
     );
 }
+
+#[cfg(feature = "xlsx")]
+#[test]
+fn write_blank_styled_remaps_and_drops_authored_hyperlinks() {
+    // (a) Deleting an earlier cell must remap surviving hyperlink indices cleanly
+    //     both in memory and after round-tripping through `to_xlsx()`.
+    let mut wb = Workbook::new();
+    let s = wb.add_sheet("Links");
+    s.write(0, 0, "A");
+    s.write_url(0, 1, "https://good.example", "B");
+    s.write(0, 2, "C");
+    s.write_blank_styled(0, 0, &CellStyle::default());
+
+    let b = wb.sheets[0]
+        .display_cells()
+        .find(|c| c.row == 0 && c.col == 1)
+        .expect("B1");
+    let c = wb.sheets[0]
+        .display_cells()
+        .find(|c| c.row == 0 && c.col == 2)
+        .expect("C1");
+    assert_eq!(b.hyperlink, Some("https://good.example"));
+    assert_eq!(c.hyperlink, None);
+
+    let bytes = wb.to_xlsx();
+    let reopened = Workbook::open(&bytes).expect("reopen remapped hyperlinks");
+    assert_eq!(
+        reopened.sheets[0].hyperlinks(),
+        &[(0, 1, "https://good.example".to_string())]
+    );
+
+    // (b) Deleting a hyperlinked cell must drop its entry so a later cell does
+    //     not inherit the stale hyperlink.
+    let mut wb2 = Workbook::new();
+    let s2 = wb2.add_sheet("Drop");
+    s2.write_url(0, 0, "https://stale.example", "old");
+    s2.write_blank_styled(0, 0, &CellStyle::default());
+    s2.write(5, 5, "unrelated");
+    let new_cell = wb2.sheets[0]
+        .display_cells()
+        .find(|cell| cell.row == 5 && cell.col == 5)
+        .expect("F6");
+    assert_eq!(new_cell.hyperlink, None);
+    let reopened2 = Workbook::open(&wb2.to_xlsx()).expect("reopen dropped hyperlink");
+    assert!(reopened2.sheets[0].hyperlinks().is_empty());
+}

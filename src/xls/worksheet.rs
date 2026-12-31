@@ -34,6 +34,99 @@ pub(super) type FormulaDefinitions = HashMap<(usize, u32, u16), FormulaDefinitio
 pub(super) type NonSharedFormulaCache<'a> = HashMap<&'a [u8], (String, usize)>;
 pub(super) type PendingFormula = (usize, u32, u16, u16, Option<String>);
 
+/// Bounded tracker for explicit BIFF `ROW` visibility overrides.
+///
+/// Stays small for ordinary short sheets and promotes to a fixed 8 KiB bitset
+/// (65,536 BIFF8 rows) once 128 events accumulate so repeated `ROW` records
+/// cannot grow memory linearly.
+#[derive(Debug)]
+pub(super) enum ExplicitVisibleRows {
+    Small(Vec<(u32, bool)>),
+    Bitset(Box<[u64; 1024]>),
+}
+
+impl Default for ExplicitVisibleRows {
+    fn default() -> Self {
+        Self::Small(Vec::new())
+    }
+}
+
+impl ExplicitVisibleRows {
+    pub(super) fn record(&mut self, row: u32, visible: bool) {
+        if row > 65_535 {
+            return;
+        }
+        match self {
+            Self::Small(events) => {
+                if events.last().is_some_and(|&(last_row, _)| last_row == row) {
+                    if let Some(last) = events.last_mut() {
+                        last.1 = visible;
+                    }
+                    return;
+                }
+                if events.len() < 128 {
+                    events.push((row, visible));
+                    return;
+                }
+                let mut bits = Box::new([0u64; 1024]);
+                for &(r, v) in events.iter() {
+                    let idx = (r as usize) >> 6;
+                    let mask = 1u64 << (r & 63);
+                    if v {
+                        bits[idx] |= mask;
+                    } else {
+                        bits[idx] &= !mask;
+                    }
+                }
+                let idx = (row as usize) >> 6;
+                let mask = 1u64 << (row & 63);
+                if visible {
+                    bits[idx] |= mask;
+                } else {
+                    bits[idx] &= !mask;
+                }
+                *self = Self::Bitset(bits);
+            }
+            Self::Bitset(bits) => {
+                let idx = (row as usize) >> 6;
+                let mask = 1u64 << (row & 63);
+                if visible {
+                    bits[idx] |= mask;
+                } else {
+                    bits[idx] &= !mask;
+                }
+            }
+        }
+    }
+
+    fn into_visible_set(self) -> BTreeSet<u32> {
+        let mut explicit_visible_rows = BTreeSet::new();
+        match self {
+            Self::Small(events) => {
+                for (row, visible) in events {
+                    if visible {
+                        explicit_visible_rows.insert(row);
+                    } else {
+                        explicit_visible_rows.remove(&row);
+                    }
+                }
+            }
+            Self::Bitset(bits) => {
+                for (word_idx, &word) in bits.iter().enumerate() {
+                    let mut w = word;
+                    let base = (word_idx as u32) << 6;
+                    while w != 0 {
+                        let bit = w.trailing_zeros();
+                        explicit_visible_rows.insert(base + bit);
+                        w &= w - 1;
+                    }
+                }
+            }
+        }
+        explicit_visible_rows
+    }
+}
+
 /// Sheet-wide BIFF geometry records are retained separately until the workbook
 /// generation is known and record-order-independent precedence can be applied.
 #[derive(Debug, Default)]
@@ -41,7 +134,7 @@ pub(super) struct XlsSheetDefaults {
     def_col_width_256: Option<u32>,
     standard_col_width_256: Option<u32>,
     row_height: Option<BiffDefaultRowHeight>,
-    pub(super) explicit_visible_row_events: Vec<(u32, bool)>,
+    pub(super) explicit_visible_rows: ExplicitVisibleRows,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -98,15 +191,8 @@ impl XlsSheetDefaults {
             .map(|height| ImportedAxisMeasure::Twips(height.twips));
         sheet.biff_application_default_row_height = sheet.is_worksheet && self.row_height.is_none();
         if sheet.is_worksheet && self.row_height.is_some_and(|height| height.hidden) {
-            let mut explicit_visible_rows = BTreeSet::new();
-            for (row, visible) in self.explicit_visible_row_events {
-                if visible {
-                    explicit_visible_rows.insert(row);
-                } else {
-                    explicit_visible_rows.remove(&row);
-                }
-            }
-            sheet.default_hidden_row_exceptions = Some(explicit_visible_rows);
+            sheet.default_hidden_row_exceptions =
+                Some(self.explicit_visible_rows.into_visible_set());
         }
     }
 }
@@ -1804,7 +1890,7 @@ pub(super) fn apply_row_outline(
     data: &[u8],
     sheet: &mut Sheet,
     row_style_remap: &mut Vec<Option<u32>>,
-    explicit_visible_row_events: &mut Vec<(u32, bool)>,
+    explicit_visible_rows: &mut ExplicitVisibleRows,
     styles: &XlsStyles,
     style_budget: &mut usize,
     biff8: bool,
@@ -1835,9 +1921,9 @@ pub(super) fn apply_row_outline(
     }
     if options & 0x20 != 0 {
         sheet.hidden_rows.insert(row);
-        explicit_visible_row_events.push((row, false));
+        explicit_visible_rows.record(row, false);
     } else {
-        explicit_visible_row_events.push((row, true));
+        explicit_visible_rows.record(row, true);
     }
     if level > 0 {
         sheet.row_outline.insert(row, level);

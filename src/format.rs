@@ -241,7 +241,8 @@ impl Formats {
         {
             self.has_potential_text_section = true;
         }
-        if self.compiled_ifmt_slot.remove(&ifmt).is_some() {
+        self.compiled_ifmt_slot.remove(&ifmt);
+        if !self.xf_compiled_slot.is_empty() {
             self.xf_compiled_slot.clear();
         }
         self.custom.insert(ifmt, code);
@@ -901,5 +902,16 @@ mod tests {
     fn elapsed_time_renders_total_hours() {
         assert_eq!(classify_string("[h]:mm"), Kind::ElapsedTime);
         assert_eq!(render_value(1.5, Kind::ElapsedTime, false), "36:00:00");
+    }
+
+    #[test]
+    fn late_custom_format_invalidates_negative_xf_slot_cache() {
+        let mut f = Formats::default();
+        f.push_xf_ifmt(164);
+        // Prime a negative slot cache entry (`1`) while custom format 164 is absent.
+        assert_eq!(f.render(1.5, 0), "1.5");
+        // Insert custom format 164 after the lookup; the negative cache must clear.
+        f.insert_custom_format(164, "0.000".to_string());
+        assert_eq!(f.render(1.5, 0), "1.500");
     }
 }

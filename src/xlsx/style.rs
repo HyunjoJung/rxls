@@ -392,9 +392,9 @@ fn parse_cell_xf_attrs(e: &quick_xml::events::BytesStart<'_>) -> ParsedCellXfAtt
     let mut apply_protection: Option<bool> = None;
     let mut any_attr_err = false;
 
-    let mut attrs = e.attributes();
-    attrs.with_checks(false);
-    for attr_res in attrs {
+    // Keep duplicate-attribute checks enabled so `<xf>` font provenance matches
+    // `unique_attr` fail-closed semantics on any duplicated attribute.
+    for attr_res in e.attributes() {
         let Ok(attribute) = attr_res else {
             any_attr_err = true;
             continue;
@@ -402,11 +402,11 @@ fn parse_cell_xf_attrs(e: &quick_xml::events::BytesStart<'_>) -> ParsedCellXfAtt
         let key = local(attribute.key.as_ref());
         match key {
             b"numFmtId" => {
-                if !num_fmt_seen {
-                    if let Some(val) = decode_attr_cow(&attribute) {
-                        num_fmt_seen = true;
-                        num_fmt_id = val.parse::<u16>().unwrap_or(0);
-                    }
+                if num_fmt_seen {
+                    any_attr_err = true;
+                } else if let Some(val) = decode_attr_cow(&attribute) {
+                    num_fmt_seen = true;
+                    num_fmt_id = val.parse::<u16>().unwrap_or(0);
                 }
             }
             b"fontId" => {
@@ -424,19 +424,19 @@ fn parse_cell_xf_attrs(e: &quick_xml::events::BytesStart<'_>) -> ParsedCellXfAtt
                 }
             }
             b"fillId" => {
-                if !fill_seen {
-                    if let Some(val) = decode_attr_cow(&attribute) {
-                        fill_seen = true;
-                        fill_id = val.parse::<usize>().ok();
-                    }
+                if fill_seen {
+                    any_attr_err = true;
+                } else if let Some(val) = decode_attr_cow(&attribute) {
+                    fill_seen = true;
+                    fill_id = val.parse::<usize>().ok();
                 }
             }
             b"borderId" => {
-                if !border_seen {
-                    if let Some(val) = decode_attr_cow(&attribute) {
-                        border_seen = true;
-                        border_id = val.parse::<usize>().ok();
-                    }
+                if border_seen {
+                    any_attr_err = true;
+                } else if let Some(val) = decode_attr_cow(&attribute) {
+                    border_seen = true;
+                    border_id = val.parse::<usize>().ok();
                 }
             }
             b"xfId" => {
@@ -468,43 +468,43 @@ fn parse_cell_xf_attrs(e: &quick_xml::events::BytesStart<'_>) -> ParsedCellXfAtt
                 }
             }
             b"applyFill" => {
-                if !apply_fill_seen {
-                    if let Some(val) = decode_attr_cow(&attribute) {
-                        apply_fill_seen = true;
-                        apply_fill = parse_bool_attr(&val);
-                    }
+                if apply_fill_seen {
+                    any_attr_err = true;
+                } else if let Some(val) = decode_attr_cow(&attribute) {
+                    apply_fill_seen = true;
+                    apply_fill = parse_bool_attr(&val);
                 }
             }
             b"applyBorder" => {
-                if !apply_border_seen {
-                    if let Some(val) = decode_attr_cow(&attribute) {
-                        apply_border_seen = true;
-                        apply_border = parse_bool_attr(&val);
-                    }
+                if apply_border_seen {
+                    any_attr_err = true;
+                } else if let Some(val) = decode_attr_cow(&attribute) {
+                    apply_border_seen = true;
+                    apply_border = parse_bool_attr(&val);
                 }
             }
             b"applyNumberFormat" => {
-                if !apply_num_fmt_seen {
-                    if let Some(val) = decode_attr_cow(&attribute) {
-                        apply_num_fmt_seen = true;
-                        apply_num_fmt = parse_bool_attr(&val);
-                    }
+                if apply_num_fmt_seen {
+                    any_attr_err = true;
+                } else if let Some(val) = decode_attr_cow(&attribute) {
+                    apply_num_fmt_seen = true;
+                    apply_num_fmt = parse_bool_attr(&val);
                 }
             }
             b"applyAlignment" => {
-                if !apply_alignment_seen {
-                    if let Some(val) = decode_attr_cow(&attribute) {
-                        apply_alignment_seen = true;
-                        apply_alignment = parse_bool_attr(&val);
-                    }
+                if apply_alignment_seen {
+                    any_attr_err = true;
+                } else if let Some(val) = decode_attr_cow(&attribute) {
+                    apply_alignment_seen = true;
+                    apply_alignment = parse_bool_attr(&val);
                 }
             }
             b"applyProtection" => {
-                if !apply_protection_seen {
-                    if let Some(val) = decode_attr_cow(&attribute) {
-                        apply_protection_seen = true;
-                        apply_protection = parse_bool_attr(&val);
-                    }
+                if apply_protection_seen {
+                    any_attr_err = true;
+                } else if let Some(val) = decode_attr_cow(&attribute) {
+                    apply_protection_seen = true;
+                    apply_protection = parse_bool_attr(&val);
                 }
             }
             _ => {}
@@ -661,17 +661,14 @@ pub(crate) fn parse_styles(xml: &str, theme: &ThemeColors) -> Styles {
     const MAX_TABLE_STYLES: usize = 4_096;
     const MAX_ELEMENTS_PER_TABLE_STYLE: usize = 64;
     const MAX_TABLE_STRIPE_SIZE: u32 = 1_048_576;
-    enum RawTableElement {
-        Region {
-            region: TableStyleRegion,
-            stripe_size: u32,
-            dxf_id: Option<usize>,
-            extra_losses: Vec<StyleLoss>,
-        },
-        Loss(StyleLossKind),
+    #[derive(Clone, Copy)]
+    struct RawTableRegion {
+        region: TableStyleRegion,
+        stripe_size: u32,
+        dxf_id: usize,
     }
     struct RawTableStyle {
-        elements: Vec<RawTableElement>,
+        elements: Vec<RawTableRegion>,
         losses: Vec<StyleLoss>,
     }
     let mut in_table_styles = false;
@@ -945,6 +942,13 @@ pub(crate) fn parse_styles(xml: &str, theme: &ThemeColors) -> Styles {
                                 current_fill = None;
                             } else {
                                 current_fill = Some(Fill::default());
+                                if is_empty {
+                                    retain_xlsx_style_record(
+                                        &mut fills,
+                                        current_fill.take().unwrap_or_default(),
+                                        &mut styles.losses,
+                                    );
+                                }
                             }
                         }
                         b"patternFill" if current_fill.is_some() => {
@@ -983,6 +987,13 @@ pub(crate) fn parse_styles(xml: &str, theme: &ThemeColors) -> Styles {
                                 current_border = None;
                             } else {
                                 current_border = Some(Border::default());
+                                if is_empty {
+                                    retain_xlsx_style_record(
+                                        &mut borders,
+                                        current_border.take().unwrap_or_default(),
+                                        &mut styles.losses,
+                                    );
+                                }
                             }
                         }
                         b"left" | b"right" | b"top" | b"bottom" if current_border.is_some() => {
@@ -1440,20 +1451,12 @@ pub(crate) fn parse_styles(xml: &str, theme: &ThemeColors) -> Styles {
                                     }
                                     Some(code) => Some(code),
                                     None => {
-                                        if let Some(id) = attr(&e, b"numFmtId")
-                                            .and_then(|value| value.parse::<u16>().ok())
-                                        {
-                                            let resolved =
-                                                styles.custom.get(&id).cloned().or_else(|| {
-                                                    built_in_num_fmt(id).map(str::to_string)
-                                                });
-                                            if resolved.is_none() {
-                                                dxf_current_numfmt_id = Some(id);
-                                            }
-                                            resolved
-                                        } else {
-                                            None
-                                        }
+                                        // Always defer `numFmtId` resolution until after the
+                                        // stylesheet pass so `<numFmts>` appearing after
+                                        // `<dxfs>` can still override built-in format IDs.
+                                        dxf_current_numfmt_id = attr(&e, b"numFmtId")
+                                            .and_then(|value| value.parse::<u16>().ok());
+                                        None
                                     }
                                 };
                                 style.num_fmt = code;
@@ -1535,14 +1538,17 @@ pub(crate) fn parse_styles(xml: &str, theme: &ThemeColors) -> Styles {
                                 .as_ref()
                                 .and_then(|n| raw_table_styles.get_mut(n))
                             {
-                                if current_table_elements > MAX_ELEMENTS_PER_TABLE_STYLE {
-                                    raw_ts
-                                        .elements
-                                        .push(RawTableElement::Loss(StyleLossKind::LimitExceeded));
+                                if current_table_elements > MAX_ELEMENTS_PER_TABLE_STYLE
+                                    || raw_ts.elements.len() >= MAX_ELEMENTS_PER_TABLE_STYLE
+                                {
+                                    add_differential_loss(
+                                        &mut raw_ts.losses,
+                                        StyleLossKind::LimitExceeded,
+                                        1,
+                                    );
                                 } else if let Some(region) =
                                     attr(&e, b"type").as_deref().and_then(table_style_region)
                                 {
-                                    let mut extra_losses = Vec::new();
                                     let stripe_size = if table_style_region_is_stripe(region) {
                                         match attr(&e, b"size") {
                                             None => 1,
@@ -1550,7 +1556,7 @@ pub(crate) fn parse_styles(xml: &str, theme: &ThemeColors) -> Styles {
                                                 Ok(size @ 1..=MAX_TABLE_STRIPE_SIZE) => size,
                                                 Ok(_) => {
                                                     add_differential_loss(
-                                                        &mut extra_losses,
+                                                        &mut raw_ts.losses,
                                                         StyleLossKind::LimitExceeded,
                                                         1,
                                                     );
@@ -1558,7 +1564,7 @@ pub(crate) fn parse_styles(xml: &str, theme: &ThemeColors) -> Styles {
                                                 }
                                                 Err(_) => {
                                                     add_differential_loss(
-                                                        &mut extra_losses,
+                                                        &mut raw_ts.losses,
                                                         StyleLossKind::UnsupportedProperty,
                                                         1,
                                                     );
@@ -1569,25 +1575,33 @@ pub(crate) fn parse_styles(xml: &str, theme: &ThemeColors) -> Styles {
                                     } else {
                                         if attr(&e, b"size").is_some() {
                                             add_differential_loss(
-                                                &mut extra_losses,
+                                                &mut raw_ts.losses,
                                                 StyleLossKind::UnsupportedProperty,
                                                 1,
                                             );
                                         }
                                         1
                                     };
-                                    let dxf_id = attr(&e, b"dxfId")
-                                        .and_then(|value| value.parse::<usize>().ok());
-                                    raw_ts.elements.push(RawTableElement::Region {
-                                        region,
-                                        stripe_size,
-                                        dxf_id,
-                                        extra_losses,
-                                    });
+                                    match attr(&e, b"dxfId")
+                                        .and_then(|value| value.parse::<usize>().ok())
+                                    {
+                                        Some(dxf_id) => raw_ts.elements.push(RawTableRegion {
+                                            region,
+                                            stripe_size,
+                                            dxf_id,
+                                        }),
+                                        None => add_differential_loss(
+                                            &mut raw_ts.losses,
+                                            StyleLossKind::MissingReference,
+                                            1,
+                                        ),
+                                    }
                                 } else {
-                                    raw_ts.elements.push(RawTableElement::Loss(
+                                    add_differential_loss(
+                                        &mut raw_ts.losses,
                                         StyleLossKind::UnsupportedProperty,
-                                    ));
+                                        1,
+                                    );
                                 }
                             }
                         }
@@ -1709,7 +1723,10 @@ pub(crate) fn parse_styles(xml: &str, theme: &ThemeColors) -> Styles {
                                 &mut styles.losses,
                             );
                         }
-                        b"fills" => in_fills = false,
+                        b"fills" => {
+                            current_fill = None;
+                            in_fills = false;
+                        }
                         _ => {}
                     }
                 } else if in_borders {
@@ -1722,7 +1739,11 @@ pub(crate) fn parse_styles(xml: &str, theme: &ThemeColors) -> Styles {
                                 &mut styles.losses,
                             );
                         }
-                        b"borders" => in_borders = false,
+                        b"borders" => {
+                            current_border = None;
+                            border_edge = None;
+                            in_borders = false;
+                        }
                         _ => {}
                     }
                 } else if in_cell_style_xfs {
@@ -2003,42 +2024,19 @@ pub(crate) fn parse_styles(xml: &str, theme: &ThemeColors) -> Styles {
             losses: raw_ts.losses,
         };
         for element in raw_ts.elements {
-            match element {
-                RawTableElement::Loss(kind) => {
-                    add_differential_loss(&mut parsed.losses, kind, 1);
-                }
-                RawTableElement::Region {
-                    region,
-                    stripe_size,
-                    dxf_id,
-                    extra_losses,
-                } => {
-                    for loss in extra_losses {
-                        add_differential_loss(&mut parsed.losses, loss.kind, loss.occurrences);
-                    }
-                    let Some(dxf) = dxf_id.and_then(|idx| differential_styles.get(idx)) else {
-                        add_differential_loss(
-                            &mut parsed.losses,
-                            StyleLossKind::MissingReference,
-                            1,
-                        );
-                        continue;
-                    };
-                    for loss in &dxf.losses {
-                        add_differential_loss(&mut parsed.losses, loss.kind, loss.occurrences);
-                    }
-                    if parsed
-                        .definition
-                        .insert(region, dxf.style.clone(), stripe_size)
-                        .is_some()
-                    {
-                        add_differential_loss(
-                            &mut parsed.losses,
-                            StyleLossKind::UnsupportedProperty,
-                            1,
-                        );
-                    }
-                }
+            let Some(dxf) = differential_styles.get(element.dxf_id) else {
+                add_differential_loss(&mut parsed.losses, StyleLossKind::MissingReference, 1);
+                continue;
+            };
+            for loss in &dxf.losses {
+                add_differential_loss(&mut parsed.losses, loss.kind, loss.occurrences);
+            }
+            if parsed
+                .definition
+                .insert(element.region, dxf.style.clone(), element.stripe_size)
+                .is_some()
+            {
+                add_differential_loss(&mut parsed.losses, StyleLossKind::UnsupportedProperty, 1);
             }
         }
         resolved_table_styles.insert(tname, parsed);

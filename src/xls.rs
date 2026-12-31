@@ -834,7 +834,7 @@ pub(crate) fn open_with_options(bytes: &[u8], options: &crate::OpenOptions) -> R
                             data,
                             &mut sheets[si],
                             &mut sheet_row_style_remaps[si],
-                            &mut sheet_defaults[si].explicit_visible_row_events,
+                            &mut sheet_defaults[si].explicit_visible_rows,
                             &xls_styles,
                             &mut wb_budget.style_remaining,
                             ctx.biff8,

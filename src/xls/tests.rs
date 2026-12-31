@@ -3971,3 +3971,29 @@ fn biff4w_sheet_name_filter_skips_unselected_sheet_before_budget_charge() {
         Some(&Cell::Text("Preserved".to_string()))
     );
 }
+
+#[test]
+fn explicit_visible_rows_promotes_to_bounded_bitset_and_deduplicates() {
+    let mut defaults = super::worksheet::XlsSheetDefaults::default();
+    defaults.apply_record(DEFAULTROWHEIGHT, &[0x02, 0x00, 0x00, 0x01]); // fUnsynced=0, fDyZero=1 (hidden)
+    for row in 0..250u32 {
+        defaults.explicit_visible_rows.record(row, true);
+    }
+    // Duplicate events for the same rows must stay O(1) and honor last-write-wins.
+    for _ in 0..500 {
+        defaults.explicit_visible_rows.record(10, false);
+        defaults.explicit_visible_rows.record(20, true);
+    }
+    defaults.explicit_visible_rows.record(200, false);
+    let mut sheet = Sheet::new("HiddenDefault");
+    sheet.is_worksheet = true;
+    defaults.apply_to(&mut sheet);
+    let visible = sheet
+        .default_hidden_row_exceptions
+        .expect("default hidden row exceptions");
+    assert_eq!(visible.len(), 248);
+    assert!(!visible.contains(&10));
+    assert!(visible.contains(&20));
+    assert!(!visible.contains(&200));
+    assert!(visible.contains(&249));
+}

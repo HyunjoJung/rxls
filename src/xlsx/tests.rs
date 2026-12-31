@@ -3271,7 +3271,11 @@ fn direct_xf_masks_retain_explicit_resets_and_complete_builtin_formats() {
         .font
         .as_ref()
         .is_some_and(|font| font.name.as_deref() == Some("Base") && !font.bold));
-    assert_eq!(reset.style.border, None, "borderId=0 clears the border");
+    assert_eq!(
+        reset.style.border,
+        Some(crate::Border::default()),
+        "borderId=0 clears the border"
+    );
     assert_eq!(reset.style.num_fmt, None, "numFmtId=0 means General");
     assert_eq!(reset.style.align, Some(Alignment::default()));
 
@@ -4978,4 +4982,158 @@ fn deferred_empty_cells_and_fast_c_attrs_preserve_implicit_columns_and_entities(
     assert_eq!(parsed.cells[1].value, Cell::Bool(true));
     assert_eq!((parsed.cells[2].row, parsed.cells[2].col), (0, 6));
     assert_eq!(parsed.cells[2].value, Cell::Text("ok".to_string()));
+}
+
+#[test]
+fn self_closing_fill_and_border_records_are_retained() {
+    let xml = r#"<styleSheet>
+        <fonts count="1"><font><sz val="11"/><name val="Calibri"/></font></fonts>
+        <fills count="2"><fill><patternFill patternType="none"/></fill><fill/></fills>
+        <borders count="1"><border/></borders>
+        <cellXfs count="1"><xf numFmtId="0" fontId="0" fillId="1" borderId="0"/></cellXfs>
+    </styleSheet>"#;
+    let styles = parse_styles(xml, &ThemeColors::default());
+    let cell_style = styles.cell_style(0).expect("xf 0 style");
+    assert_eq!(cell_style.border, Some(crate::Border::default()));
+    assert_eq!(cell_style.pattern_fill, Some(crate::Fill::default()));
+}
+
+#[test]
+fn table_style_elements_over_limit_and_duplicate_table_styles_stay_bounded() {
+    let mut xml = String::from(
+        r#"<styleSheet><dxfs count="1"><dxf><font><b/></font></dxf></dxfs><tableStyles count="2"><tableStyle name="T">"#,
+    );
+    for _ in 0..80 {
+        xml.push_str(r#"<tableStyleElement type="unknownRegion" dxfId="0"/>"#);
+    }
+    xml.push_str("</tableStyle>");
+    // Duplicate tableStyle name with >64 valid elements must stay bounded too.
+    xml.push_str(r#"<tableStyle name="T">"#);
+    for _ in 0..80 {
+        xml.push_str(r#"<tableStyleElement type="headerRow" dxfId="0"/>"#);
+    }
+    xml.push_str("</tableStyle></tableStyles></styleSheet>");
+
+    let theme = ThemeColors::default();
+    let styles = parse_styles(&xml, &theme);
+    let parsed = styles.table_style("T", &theme).expect("table style T");
+    assert!(parsed.definition.get(TableStyleRegion::HeaderRow).is_some());
+    assert!(parsed
+        .losses
+        .iter()
+        .any(|l| l.kind == StyleLossKind::LimitExceeded && l.occurrences >= 32));
+    assert!(parsed
+        .losses
+        .iter()
+        .any(|l| l.kind == StyleLossKind::UnsupportedProperty && l.occurrences >= 64));
+}
+
+#[test]
+fn padded_multi_sheet_workbook_shrinks_cell_capacity_within_retained_budget() {
+    use std::io::Write;
+    use zip::write::SimpleFileOptions;
+
+    let padding = " ".repeat(512 * 1024);
+    let sheet_xml = format!(
+        r#"<worksheet><sheetData><row r="1"><c r="A1"><v>1</v></c></row></sheetData><!--{padding}--></worksheet>"#
+    );
+    let mut zip = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+    let entries = [
+        (
+            "[Content_Types].xml",
+            r#"<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/></Types>"#,
+        ),
+        (
+            "_rels/.rels",
+            r#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="xl/workbook.xml"/></Relationships>"#,
+        ),
+        (
+            "xl/workbook.xml",
+            r#"<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><sheets><sheet name="S1" sheetId="1" r:id="rId1"/><sheet name="S2" sheetId="2" r:id="rId2"/><sheet name="S3" sheetId="3" r:id="rId3"/><sheet name="S4" sheetId="4" r:id="rId4"/></sheets></workbook>"#,
+        ),
+        (
+            "xl/_rels/workbook.xml.rels",
+            r#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/><Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet2.xml"/><Relationship Id="rId3" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet3.xml"/><Relationship Id="rId4" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet4.xml"/></Relationships>"#,
+        ),
+    ];
+    for (name, body) in entries {
+        zip.start_file(name, SimpleFileOptions::default()).unwrap();
+        zip.write_all(body.as_bytes()).unwrap();
+    }
+    for n in 1..=4 {
+        zip.start_file(
+            format!("xl/worksheets/sheet{n}.xml"),
+            SimpleFileOptions::default(),
+        )
+        .unwrap();
+        zip.write_all(sheet_xml.as_bytes()).unwrap();
+    }
+    let bytes = zip.finish().unwrap().into_inner();
+    let opts = crate::OpenOptions::new().max_retained_bytes(2 << 20);
+    let wb = Workbook::open_with_options(&bytes, &opts).expect("open padded sheets");
+    assert_eq!(wb.sheets.len(), 4);
+    for sheet in &wb.sheets {
+        assert_eq!(sheet.cells.len(), 1);
+        assert!(
+            sheet.cells.capacity() <= 1_024,
+            "padded sheet must reclaim unused cell capacity (got {})",
+            sheet.cells.capacity()
+        );
+    }
+}
+
+#[test]
+fn empty_cell_with_entity_at_ref_budget_boundary_charges_once_and_fails_closed() {
+    let theme = ThemeColors::default();
+    let styles = Styles::default();
+    let mut exact = String::with_capacity(6 * 1024 * 1024);
+    exact.push_str(r#"<worksheet><sheetData><row r="1"><c r="A1" x=""#);
+    for _ in 0..(crate::MAX_XML_GENERAL_REFS - 1) {
+        exact.push_str("&amp;");
+    }
+    exact.push_str(r#""/><c r="D&#49;"/><c><v>42</v></c></row></sheetData></worksheet>"#);
+    let mut budget = crate::MAX_TEXT_BYTES;
+    let parsed = parse_sheet(&exact, &[], &styles, &theme, false, &mut budget);
+    assert_eq!(parsed.cells.len(), 1);
+    assert_eq!((parsed.cells[0].row, parsed.cells[0].col), (0, 4));
+    assert_eq!(parsed.cells[0].value, Cell::Number(42.0));
+
+    // One more entity reference must exceed `MAX_XML_GENERAL_REFS` and fail closed.
+    let mut over = String::with_capacity(6 * 1024 * 1024);
+    over.push_str(r#"<worksheet><sheetData><row r="1"><c r="A1" x=""#);
+    for _ in 0..crate::MAX_XML_GENERAL_REFS {
+        over.push_str("&amp;");
+    }
+    over.push_str(r#""/><c r="D&#49;"/><c><v>42</v></c></row></sheetData></worksheet>"#);
+    let mut over_budget = crate::MAX_TEXT_BYTES;
+    let parsed_over = parse_sheet(&over, &[], &styles, &theme, false, &mut over_budget);
+    assert!(parsed_over.cells.is_empty());
+    assert_eq!(over_budget, 0);
+}
+
+#[test]
+fn dxf_before_numfmts_resolves_custom_override_of_builtin_numfmt_id() {
+    let xml = r#"<styleSheet>
+        <dxfs count="1"><dxf><numFmt numFmtId="14"/></dxf></dxfs>
+        <numFmts count="1"><numFmt numFmtId="14" formatCode="yyyy-mm-dd"/></numFmts>
+    </styleSheet>"#;
+    let styles = parse_styles(xml, &ThemeColors::default());
+    assert_eq!(styles.differential_styles.len(), 1);
+    assert_eq!(
+        styles.differential_styles[0].style.num_fmt.as_deref(),
+        Some("yyyy-mm-dd")
+    );
+}
+
+#[test]
+fn xf_duplicate_unrelated_attribute_fails_closed_font_provenance() {
+    let xml = r#"<styleSheet>
+        <fonts count="1"><font><sz val="11"/><name val="Calibri"/></font></fonts>
+        <cellStyleXfs count="1"><xf numFmtId="0" fontId="0"/></cellStyleXfs>
+        <cellXfs count="1"><xf numFmtId="0" numFmtId="0" fontId="0" xfId="0"/></cellXfs>
+        <cellStyles count="1"><cellStyle name="Normal" xfId="0" builtinId="0"/></cellStyles>
+    </styleSheet>"#;
+    let styles = parse_styles(xml, &ThemeColors::default());
+    assert_eq!(styles.xlsx_normal_font_size_pt, None);
+    assert_eq!(styles.xlsx_cell_font_size_pt(0), None);
 }

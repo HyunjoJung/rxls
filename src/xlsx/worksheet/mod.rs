@@ -486,18 +486,8 @@ pub(super) fn parse_sheet_bounded(
             // no formula, no End event): enforce general-ref budget when `&`
             // appears and defer `cur_col` parsing unless a later `<c>` omits `r`.
             Ok(Event::Empty(e)) if local(e.name().as_ref()) == b"c" => {
-                let raw_tag = e.as_ref();
-                let has_amp = raw_tag.as_bytes().contains(&b'&');
-                if has_amp {
-                    let mut attrs = e.attributes();
-                    attrs.with_checks(false);
-                    for attribute in attrs.flatten() {
-                        if decode_attr_bounded(&attribute, &mut remaining_refs).is_err() {
-                            wb_budget.text_remaining = 0;
-                            return ParsedSheet::default();
-                        }
-                    }
-                }
+                (in_v, in_f, in_is_t, in_rph) = (false, false, false, false);
+                let has_amp = e.as_ref().as_bytes().contains(&b'&');
                 let starts_with_r = !has_amp && {
                     let raw_attrs = e.attributes_raw().trim_ascii_start();
                     raw_attrs.starts_with("r=\"") || raw_attrs.starts_with("r='")
@@ -510,12 +500,23 @@ pub(super) fn parse_sheet_bounded(
                     let mut attrs = e.attributes();
                     attrs.with_checks(false);
                     for attribute in attrs.flatten() {
-                        if local(attribute.key.as_ref()) == b"r" {
-                            if let Ok(Some(val)) =
-                                decode_attr_bounded(&attribute, &mut remaining_refs)
+                        let is_r = local(attribute.key.as_ref()) == b"r";
+                        if has_amp || (is_r && ref_pos.is_none()) {
+                            let decoded = match decode_attr_bounded(&attribute, &mut remaining_refs)
                             {
-                                ref_pos = Some(parse_ref(&val));
-                                break;
+                                Ok(val) => val,
+                                Err(()) => {
+                                    wb_budget.text_remaining = 0;
+                                    return ParsedSheet::default();
+                                }
+                            };
+                            if is_r && ref_pos.is_none() {
+                                if let Some(val) = decoded {
+                                    ref_pos = Some(parse_ref(&val));
+                                    if !has_amp {
+                                        break;
+                                    }
+                                }
                             }
                         }
                     }
@@ -1869,7 +1870,7 @@ pub(super) fn parse_sheet_bounded(
                         if parsed.cells.is_empty() {
                             let reserve_cap = (xml.len() / 36)
                                 .min(wb_budget.text_remaining / cells::RETAINED_CELL_RECORD_BYTES)
-                                .min(1_048_576);
+                                .min(65_536);
                             parsed.cells.reserve(reserve_cap);
                         }
                         entry.style_idx = intern_xlsx_cell_style(
@@ -1925,6 +1926,12 @@ pub(super) fn parse_sheet_bounded(
         }
     }
     push_current_conditional_format(&mut parsed, current_cf.take(), wb_budget);
+    // Reclaim excess capacity when a padded sheet holds far fewer valued cells
+    // than its initial reservation so multi-sheet workbooks stay within the
+    // retained-memory budget.
+    if parsed.cells.capacity() > parsed.cells.len().saturating_mul(2).max(1_024) {
+        parsed.cells.shrink_to_fit();
+    }
     parsed
 }
 
