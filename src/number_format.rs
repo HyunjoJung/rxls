@@ -59,11 +59,125 @@ enum Locale {
 }
 
 #[derive(Debug)]
-struct Section<'a> {
-    raw: &'a str,
+struct FixedPlan {
+    first: usize,
+    last: usize,
+    percent_scale: f64,
+    scaling_divisor: f64,
+    decimal: Option<usize>,
+    prefix_end: usize,
+    suffix_start: usize,
+    integer_end: usize,
+    integer_pattern: Vec<char>,
+    integer_required: usize,
+    integer_reserve: usize,
+    integer_has_embedded_literal: bool,
+    grouping: bool,
+    fraction_pattern: Vec<char>,
+    fraction_required_end: usize,
+    fraction_has_embedded_literal: bool,
+    fraction_has_zero: bool,
+}
+
+#[derive(Debug)]
+enum NumericPlan {
+    General(usize),
+    Scientific,
+    Fraction,
+    Fixed(Option<FixedPlan>),
+}
+
+#[derive(Debug)]
+struct Section {
     atoms: Vec<Atom>,
     condition: Option<Condition>,
     locale: Locale,
+    is_datetime: bool,
+    numeric_plan: NumericPlan,
+    date_fractional_precision: usize,
+    date_has_elapsed: bool,
+    date_has_ampm: bool,
+}
+
+/// Pre-parsed, bounded custom number format ready for repeated cell rendering
+/// without re-tokenizing or re-classifying the format string on every cell.
+#[derive(Debug)]
+pub(crate) struct CompiledNumberFormat {
+    sections: Vec<Section>,
+    bare_general: bool,
+}
+
+impl CompiledNumberFormat {
+    /// Compile a custom format code into bounded sections. Returns `None` when
+    /// the code is malformed or exceeds the format parser bounds.
+    pub(crate) fn compile(code: &str) -> Option<Self> {
+        let sections = parse(code)?;
+        let bare_general = sections.len() == 1
+            && sections[0].condition.is_none()
+            && !sections[0].is_datetime
+            && is_bare_general(&sections[0].atoms);
+        Some(Self {
+            sections,
+            bare_general,
+        })
+    }
+
+    /// `true` when the format is a single unconditional bare `General` section
+    /// with no surrounding literals or text section.
+    #[inline]
+    pub(crate) fn is_bare_general(&self) -> bool {
+        self.bare_general
+    }
+
+    /// `true` when the format declares a fourth text section.
+    #[inline]
+    pub(crate) fn has_text_section(&self) -> bool {
+        self.sections.len() >= 4
+    }
+
+    /// Render a numeric value using the pre-compiled sections.
+    pub(crate) fn render_number(&self, value: f64, date1904: bool) -> Option<String> {
+        if !value.is_finite() {
+            return None;
+        }
+        let (section, magnitude, automatic_minus) = select_numeric(&self.sections, value)?;
+        let result = if section.is_datetime {
+            render_datetime(section, value, date1904)?
+        } else {
+            render_numeric(section, magnitude, automatic_minus)?
+        };
+        bounded(result)
+    }
+
+    /// Whether the numeric section selected for `value` has date/time semantics.
+    pub(crate) fn displays_datetime(&self, value: f64) -> bool {
+        if !value.is_finite() {
+            return false;
+        }
+        select_numeric(&self.sections, value).is_some_and(|(section, _, _)| section.is_datetime)
+    }
+
+    /// Apply the fourth text section (if present) to `text`.
+    pub(crate) fn render_text(&self, text: &str) -> Option<String> {
+        let Some(section) = self.sections.get(3) else {
+            return Some(text.to_string());
+        };
+        let mut out = String::new();
+        for atom in &section.atoms {
+            match atom {
+                Atom::At => out.push_str(text),
+                Atom::Literal(s) => out.push_str(s),
+                Atom::Char(c) => out.push(*c),
+                Atom::Elapsed(c, count) => {
+                    out.extend(std::iter::repeat_n(*c, *count));
+                }
+            }
+            if out.len() > MAX_OUTPUT_BYTES {
+                return None;
+            }
+        }
+        Some(out)
+    }
 }
 
 /// Apply a custom numeric format.  `None` means the format was malformed,
@@ -73,15 +187,7 @@ pub(super) fn render_number(value: f64, code: &str, date1904: bool) -> Option<St
     if !value.is_finite() {
         return None;
     }
-    let sections = parse(code)?;
-    let (section, magnitude, automatic_minus) = select_numeric(&sections, value)?;
-    let kind = super::classify_string(section.raw);
-    let result = if kind.is_datetime() {
-        render_datetime(section, value, date1904)?
-    } else {
-        render_numeric(section, magnitude, automatic_minus)?
-    };
-    bounded(result)
+    CompiledNumberFormat::compile(code)?.render_number(value, date1904)
 }
 
 /// Whether the numeric section selected for `value` has date/time semantics.
@@ -93,43 +199,19 @@ pub(super) fn displays_datetime(value: f64, code: &str) -> bool {
     if !value.is_finite() {
         return false;
     }
-    let Some(sections) = parse(code) else {
-        return false;
-    };
-    let Some((section, _, _)) = select_numeric(&sections, value) else {
-        return false;
-    };
-    super::classify_string(section.raw).is_datetime()
+    CompiledNumberFormat::compile(code).is_some_and(|compiled| compiled.displays_datetime(value))
 }
 
 /// Apply a text section (`@`, normally the fourth section) to authored text.
 pub(super) fn render_text(text: &str, code: &str) -> Option<String> {
-    let sections = parse(code)?;
-    let Some(section) = sections.get(3) else {
-        return Some(text.to_string());
-    };
-    let mut out = String::new();
-    for atom in &section.atoms {
-        match atom {
-            Atom::At => out.push_str(text),
-            Atom::Literal(s) => out.push_str(s),
-            Atom::Char(c) => out.push(*c),
-            Atom::Elapsed(c, count) => {
-                out.extend(std::iter::repeat_n(*c, *count));
-            }
-        }
-        if out.len() > MAX_OUTPUT_BYTES {
-            return None;
-        }
-    }
-    Some(out)
+    CompiledNumberFormat::compile(code)?.render_text(text)
 }
 
 fn bounded(value: String) -> Option<String> {
     (value.len() <= MAX_OUTPUT_BYTES).then_some(value)
 }
 
-fn parse(code: &str) -> Option<Vec<Section<'_>>> {
+fn parse(code: &str) -> Option<Vec<Section>> {
     if code.len() > MAX_FORMAT_BYTES || code.chars().count() > MAX_FORMAT_CHARS {
         return None;
     }
@@ -188,7 +270,7 @@ fn split_sections(code: &str) -> Option<Vec<&str>> {
     Some(sections)
 }
 
-fn parse_section(raw: &str) -> Option<Section<'_>> {
+fn parse_section(raw: &str) -> Option<Section> {
     let chars: Vec<char> = raw.chars().collect();
     let mut atoms = Vec::new();
     let mut condition = None;
@@ -273,11 +355,117 @@ fn parse_section(raw: &str) -> Option<Section<'_>> {
             return None;
         }
     }
+    let is_datetime = super::classify_string(raw).is_datetime();
+    let numeric_plan = if let Some(start) = find_ascii_sequence(&atoms, 0, "general") {
+        NumericPlan::General(start)
+    } else if scientific_index(&atoms).is_some() {
+        NumericPlan::Scientific
+    } else if fraction_index(&atoms).is_some() {
+        NumericPlan::Fraction
+    } else {
+        NumericPlan::Fixed(build_fixed_plan(&atoms))
+    };
+    let date_fractional_precision = if is_datetime {
+        date_fractional_precision(&atoms)
+    } else {
+        0
+    };
+    let date_has_elapsed =
+        is_datetime && atoms.iter().any(|atom| matches!(atom, Atom::Elapsed(_, _)));
+    let date_has_ampm = is_datetime
+        && (find_ascii_sequence(&atoms, 0, "am/pm").is_some()
+            || find_ascii_sequence(&atoms, 0, "a/p").is_some());
     Some(Section {
-        raw,
         atoms,
         condition,
         locale,
+        is_datetime,
+        numeric_plan,
+        date_fractional_precision,
+        date_has_elapsed,
+        date_has_ampm,
+    })
+}
+
+fn build_fixed_plan(atoms: &[Atom]) -> Option<FixedPlan> {
+    let first = atoms.iter().position(is_placeholder)?;
+    let last = atoms.iter().rposition(is_placeholder)?;
+    let percent_count = atoms
+        .iter()
+        .filter(|atom| matches!(atom, Atom::Char('%')))
+        .count()
+        .min(6);
+    let percent_scale = 100_f64.powi(percent_count as i32);
+
+    let mut scaling_commas = 0usize;
+    let mut index = last + 1;
+    while matches!(atoms.get(index), Some(Atom::Char(','))) {
+        scaling_commas += 1;
+        index += 1;
+    }
+    let scaling_divisor = 1_000_f64.powi(scaling_commas as i32);
+    let suffix_start = last + 1 + scaling_commas;
+
+    let decimal = atoms[..=last]
+        .iter()
+        .position(|atom| matches!(atom, Atom::Char('.')));
+    let prefix_end = decimal.filter(|decimal| *decimal < first).unwrap_or(first);
+    let integer_end = decimal.unwrap_or(last + 1);
+    let integer_atoms = if first < integer_end {
+        &atoms[first..integer_end]
+    } else {
+        &[]
+    };
+    let integer_pattern: Vec<char> = integer_atoms.iter().filter_map(placeholder_char).collect();
+    let integer_required = integer_pattern.iter().filter(|&&ch| ch == '0').count();
+    let integer_reserve = integer_pattern.iter().filter(|&&ch| ch == '?').count();
+    let integer_has_embedded_literal = integer_atoms.iter().any(|atom| match atom {
+        Atom::Literal(_) | Atom::At | Atom::Elapsed(_, _) => true,
+        Atom::Char(ch) => !matches!(ch, '0' | '#' | '?' | ','),
+    });
+    let grouping = integer_atoms
+        .iter()
+        .any(|atom| matches!(atom, Atom::Char(',')));
+
+    let fraction_pattern: Vec<char> = decimal
+        .map(|decimal| {
+            atoms[decimal + 1..=last]
+                .iter()
+                .filter_map(placeholder_char)
+                .take(MAX_DECIMALS)
+                .collect()
+        })
+        .unwrap_or_default();
+    let fraction_required_end = fraction_pattern
+        .iter()
+        .rposition(|&ch| ch == '0')
+        .map_or(0, |index| index + 1);
+    let fraction_has_embedded_literal = decimal.is_some_and(|decimal| {
+        atoms[decimal + 1..=last].iter().any(|atom| match atom {
+            Atom::Literal(_) | Atom::At | Atom::Elapsed(_, _) => true,
+            Atom::Char(ch) => !matches!(ch, '0' | '#' | '?'),
+        })
+    });
+    let fraction_has_zero = fraction_pattern.contains(&'0');
+
+    Some(FixedPlan {
+        first,
+        last,
+        percent_scale,
+        scaling_divisor,
+        decimal,
+        prefix_end,
+        suffix_start,
+        integer_end,
+        integer_pattern,
+        integer_required,
+        integer_reserve,
+        integer_has_embedded_literal,
+        grouping,
+        fraction_pattern,
+        fraction_required_end,
+        fraction_has_embedded_literal,
+        fraction_has_zero,
     })
 }
 
@@ -363,10 +551,7 @@ fn is_ignored_directive(inner: &str) -> bool {
     lower.starts_with("dbnum") || lower.starts_with("natnum")
 }
 
-fn select_numeric<'a>(
-    sections: &'a [Section<'a>],
-    value: f64,
-) -> Option<(&'a Section<'a>, f64, bool)> {
+fn select_numeric(sections: &[Section], value: f64) -> Option<(&Section, f64, bool)> {
     let numeric_len = sections.len().min(3);
     if numeric_len == 0 {
         return None;
@@ -398,17 +583,17 @@ fn select_numeric<'a>(
     }
 }
 
-fn render_numeric(section: &Section<'_>, value: f64, automatic_minus: bool) -> Option<String> {
-    if contains_general(&section.atoms) {
-        return render_general(&section.atoms, value, automatic_minus);
+fn render_numeric(section: &Section, value: f64, automatic_minus: bool) -> Option<String> {
+    match &section.numeric_plan {
+        NumericPlan::General(start) => {
+            render_general(&section.atoms, *start, value, automatic_minus)
+        }
+        NumericPlan::Scientific => render_scientific(&section.atoms, value, automatic_minus),
+        NumericPlan::Fraction => render_fraction(&section.atoms, value, automatic_minus),
+        NumericPlan::Fixed(plan) => {
+            render_fixed(&section.atoms, plan.as_ref(), value, automatic_minus)
+        }
     }
-    if scientific_index(&section.atoms).is_some() {
-        return render_scientific(&section.atoms, value, automatic_minus);
-    }
-    if fraction_index(&section.atoms).is_some() {
-        return render_fraction(&section.atoms, value, automatic_minus);
-    }
-    render_fixed(&section.atoms, value, automatic_minus)
 }
 
 fn is_placeholder(atom: &Atom) -> bool {
@@ -422,8 +607,8 @@ fn placeholder_char(atom: &Atom) -> Option<char> {
     }
 }
 
-fn contains_general(atoms: &[Atom]) -> bool {
-    find_ascii_sequence(atoms, 0, "general").is_some()
+fn is_bare_general(atoms: &[Atom]) -> bool {
+    atoms.len() == "general".len() && starts_with_ascii_sequence(atoms, "general")
 }
 
 fn scientific_index(atoms: &[Atom]) -> Option<usize> {
@@ -450,10 +635,14 @@ fn fraction_index(atoms: &[Atom]) -> Option<usize> {
     })
 }
 
-fn render_general(atoms: &[Atom], value: f64, automatic_minus: bool) -> Option<String> {
-    let start = find_ascii_sequence(atoms, 0, "general")?;
+fn render_general(
+    atoms: &[Atom],
+    start: usize,
+    value: f64,
+    automatic_minus: bool,
+) -> Option<String> {
     let end = start + "general".len();
-    let mut out = String::new();
+    let mut out = String::with_capacity(24);
     if automatic_minus {
         out.push('-');
     }
@@ -463,84 +652,146 @@ fn render_general(atoms: &[Atom], value: f64, automatic_minus: bool) -> Option<S
     Some(out)
 }
 
-fn render_fixed(atoms: &[Atom], value: f64, automatic_minus: bool) -> Option<String> {
-    let first = atoms.iter().position(is_placeholder);
-    let last = atoms.iter().rposition(is_placeholder);
-    let (Some(first), Some(last)) = (first, last) else {
+fn render_fixed(
+    atoms: &[Atom],
+    plan: Option<&FixedPlan>,
+    value: f64,
+    automatic_minus: bool,
+) -> Option<String> {
+    let Some(plan) = plan else {
         let mut out = String::new();
         render_atoms_literal(&mut out, atoms, &[]);
         return Some(out);
     };
 
-    let percent_count = atoms
-        .iter()
-        .filter(|atom| matches!(atom, Atom::Char('%')))
-        .count()
-        .min(6);
-    let mut scaled = value * 100_f64.powi(percent_count as i32);
-
-    let mut scaling_commas = Vec::new();
-    let mut index = last + 1;
-    while matches!(atoms.get(index), Some(Atom::Char(','))) {
-        scaling_commas.push(index);
-        index += 1;
-    }
-    scaled /= 1_000_f64.powi(scaling_commas.len() as i32);
-
-    // A decimal separator may precede the first digit placeholder (`.0`).
-    // It still divides the integer and fractional layouts; treating it as a
-    // prefix literal rounds 0.5 to the integer text `.1`.
-    let decimal = atoms[..=last]
-        .iter()
-        .position(|atom| matches!(atom, Atom::Char('.')));
-    let integer_end = decimal.unwrap_or(last + 1);
-    let integer_atoms = if first < integer_end {
-        &atoms[first..integer_end]
-    } else {
-        &[]
-    };
-    let integer_pattern: Vec<char> = integer_atoms.iter().filter_map(placeholder_char).collect();
-    let fraction_pattern: Vec<char> = decimal
-        .map(|decimal| {
-            atoms[decimal + 1..=last]
-                .iter()
-                .filter_map(placeholder_char)
-                .take(MAX_DECIMALS)
-                .collect()
-        })
-        .unwrap_or_default();
-    let grouping = integer_atoms
-        .iter()
-        .any(|atom| matches!(atom, Atom::Char(',')));
-
-    let precision = fraction_pattern.len();
+    let scaled = value * plan.percent_scale / plan.scaling_divisor;
+    let precision = plan.fraction_pattern.len();
     let rounded = round_to_precision(scaled, precision);
     let rendered = format!("{rounded:.precision$}");
     let (integer_digits, fraction_digits) = rendered.split_once('.').unwrap_or((&rendered, ""));
-    let integer = format_integer_layout(integer_digits, integer_atoms, &integer_pattern, grouping);
-    let fraction = decimal
-        .map(|decimal| {
-            format_fraction_layout(
-                fraction_digits,
-                &atoms[decimal + 1..=last],
-                &fraction_pattern,
-            )
-        })
-        .unwrap_or_default();
 
-    let mut out = String::new();
+    let mut out = String::with_capacity(rendered.len() + 16);
     if automatic_minus {
         out.push('-');
     }
-    let prefix_end = decimal.filter(|decimal| *decimal < first).unwrap_or(first);
-    render_atoms_literal(&mut out, &atoms[..prefix_end], &[]);
-    out.push_str(&integer);
-    if decimal.is_some() && (!fraction.is_empty() || fraction_pattern.contains(&'0')) {
-        out.push('.');
+    render_atoms_literal(&mut out, &atoms[..plan.prefix_end], &[]);
+    if plan.integer_has_embedded_literal {
+        let integer_atoms = if plan.first < plan.integer_end {
+            &atoms[plan.first..plan.integer_end]
+        } else {
+            &[]
+        };
+        out.push_str(&format_integer_layout(
+            integer_digits,
+            integer_atoms,
+            &plan.integer_pattern,
+            plan.grouping,
+        ));
+    } else {
+        push_integer_fast(
+            &mut out,
+            integer_digits,
+            plan.integer_pattern.len(),
+            plan.integer_required,
+            plan.integer_reserve,
+            plan.grouping,
+        );
     }
-    out.push_str(&fraction);
-    render_atoms_literal(&mut out, &atoms[last + 1 + scaling_commas.len()..], &[]);
+    if let Some(decimal) = plan.decimal {
+        if plan.fraction_has_embedded_literal {
+            let fraction = format_fraction_layout(
+                fraction_digits,
+                &atoms[decimal + 1..=plan.last],
+                &plan.fraction_pattern,
+            );
+            if !fraction.is_empty() || plan.fraction_has_zero {
+                out.push('.');
+            }
+            out.push_str(&fraction);
+        } else {
+            let nonzero_end = fraction_digits
+                .as_bytes()
+                .iter()
+                .rposition(|&digit| digit != b'0')
+                .map_or(0, |index| index + 1);
+            let visible_end = plan.fraction_required_end.max(nonzero_end);
+            let has_q = plan
+                .fraction_pattern
+                .iter()
+                .skip(visible_end)
+                .any(|&ch| ch == '?');
+            let non_empty = visible_end > 0 || has_q;
+            if non_empty || plan.fraction_has_zero {
+                out.push('.');
+            }
+            if non_empty {
+                let frac_bytes = fraction_digits.as_bytes();
+                for (index, &placeholder) in plan.fraction_pattern.iter().enumerate() {
+                    if index < visible_end {
+                        out.push(frac_bytes.get(index).copied().unwrap_or(b'0') as char);
+                    } else if placeholder == '?' {
+                        out.push(' ');
+                    }
+                }
+            }
+        }
+    }
+    render_atoms_literal(&mut out, &atoms[plan.suffix_start..], &[]);
     Some(out)
+}
+
+fn push_integer_fast(
+    out: &mut String,
+    digits: &str,
+    pattern_len: usize,
+    required: usize,
+    reserve: usize,
+    grouping: bool,
+) {
+    let digits = digits.trim_start_matches('-');
+    let digits = if digits == "0" && required == 0 {
+        ""
+    } else {
+        digits
+    };
+    let leading_zeros = required.saturating_sub(digits.len());
+    let total_digits = leading_zeros + digits.len();
+    let leading_spaces = if reserve > 0 {
+        pattern_len.saturating_sub(total_digits).min(reserve)
+    } else {
+        0
+    };
+    for _ in 0..leading_spaces {
+        out.push(' ');
+    }
+    if !grouping || total_digits <= 3 {
+        for _ in 0..leading_zeros {
+            out.push('0');
+        }
+        out.push_str(digits);
+        return;
+    }
+    let first = total_digits % 3;
+    let mut group_rem = if first == 0 { 3 } else { first };
+    let mut remaining = total_digits;
+    for _ in 0..leading_zeros {
+        out.push('0');
+        remaining -= 1;
+        group_rem -= 1;
+        if group_rem == 0 && remaining > 0 {
+            out.push(',');
+            group_rem = 3;
+        }
+    }
+    for byte in digits.bytes() {
+        out.push(byte as char);
+        remaining -= 1;
+        group_rem -= 1;
+        if group_rem == 0 && remaining > 0 {
+            out.push(',');
+            group_rem = 3;
+        }
+    }
 }
 
 fn round_to_precision(value: f64, precision: usize) -> f64 {
@@ -982,19 +1233,15 @@ fn render_atoms_literal(out: &mut String, atoms: &[Atom], skip_indexes: &[usize]
     }
 }
 
-fn render_datetime(section: &Section<'_>, value: f64, date1904: bool) -> Option<String> {
-    let fractional_precision = date_fractional_precision(&section.atoms);
+fn render_datetime(section: &Section, value: f64, date1904: bool) -> Option<String> {
+    let fractional_precision = section.date_fractional_precision;
     let parts = RoundedDateParts::new(value, date1904, fractional_precision)?;
-    let elapsed = section
-        .atoms
-        .iter()
-        .any(|atom| matches!(atom, Atom::Elapsed(_, _)));
-    let elapsed_parts = elapsed
+    let elapsed_parts = section
+        .date_has_elapsed
         .then(|| ElapsedParts::new(value, fractional_precision))
         .flatten();
-    let has_ampm = find_ascii_sequence(&section.atoms, 0, "am/pm").is_some()
-        || find_ascii_sequence(&section.atoms, 0, "a/p").is_some();
-    let mut out = String::new();
+    let has_ampm = section.date_has_ampm;
+    let mut out = String::with_capacity(24);
     let mut index = 0;
     let mut previous_was_seconds = false;
     while index < section.atoms.len() {
@@ -1214,7 +1461,9 @@ fn is_minute_field(atoms: &[Atom], start: usize, width: usize) -> bool {
 
 fn format_year(out: &mut String, year: i64, width: usize) {
     if width <= 2 {
-        out.push_str(&format!("{:02}", year.rem_euclid(100)));
+        push_padded(out, year.rem_euclid(100) as u64, 2);
+    } else if year >= 0 {
+        push_padded(out, year as u64, width.max(4));
     } else {
         out.push_str(&format!("{:0width$}", year, width = width.max(4)));
     }
@@ -1222,9 +1471,9 @@ fn format_year(out: &mut String, year: i64, width: usize) {
 
 fn format_month(out: &mut String, month: u32, width: usize, locale: Locale) {
     if width == 1 {
-        out.push_str(&month.to_string());
+        push_padded(out, u64::from(month), 1);
     } else if width == 2 {
-        out.push_str(&format!("{month:02}"));
+        push_padded(out, u64::from(month), 2);
     } else {
         let name = month_name(month, width >= 4, locale);
         if width >= 5 {
@@ -1263,9 +1512,9 @@ fn month_name(month: u32, long: bool, locale: Locale) -> String {
 
 fn format_day(out: &mut String, year: i64, month: u32, day: u32, width: usize, locale: Locale) {
     if width == 1 {
-        out.push_str(&day.to_string());
+        push_padded(out, u64::from(day), 1);
     } else if width == 2 {
-        out.push_str(&format!("{day:02}"));
+        push_padded(out, u64::from(day), 2);
     } else {
         let weekday = (super::days_from_civil(year, month, day) + 4).rem_euclid(7) as usize;
         const SHORT: [&str; 7] = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
@@ -1304,11 +1553,23 @@ fn am_pm(hour: u32, locale: Locale, short: bool) -> &'static str {
     }
 }
 
-fn push_padded(out: &mut String, value: u64, width: usize) {
-    if width <= 1 {
-        out.push_str(&value.to_string());
-    } else {
-        out.push_str(&format!("{value:0width$}"));
+fn push_padded(out: &mut String, mut value: u64, width: usize) {
+    let mut buf = [0u8; 20];
+    let mut pos = buf.len();
+    loop {
+        pos -= 1;
+        buf[pos] = b'0' + (value % 10) as u8;
+        value /= 10;
+        if value == 0 {
+            break;
+        }
+    }
+    let digits_len = buf.len() - pos;
+    for _ in digits_len..width {
+        out.push('0');
+    }
+    if let Ok(digits) = std::str::from_utf8(&buf[pos..]) {
+        out.push_str(digits);
     }
 }
 

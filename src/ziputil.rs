@@ -322,7 +322,16 @@ impl ZipInflateBudget {
         if file.size() > cap {
             return PartRead::LimitExceeded;
         }
-        let mut out = Vec::new();
+        // Pre-allocate up to 16x the compressed entry size (bounded by declared
+        // size and remaining budget) so legitimate XML sheets inflate without
+        // repeated Vec reallocations while crafted tiny bombs cannot reserve
+        // huge buffers upfront.
+        let hint = file
+            .compressed_size()
+            .saturating_mul(16)
+            .min(file.size())
+            .min(cap) as usize;
+        let mut out = Vec::with_capacity(hint);
         let res = file.take(cap.saturating_add(1)).read_to_end(&mut out);
         // Always charge the bytes actually inflated, even if the read failed
         // midway (e.g. CRC mismatch, truncated deflate stream, or oversize).
@@ -446,25 +455,37 @@ pub(crate) fn validate_compression_with_limit<R: Read + Seek>(
     zip: &mut zip::ZipArchive<R>,
     max_inflated_bytes: u64,
 ) -> Result<()> {
-    validate_limits(
+    validate_limits_and_methods(
         zip,
         part_inflate_limit(max_inflated_bytes),
         max_inflated_bytes,
         MAX_ZIP_ENTRIES,
-    )?;
-    validate_methods(zip)
+        true,
+    )
 }
 
+#[cfg(test)]
 fn validate_limits<R: Read + Seek>(
     zip: &mut zip::ZipArchive<R>,
     max_part: u64,
     max_total: u64,
     max_entries: usize,
 ) -> Result<()> {
+    validate_limits_and_methods(zip, max_part, max_total, max_entries, false)
+}
+
+fn validate_limits_and_methods<R: Read + Seek>(
+    zip: &mut zip::ZipArchive<R>,
+    max_part: u64,
+    max_total: u64,
+    max_entries: usize,
+    check_methods: bool,
+) -> Result<()> {
     if zip.len() > max_entries {
         return Err(Error::Zip("ZIP package has too many entries"));
     }
     let mut total = 0u64;
+    let mut first_unsupported: Option<(String, u16)> = None;
     for index in 0..zip.len() {
         let file = zip
             .by_index_raw(index)
@@ -482,29 +503,18 @@ fn validate_limits<R: Read + Seek>(
         if total > max_total {
             return Err(Error::Zip("ZIP package is too large"));
         }
+        if check_methods && first_unsupported.is_none() && !name.ends_with('/') {
+            let method = file.compression();
+            if !matches!(
+                method,
+                zip::CompressionMethod::Stored | zip::CompressionMethod::Deflated
+            ) {
+                first_unsupported = Some((name.into_owned(), compression_method_id(method)));
+            }
+        }
     }
-    Ok(())
-}
-
-fn validate_methods<R: Read + Seek>(zip: &mut zip::ZipArchive<R>) -> Result<()> {
-    for index in 0..zip.len() {
-        let file = zip
-            .by_index_raw(index)
-            .map_err(|_| Error::Zip("invalid ZIP central-directory entry"))?;
-        let name = crate::zipname::entry_name(file.name_raw(), file.flags().as_u16());
-        if name.ends_with('/') {
-            continue;
-        }
-        let method = file.compression();
-        if !matches!(
-            method,
-            zip::CompressionMethod::Stored | zip::CompressionMethod::Deflated
-        ) {
-            return Err(Error::UnsupportedCompression {
-                part: name.into_owned(),
-                method: compression_method_id(method),
-            });
-        }
+    if let Some((part, method)) = first_unsupported {
+        return Err(Error::UnsupportedCompression { part, method });
     }
     Ok(())
 }

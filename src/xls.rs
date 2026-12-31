@@ -17,7 +17,7 @@ use style::parse_biff_xf;
 use style::{apply_palette_record, XlsStyles, BIFF_DEFAULT_PALETTE};
 use workbook::{
     apply_sheet_builtin_names, parse_boundsheet, parse_extern_name, parse_extern_sheets, parse_lbl,
-    parse_lbl_formula_name, parse_ole_doc_properties, parse_window1_active_sheet,
+    parse_lbl_formula_name, parse_ole_doc_properties_from_streams, parse_window1_active_sheet,
     read_short_string, read_xl_string, ParsedLbl, SheetBuiltinName,
 };
 use worksheet::{
@@ -195,6 +195,8 @@ fn f64le(b: &[u8], o: usize) -> Option<f64> {
 fn maybe_decrypt_default_xor(wb: &mut [u8]) -> Result<bool> {
     let mut pos = 0usize;
     let mut decrypting = false;
+    let mut depth = 0usize;
+    let mut saw_bof = false;
     while pos + 4 <= wb.len() {
         let typ = u16le(wb, pos).unwrap_or(0);
         let len = u16le(wb, pos + 2).unwrap_or(0) as usize;
@@ -204,7 +206,18 @@ fn maybe_decrypt_default_xor(wb: &mut [u8]) -> Result<bool> {
             break;
         }
 
-        if typ == FILEPASS {
+        if typ == BOF {
+            depth += 1;
+            saw_bof = true;
+        } else if typ == EOF {
+            depth = depth.saturating_sub(1);
+            // [MS-XLS] 2.1.7.20.3 places FilePass in the workbook globals
+            // substream; if globals ended without FilePass, skip scanning the
+            // remaining worksheet records.
+            if saw_bof && depth == 0 && !decrypting {
+                break;
+            }
+        } else if typ == FILEPASS {
             let enc_type = u16le(wb, start).unwrap_or(1);
             if enc_type != 0 {
                 return Err(Error::Encrypted);
@@ -361,6 +374,8 @@ pub(crate) fn open_with_options(bytes: &[u8], options: &crate::OpenOptions) -> R
     let stream = crate::ole::read_workbook_stream(bytes)?;
     let mut wb = stream.bytes;
     let container_parse_mode = stream.container_mode;
+    let summary_info = stream.summary_info;
+    let doc_summary_info = stream.doc_summary_info;
     let default_xor_decrypted = maybe_decrypt_default_xor(&mut wb)?;
     if wb.is_empty() {
         return Err(Error::Biff("empty BIFF stream"));
@@ -385,6 +400,8 @@ pub(crate) fn open_with_options(bytes: &[u8], options: &crate::OpenOptions) -> R
     let mut sheet_unkeyed_note_texts: Vec<VecDeque<String>> = Vec::new();
     let mut sheet_formula_indices: Vec<HashMap<(u32, u16), usize>> = Vec::new();
     let mut sheet_style_remaps: Vec<Vec<Option<Option<u32>>>> = Vec::new();
+    let mut sheet_row_style_remaps: Vec<Vec<Option<u32>>> = Vec::new();
+    let mut sheet_blank_style_remaps: Vec<Vec<Option<u32>>> = Vec::new();
     let mut pending_note_obj: Option<(usize, u16)> = None;
     let mut pending_sst: Option<Vec<&[u8]>> = None;
     let mut active_sheet = None;
@@ -621,6 +638,8 @@ pub(crate) fn open_with_options(bytes: &[u8], options: &crate::OpenOptions) -> R
                     sheet_unkeyed_note_texts.push(VecDeque::new());
                     sheet_formula_indices.push(HashMap::new());
                     sheet_style_remaps.push(Vec::new());
+                    sheet_row_style_remaps.push(Vec::new());
+                    sheet_blank_style_remaps.push(Vec::new());
                 }
             }
             SST => pending_sst = Some(vec![data]),
@@ -799,6 +818,7 @@ pub(crate) fn open_with_options(bytes: &[u8], options: &crate::OpenOptions) -> R
                         apply_row_outline(
                             data,
                             &mut sheets[si],
+                            &mut sheet_row_style_remaps[si],
                             &mut sheet_defaults[si].explicit_visible_rows,
                             &xls_styles,
                             &mut wb_budget.style_remaining,
@@ -916,7 +936,8 @@ pub(crate) fn open_with_options(bytes: &[u8], options: &crate::OpenOptions) -> R
                         retain_blank_cell_styles(
                             typ,
                             data,
-                            &mut sheets[si].blank_styles,
+                            &mut sheets[si].lazy_blank_styles,
+                            &mut sheet_blank_style_remaps[si],
                             &xls_styles,
                             &mut wb_budget.style_remaining,
                         );
@@ -1136,7 +1157,10 @@ pub(crate) fn open_with_options(bytes: &[u8], options: &crate::OpenOptions) -> R
     };
     Ok(Workbook {
         sheets,
-        properties: parse_ole_doc_properties(bytes),
+        properties: parse_ole_doc_properties_from_streams(
+            summary_info.as_deref(),
+            doc_summary_info.as_deref(),
+        ),
         defined_names,
         local_defined_names,
         date1904: formats.date1904(),

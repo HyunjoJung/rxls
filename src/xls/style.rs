@@ -154,6 +154,11 @@ impl XlsStyles {
         self.xfs.len()
     }
 
+    pub(super) fn xf_style_and_cost(&self, index: u16) -> Option<(&CellStyle, usize)> {
+        let style = self.xfs.get(usize::from(index))?.as_ref()?;
+        Some((style, retained_style_cost(style)))
+    }
+
     pub(super) fn clone_xf(&self, index: u16, budget: &mut usize) -> Option<CellStyle> {
         let style = self.xfs.get(usize::from(index))?.as_ref()?;
         let cost = retained_style_cost(style);

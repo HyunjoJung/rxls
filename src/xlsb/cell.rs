@@ -318,6 +318,7 @@ pub(super) fn decode_cell_bounded(
             value,
             text,
             style_idx: interned_style_idx,
+            direct_overlay_idx: None,
             xlsx_font_size_pt: None,
             hyperlink: None,
         };

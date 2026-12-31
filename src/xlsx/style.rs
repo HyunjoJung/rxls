@@ -27,8 +27,16 @@ const MAX_VERIFIED_XLSX_FONT_SIZE_POINTS: u16 = 409;
 pub(crate) struct Styles {
     /// `numFmtId` per `cellXfs` style index.
     pub(crate) xf_numfmt: Vec<u16>,
+    /// Pre-classified number-format kind per `cellXfs` style index.
+    pub(super) xf_kind: Vec<format::Kind>,
+    /// Dense slot index into `compiled_custom_slots` per `cellXfs` style index.
+    pub(super) xf_compiled_custom: Vec<Option<u32>>,
     /// Custom `formatCode` strings keyed by `numFmtId`.
     pub(crate) custom: HashMap<u16, String>,
+    /// Pre-compiled custom number formats keyed by `numFmtId`.
+    pub(crate) compiled_custom: HashMap<u16, format::CompiledCustomFormat>,
+    /// Dense table of compiled custom formats referenced by `xf_compiled_custom`.
+    pub(super) compiled_custom_slots: Vec<format::CompiledCustomFormat>,
     /// Custom OOXML indexed color table from `<colors><indexedColors>`.
     pub(super) indexed_colors: Vec<Color>,
     /// Full differential styles and typed parse losses per `dxfs` index.
@@ -53,18 +61,35 @@ pub(crate) struct Styles {
 }
 
 impl Styles {
+    #[inline]
     pub(super) fn format_id(&self, style_idx: usize) -> u16 {
         self.xf_numfmt.get(style_idx).copied().unwrap_or(0)
     }
 
+    #[inline]
     pub(super) fn kind(&self, style_idx: usize) -> format::Kind {
+        if let Some(&kind) = self.xf_kind.get(style_idx) {
+            return kind;
+        }
         let numfmt_id = self.format_id(style_idx);
-        format::classify(numfmt_id, self.custom.get(&numfmt_id).map(String::as_str))
+        if let Some(compiled) = self.compiled_custom.get(&numfmt_id) {
+            compiled.kind
+        } else {
+            format::classify(numfmt_id, self.custom.get(&numfmt_id).map(String::as_str))
+        }
     }
 
-    pub(super) fn custom_format(&self, style_idx: usize) -> Option<&str> {
+    #[inline]
+    pub(super) fn compiled_custom_format(
+        &self,
+        style_idx: usize,
+    ) -> Option<&format::CompiledCustomFormat> {
+        if !self.xf_compiled_custom.is_empty() {
+            let slot = self.xf_compiled_custom.get(style_idx).copied().flatten()?;
+            return self.compiled_custom_slots.get(slot as usize);
+        }
         let numfmt_id = self.xf_numfmt.get(style_idx).copied()?;
-        self.custom.get(&numfmt_id).map(String::as_str)
+        self.compiled_custom.get(&numfmt_id)
     }
 
     pub(super) fn differential_style(&self, dxf_id: usize) -> Option<&DifferentialStyle> {
@@ -123,6 +148,14 @@ fn parse_indexed_colors(xml: &str, losses: &mut Vec<StyleLoss>) -> Vec<Color> {
                         }
                     }
                 }
+                b"numFmts" | b"fonts" | b"fills" | b"borders" | b"cellStyleXfs" | b"cellXfs"
+                | b"cellStyles" | b"dxfs" | b"tableStyles" | b"extLst"
+                    if !in_indexed_colors =>
+                {
+                    if r.read_to_end(e.name()).is_err() {
+                        break;
+                    }
+                }
                 _ => {}
             },
             Ok(Event::Empty(e)) if in_indexed_colors && local(e.name().as_ref()) == b"rgbColor" => {
@@ -161,6 +194,9 @@ fn retain_custom_number_format(styles: &mut Styles, e: &quick_xml::events::Bytes
         add_differential_loss(&mut styles.losses, StyleLossKind::LimitExceeded, 1);
         return;
     }
+    styles
+        .compiled_custom
+        .insert(id, format::CompiledCustomFormat::compile(&code));
     styles.custom.insert(id, code);
 }
 
@@ -181,7 +217,9 @@ pub(crate) fn parse_styles(xml: &str, theme: &ThemeColors) -> Styles {
     if !theme.source_valid() {
         add_differential_loss(&mut styles.losses, StyleLossKind::UnsupportedProperty, 1);
     }
-    styles.indexed_colors = parse_indexed_colors(xml, &mut styles.losses);
+    if xml.contains("indexedColors") {
+        styles.indexed_colors = parse_indexed_colors(xml, &mut styles.losses);
+    }
     let mut in_cell_xfs = false;
     loop {
         match r.read_event() {
@@ -189,6 +227,14 @@ pub(crate) fn parse_styles(xml: &str, theme: &ThemeColors) -> Styles {
                 b"numFmt" => retain_custom_number_format(&mut styles, &e),
                 b"cellXfs" => in_cell_xfs = true,
                 b"xf" if in_cell_xfs => retain_cell_xf_number_format(&mut styles, &e),
+                b"fonts" | b"fills" | b"borders" | b"cellStyleXfs" | b"cellStyles" | b"dxfs"
+                | b"tableStyles" | b"colors" | b"extLst"
+                    if !in_cell_xfs =>
+                {
+                    if r.read_to_end(e.name()).is_err() {
+                        break;
+                    }
+                }
                 _ => {}
             },
             Ok(Event::Empty(e)) => match local(e.name().as_ref()) {
@@ -199,6 +245,29 @@ pub(crate) fn parse_styles(xml: &str, theme: &ThemeColors) -> Styles {
             Ok(Event::End(e)) if local(e.name().as_ref()) == b"cellXfs" => in_cell_xfs = false,
             Ok(Event::Eof) | Err(_) => break,
             _ => {}
+        }
+    }
+    if !styles.xf_numfmt.is_empty() {
+        let mut id_to_slot: HashMap<u16, u32> =
+            HashMap::with_capacity(styles.compiled_custom.len());
+        let mut slots = Vec::with_capacity(styles.compiled_custom.len());
+        for (id, compiled) in std::mem::take(&mut styles.compiled_custom) {
+            if let Ok(slot) = u32::try_from(slots.len()) {
+                id_to_slot.insert(id, slot);
+                slots.push(compiled);
+            }
+        }
+        styles.compiled_custom_slots = slots;
+        styles.xf_compiled_custom = Vec::with_capacity(styles.xf_numfmt.len());
+        styles.xf_kind = Vec::with_capacity(styles.xf_numfmt.len());
+        for &numfmt_id in &styles.xf_numfmt {
+            let slot = id_to_slot.get(&numfmt_id).copied();
+            let kind = match slot {
+                Some(slot) => styles.compiled_custom_slots[slot as usize].kind,
+                None => format::classify(numfmt_id, None),
+            };
+            styles.xf_compiled_custom.push(slot);
+            styles.xf_kind.push(kind);
         }
     }
     let (fonts, exact_font_sizes, font_table_complete) =
@@ -217,9 +286,16 @@ pub(crate) fn parse_styles(xml: &str, theme: &ThemeColors) -> Styles {
     );
     styles.cell_styles = cell_styles;
     styles.cell_style_overlays = cell_style_overlays;
-    let differential_styles =
-        parse_differential_styles(xml, theme, &styles.indexed_colors, &styles.custom);
-    styles.table_styles = parse_table_styles(xml, &differential_styles);
+    let differential_styles = if xml.contains("dxfs") {
+        parse_differential_styles(xml, theme, &styles.indexed_colors, &styles.custom)
+    } else {
+        Vec::new()
+    };
+    styles.table_styles = if xml.contains("tableStyles") {
+        parse_table_styles(xml, &differential_styles)
+    } else {
+        HashMap::new()
+    };
     styles.differential_styles = differential_styles;
     styles
 }
@@ -320,6 +396,28 @@ fn parse_differential_styles(
 
     loop {
         match reader.read_event() {
+            Ok(Event::Start(e)) if !in_dxfs => {
+                let qname = e.name();
+                let name = local(qname.as_ref());
+                if name == b"dxfs" {
+                    in_dxfs = true;
+                } else if matches!(
+                    name,
+                    b"numFmts"
+                        | b"fonts"
+                        | b"fills"
+                        | b"borders"
+                        | b"cellStyleXfs"
+                        | b"cellXfs"
+                        | b"cellStyles"
+                        | b"tableStyles"
+                        | b"colors"
+                        | b"extLst"
+                ) && reader.read_to_end(qname).is_err()
+                {
+                    break;
+                }
+            }
             Ok(Event::Start(e)) | Ok(Event::Empty(e)) => {
                 let qualified_name = e.name();
                 let name = local(qualified_name.as_ref());
@@ -709,6 +807,28 @@ pub(super) fn parse_table_styles(
     let mut styles = HashMap::<String, ParsedTableStyle>::new();
     loop {
         match reader.read_event() {
+            Ok(Event::Start(e)) if !in_table_styles => {
+                let qname = e.name();
+                let name = local(qname.as_ref());
+                if name == b"tableStyles" {
+                    in_table_styles = true;
+                } else if matches!(
+                    name,
+                    b"numFmts"
+                        | b"fonts"
+                        | b"fills"
+                        | b"borders"
+                        | b"cellStyleXfs"
+                        | b"cellXfs"
+                        | b"cellStyles"
+                        | b"dxfs"
+                        | b"colors"
+                        | b"extLst"
+                ) && reader.read_to_end(qname).is_err()
+                {
+                    break;
+                }
+            }
             Ok(Event::Start(e)) | Ok(Event::Empty(e)) => match local(e.name().as_ref()) {
                 b"tableStyles" => in_table_styles = true,
                 b"tableStyle" if in_table_styles => {
@@ -988,6 +1108,7 @@ pub(super) fn parse_font_table(
         }
     }
 
+    let can_skip_non_font_sections = xml.match_indices("fonts").count() <= 2;
     let mut reader = Reader::from_str(xml);
     let mut depth = 0_usize;
     let mut saw_root = false;
@@ -1223,6 +1344,20 @@ pub(super) fn parse_font_table(
                             };
                         }
                     }
+                    b"numFmts" | b"fills" | b"borders" | b"cellStyleXfs" | b"cellXfs"
+                    | b"cellStyles" | b"dxfs" | b"tableStyles" | b"colors" | b"extLst"
+                        if can_skip_non_font_sections
+                            && !is_empty
+                            && element_depth == 1
+                            && !in_fonts =>
+                    {
+                        if reader.read_to_end(qualified_name).is_err() {
+                            provenance_complete = false;
+                            exact_sizes.fill(None);
+                            break;
+                        }
+                        continue;
+                    }
                     _ => {}
                 }
                 if !is_empty {
@@ -1359,6 +1494,9 @@ pub(super) fn verified_xlsx_normal_font_size(
         return None;
     }
 
+    let can_skip_unrelated = xml.match_indices("cellStyleXfs").count() <= 2
+        && xml.match_indices("cellXfs").count() <= 2
+        && xml.match_indices("cellStyles").count() <= 2;
     let mut reader = Reader::from_str(xml);
     let mut depth = 0_usize;
     let mut in_cell_style_xfs = false;
@@ -1482,6 +1620,18 @@ pub(super) fn verified_xlsx_normal_font_size(
                             }
                             saw_normal_style = true;
                         }
+                    }
+                    b"numFmts" | b"fonts" | b"fills" | b"borders" | b"dxfs" | b"tableStyles"
+                    | b"colors" | b"extLst"
+                        if can_skip_unrelated
+                            && !is_empty
+                            && element_depth == 1
+                            && !in_cell_style_xfs
+                            && !in_cell_xfs
+                            && !in_cell_styles =>
+                    {
+                        reader.read_to_end(e.name()).ok()?;
+                        continue;
                     }
                     _ => {}
                 }
@@ -1608,6 +1758,8 @@ fn verified_xlsx_cell_xf_font_sizes(
         return Vec::new();
     }
 
+    let can_skip_unrelated =
+        xml.match_indices("cellStyleXfs").count() <= 2 && xml.match_indices("cellXfs").count() <= 2;
     let mut reader = Reader::from_str(xml);
     let mut depth = 0_usize;
     let mut saw_cell_style_xfs = false;
@@ -1674,6 +1826,19 @@ fn verified_xlsx_cell_xf_font_sizes(
                         if !is_empty {
                             current_xf_depth = Some(element_depth);
                         }
+                    }
+                    b"numFmts" | b"fonts" | b"fills" | b"borders" | b"cellStyles" | b"dxfs"
+                    | b"tableStyles" | b"colors" | b"extLst"
+                        if can_skip_unrelated
+                            && !is_empty
+                            && element_depth == 1
+                            && !in_cell_style_xfs
+                            && !in_cell_xfs =>
+                    {
+                        if reader.read_to_end(e.name()).is_err() {
+                            return Vec::new();
+                        }
+                        continue;
                     }
                     _ => {}
                 }
@@ -1788,6 +1953,28 @@ fn parse_fill_table(
     let mut fills = Vec::new();
     loop {
         match reader.read_event() {
+            Ok(Event::Start(e)) if !in_fills => {
+                let qname = e.name();
+                let name = local(qname.as_ref());
+                if name == b"fills" {
+                    in_fills = true;
+                } else if matches!(
+                    name,
+                    b"numFmts"
+                        | b"fonts"
+                        | b"borders"
+                        | b"cellStyleXfs"
+                        | b"cellXfs"
+                        | b"cellStyles"
+                        | b"dxfs"
+                        | b"tableStyles"
+                        | b"colors"
+                        | b"extLst"
+                ) && reader.read_to_end(qname).is_err()
+                {
+                    break;
+                }
+            }
             Ok(Event::Start(e)) | Ok(Event::Empty(e)) => match local(e.name().as_ref()) {
                 b"fills" => in_fills = true,
                 b"fill" if in_fills => {
@@ -1885,6 +2072,28 @@ fn parse_border_table(
     let mut borders = Vec::new();
     loop {
         match reader.read_event() {
+            Ok(Event::Start(e)) if !in_borders => {
+                let qname = e.name();
+                let name = local(qname.as_ref());
+                if name == b"borders" {
+                    in_borders = true;
+                } else if matches!(
+                    name,
+                    b"numFmts"
+                        | b"fonts"
+                        | b"fills"
+                        | b"cellStyleXfs"
+                        | b"cellXfs"
+                        | b"cellStyles"
+                        | b"dxfs"
+                        | b"tableStyles"
+                        | b"colors"
+                        | b"extLst"
+                ) && reader.read_to_end(qname).is_err()
+                {
+                    break;
+                }
+            }
             Ok(Event::Start(e)) | Ok(Event::Empty(e)) => match local(e.name().as_ref()) {
                 b"borders" => in_borders = true,
                 b"border" if in_borders => {
@@ -2078,8 +2287,16 @@ fn parse_cell_styles(
     fonts: &[Font],
     losses: &mut Vec<StyleLoss>,
 ) -> (Vec<CellStyle>, Vec<CellStyleOverlay>) {
-    let fills = parse_fill_table(xml, theme, indexed, losses);
-    let borders = parse_border_table(xml, theme, indexed, losses);
+    let fills = if xml.contains("fills") {
+        parse_fill_table(xml, theme, indexed, losses)
+    } else {
+        Vec::new()
+    };
+    let borders = if xml.contains("borders") {
+        parse_border_table(xml, theme, indexed, losses)
+    } else {
+        Vec::new()
+    };
     let mut reader = Reader::from_str(xml);
     let mut in_cell_xfs = false;
     let mut current: Option<(CellStyle, CellStyleOverlay, Option<bool>, Option<bool>)> = None;
@@ -2090,6 +2307,14 @@ fn parse_cell_styles(
         match reader.read_event() {
             Ok(Event::Start(e)) => match local(e.name().as_ref()) {
                 b"cellXfs" => in_cell_xfs = true,
+                b"numFmts" | b"fonts" | b"fills" | b"borders" | b"cellStyleXfs" | b"cellStyles"
+                | b"dxfs" | b"tableStyles" | b"colors" | b"extLst"
+                    if !in_cell_xfs =>
+                {
+                    if reader.read_to_end(e.name()).is_err() {
+                        break;
+                    }
+                }
                 b"xf" if in_cell_xfs => {
                     if styles.len() >= MAX_XLSX_STYLE_RECORDS || style_budget == 0 {
                         add_differential_loss(losses, StyleLossKind::LimitExceeded, 1);

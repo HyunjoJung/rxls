@@ -3531,7 +3531,11 @@ fn duplicate_cells_clear_stale_coordinate_sidecars() {
         parsed.cells.last().and_then(|cell| cell.xlsx_font_size_pt),
         Some(11)
     );
-    assert!(!parsed.direct_cell_formats.contains_key(&(0, 0)));
+    assert!(parsed
+        .cells
+        .last()
+        .and_then(|cell| cell.direct_overlay_idx)
+        .is_none());
     assert!(!parsed.rich.contains_key(&(0, 0)));
 }
 
@@ -3697,8 +3701,7 @@ fn empty_direct_xf_mask_still_prevents_full_style_fallback() {
     let workbook = Workbook::open(&zip.finish().unwrap().into_inner()).unwrap();
     let sheet = &workbook.sheets[0];
     assert!(sheet
-        .direct_cell_formats
-        .get(&(0, 0))
+        .direct_cell_overlay(0, 0)
         .is_some_and(overlay_is_empty));
     let font = sheet
         .resolved_cell_style(0, 0)

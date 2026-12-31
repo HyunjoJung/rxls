@@ -327,6 +327,28 @@ fn parse_ooxml_relationship_element(
     })
 }
 
+/// Select exactly one internal package relationship of `rel_kind` from an
+/// already-parsed relationship slice.
+pub(crate) fn unique_internal_relationship_target_in(
+    relationships: &[OoxmlRelationship],
+    rel_kind: &str,
+) -> RelationshipTarget {
+    let mut selected = None;
+    for relationship in relationships {
+        if relationship
+            .rel_type
+            .as_deref()
+            .is_some_and(|value| relationship_type_matches(value, rel_kind))
+            && (relationship.external || selected.replace(relationship.target.as_str()).is_some())
+        {
+            return RelationshipTarget::Invalid;
+        }
+    }
+    selected.map_or(RelationshipTarget::Missing, |target| {
+        RelationshipTarget::Internal(target.to_string())
+    })
+}
+
 /// Select exactly one internal package relationship of `rel_kind` in source
 /// order. Ambiguous, malformed, duplicate-ID, or external relationships are
 /// rejected instead of inheriting `HashMap` iteration order or falling back to
@@ -338,18 +360,7 @@ pub(crate) fn unique_internal_relationship_target(xml: &str, rel_kind: &str) -> 
     let Some(relationships) = parse_ooxml_relationships(xml) else {
         return RelationshipTarget::Invalid;
     };
-    let mut selected = None;
-    for relationship in relationships {
-        if relationship
-            .rel_type
-            .as_deref()
-            .is_some_and(|value| relationship_type_matches(value, rel_kind))
-            && (relationship.external || selected.replace(relationship.target).is_some())
-        {
-            return RelationshipTarget::Invalid;
-        }
-    }
-    selected.map_or(RelationshipTarget::Missing, RelationshipTarget::Internal)
+    unique_internal_relationship_target_in(&relationships, rel_kind)
 }
 
 pub(crate) fn internal_relationship_target_by_id(

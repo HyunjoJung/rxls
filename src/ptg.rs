@@ -140,12 +140,38 @@ pub(crate) fn exp_anchor(rgce: &[u8], rgb_extra: &[u8], biff12: bool) -> Option<
     }
 }
 
-/// `Ptg` reference location → A1, preserving the BIFF relative/absolute flags.
+/// Append a decimal `u32` directly into `out` without `fmt::Display` overhead.
+#[inline]
+fn push_u32(out: &mut String, mut value: u32) {
+    let mut buf = [0u8; 10];
+    let mut pos = buf.len();
+    loop {
+        pos -= 1;
+        buf[pos] = b'0' + (value % 10) as u8;
+        value /= 10;
+        if value == 0 {
+            break;
+        }
+    }
+    // SAFETY: `buf[pos..]` contains only ASCII digits `b'0'..=b'9'`.
+    if let Ok(digits) = std::str::from_utf8(&buf[pos..]) {
+        out.push_str(digits);
+    }
+}
+
+/// Append a `Ptg` reference location in A1 notation directly into `out`,
+/// preserving the BIFF relative/absolute flags without intermediate allocations.
 ///
 /// `RgceLoc` stores coordinates even when a reference is marked relative.
 /// `RgceLocRel` stores offsets for the relative portions. The latter is used by
 /// `PtgRefN`/`PtgAreaN`, and by 3-D references in a `NameParsedFormula`.
-fn ref_a1(row: u32, col_packed: u16, context: &Context<'_>, relative_payload: bool) -> String {
+fn push_ref_a1(
+    out: &mut String,
+    row: u32,
+    col_packed: u16,
+    context: &Context<'_>,
+    relative_payload: bool,
+) {
     let col_raw = col_packed & 0x3FFF;
     let col_relative = col_packed & 0x4000 != 0;
     let row_relative = col_packed & 0x8000 != 0;
@@ -172,24 +198,50 @@ fn ref_a1(row: u32, col_packed: u16, context: &Context<'_>, relative_payload: bo
     let max_row = if context.biff12 { 1_048_575 } else { 65_535 };
     let max_col = if context.biff12 { 16_383 } else { 255 };
     if !(0..=max_row).contains(&row) || !(0..=max_col).contains(&col) {
-        return "#REF!".to_string();
+        out.push_str("#REF!");
+        return;
     }
 
-    let mut letters = Vec::new();
+    if !col_relative {
+        out.push('$');
+    }
+    // Column index <= 16_383 fits in at most 3 uppercase ASCII letters (`XFD`).
+    let mut letters = [0u8; 3];
+    let mut pos = letters.len();
     let mut c = col as u32 + 1;
-    while c > 0 {
-        letters.push(b'A' + ((c - 1) % 26) as u8);
+    while c > 0 && pos > 0 {
+        pos -= 1;
+        letters[pos] = b'A' + ((c - 1) % 26) as u8;
         c = (c - 1) / 26;
     }
-    letters.reverse();
-    let col_s = String::from_utf8(letters).unwrap_or_else(|_| "A".into());
-    format!(
-        "{}{}{}{}",
-        if col_relative { "" } else { "$" },
-        col_s,
-        if row_relative { "" } else { "$" },
-        row + 1
-    )
+    if let Ok(col_s) = std::str::from_utf8(&letters[pos..]) {
+        out.push_str(col_s);
+    }
+    if !row_relative {
+        out.push('$');
+    }
+    push_u32(out, (row + 1) as u32);
+}
+
+fn ref_a1(row: u32, col_packed: u16, context: &Context<'_>, relative_payload: bool) -> String {
+    let mut out = String::with_capacity(12);
+    push_ref_a1(&mut out, row, col_packed, context, relative_payload);
+    out
+}
+
+fn area_a1(
+    r0: u32,
+    c0: u16,
+    r1: u32,
+    c1: u16,
+    context: &Context<'_>,
+    relative_payload: bool,
+) -> String {
+    let mut out = String::with_capacity(24);
+    push_ref_a1(&mut out, r0, c0, context, relative_payload);
+    out.push(':');
+    push_ref_a1(&mut out, r1, c1, context, relative_payload);
+    out
 }
 
 fn sign_extend(value: u32, bits: u32) -> i64 {
@@ -213,21 +265,29 @@ fn bounded_name(name: &str) -> &str {
     &name[..end]
 }
 
-fn quote_sheet_name(name: &str) -> String {
+fn push_quoted_sheet_name(out: &mut String, name: &str) {
     let name = bounded_name(name);
     let unquoted = !name.is_empty()
         && name
-            .chars()
-            .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '_' | '.'))
-        && !name.chars().next().is_some_and(|ch| ch.is_ascii_digit());
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.'))
+        && !name.as_bytes()[0].is_ascii_digit();
     if unquoted {
-        name.to_string()
+        out.push_str(name);
     } else {
-        format!("'{}'", name.replace('\'', "''"))
+        out.push('\'');
+        for ch in name.chars() {
+            if ch == '\'' {
+                out.push_str("''");
+            } else {
+                out.push(ch);
+            }
+        }
+        out.push('\'');
     }
 }
 
-fn sheet_prefix(ixti: u16, context: &Context<'_>) -> String {
+fn push_sheet_prefix(out: &mut String, ixti: u16, context: &Context<'_>) {
     let span = context
         .extern_sheets
         .get(usize::from(ixti))
@@ -240,29 +300,36 @@ fn sheet_prefix(ixti: u16, context: &Context<'_>) -> String {
             })
         });
     let Some(span) = span else {
-        return format!("[ixti:{ixti}]!");
+        out.push_str("[ixti:");
+        push_u32(out, u32::from(ixti));
+        out.push_str("]!");
+        return;
     };
     let (Ok(first), Ok(last)) = (
         usize::try_from(span.first_sheet),
         usize::try_from(span.last_sheet),
     ) else {
-        return "#REF!".to_string();
+        out.push_str("#REF!");
+        return;
     };
     let Some(first_name) = context.sheet_names.get(first) else {
-        return format!("[ixti:{ixti}]!");
+        out.push_str("[ixti:");
+        push_u32(out, u32::from(ixti));
+        out.push_str("]!");
+        return;
     };
     let Some(last_name) = context.sheet_names.get(last) else {
-        return format!("[ixti:{ixti}]!");
+        out.push_str("[ixti:");
+        push_u32(out, u32::from(ixti));
+        out.push_str("]!");
+        return;
     };
-    if first == last {
-        format!("{}!", quote_sheet_name(first_name))
-    } else {
-        format!(
-            "{}:{}!",
-            quote_sheet_name(first_name),
-            quote_sheet_name(last_name)
-        )
+    push_quoted_sheet_name(out, first_name);
+    if first != last {
+        out.push(':');
+        push_quoted_sheet_name(out, last_name);
     }
+    out.push('!');
 }
 
 /// Decompile an `rgce` token blob to an infix formula string (without `=`).
@@ -326,7 +393,7 @@ fn decompile_impl(rgce: &[u8], rgb_extra: &[u8], context: &Context<'_>) -> (Stri
         return (String::new(), false, rgce.len().min(MAX_PTG_WORK_BYTES));
     }
 
-    let mut stack: Vec<String> = Vec::new();
+    let mut stack: Vec<String> = Vec::with_capacity(16);
     let mut stack_bytes = 0usize;
     let mut work_bytes = 0usize;
     let mut used_relative_ref = false;
@@ -419,12 +486,10 @@ fn decompile_impl(rgce: &[u8], rgb_extra: &[u8], context: &Context<'_>) -> (Stri
                 if let Some(a) = stack.pop() {
                     let old_len = a.len();
                     stack_bytes = stack_bytes.saturating_sub(old_len);
-                    if !push_item(
-                        &mut stack,
-                        &mut stack_bytes,
-                        &mut work_bytes,
-                        format!("-{a}"),
-                    ) {
+                    let mut item = String::with_capacity(old_len + 1);
+                    item.push('-');
+                    item.push_str(&a);
+                    if !push_item(&mut stack, &mut stack_bytes, &mut work_bytes, item) {
                         return (String::new(), used_relative_ref, work_bytes);
                     }
                 }
@@ -446,12 +511,11 @@ fn decompile_impl(rgce: &[u8], rgb_extra: &[u8], context: &Context<'_>) -> (Stri
                 if let Some(a) = stack.pop() {
                     let old_len = a.len();
                     stack_bytes = stack_bytes.saturating_sub(old_len);
-                    if !push_item(
-                        &mut stack,
-                        &mut stack_bytes,
-                        &mut work_bytes,
-                        format!("({a})"),
-                    ) {
+                    let mut item = String::with_capacity(old_len + 2);
+                    item.push('(');
+                    item.push_str(&a);
+                    item.push(')');
+                    if !push_item(&mut stack, &mut stack_bytes, &mut work_bytes, item) {
                         return (String::new(), used_relative_ref, work_bytes);
                     }
                 }
@@ -521,12 +585,9 @@ fn decompile_impl(rgce: &[u8], rgb_extra: &[u8], context: &Context<'_>) -> (Stri
                 i += 1;
             }
             0x1E => {
-                if !push_item(
-                    &mut stack,
-                    &mut stack_bytes,
-                    &mut work_bytes,
-                    u16le(rgce, i).unwrap_or(0).to_string(),
-                ) {
+                let mut item = String::with_capacity(5);
+                push_u32(&mut item, u32::from(u16le(rgce, i).unwrap_or(0)));
+                if !push_item(&mut stack, &mut stack_bytes, &mut work_bytes, item) {
                     return (String::new(), used_relative_ref, work_bytes);
                 }
                 i += 2;
@@ -595,12 +656,11 @@ fn decompile_impl(rgce: &[u8], rgb_extra: &[u8], context: &Context<'_>) -> (Stri
                         return (joined(&stack), used_relative_ref, work_bytes);
                     };
                     stack_bytes = stack_bytes.saturating_sub(arg.len());
-                    if !push_item(
-                        &mut stack,
-                        &mut stack_bytes,
-                        &mut work_bytes,
-                        format!("SUM({arg})"),
-                    ) {
+                    let mut item = String::with_capacity(arg.len() + 5);
+                    item.push_str("SUM(");
+                    item.push_str(&arg);
+                    item.push(')');
+                    if !push_item(&mut stack, &mut stack_bytes, &mut work_bytes, item) {
                         return (String::new(), used_relative_ref, work_bytes);
                     }
                 }
@@ -708,11 +768,7 @@ fn decompile_impl(rgce: &[u8], rgb_extra: &[u8], context: &Context<'_>) -> (Stri
                     &mut stack,
                     &mut stack_bytes,
                     &mut work_bytes,
-                    format!(
-                        "{}:{}",
-                        ref_a1(r0, c0, context, true),
-                        ref_a1(r1, c1, context, true)
-                    ),
+                    area_a1(r0, c0, r1, c1, context, true),
                 ) {
                     return (String::new(), used_relative_ref, work_bytes);
                 }
@@ -752,11 +808,7 @@ fn decompile_impl(rgce: &[u8], rgb_extra: &[u8], context: &Context<'_>) -> (Stri
                     &mut stack,
                     &mut stack_bytes,
                     &mut work_bytes,
-                    format!(
-                        "{}:{}",
-                        ref_a1(r0, c0, context, false),
-                        ref_a1(r1, c1, context, false)
-                    ),
+                    area_a1(r0, c0, r1, c1, context, false),
                 ) {
                     return (String::new(), used_relative_ref, work_bytes);
                 }
@@ -776,16 +828,10 @@ fn decompile_impl(rgce: &[u8], rgb_extra: &[u8], context: &Context<'_>) -> (Stri
                 if context.name_formula {
                     used_relative_ref = true;
                 }
-                if !push_item(
-                    &mut stack,
-                    &mut stack_bytes,
-                    &mut work_bytes,
-                    format!(
-                        "{}{}",
-                        sheet_prefix(ixti, context),
-                        ref_a1(row, col, context, context.name_formula)
-                    ),
-                ) {
+                let mut item = String::with_capacity(24);
+                push_sheet_prefix(&mut item, ixti, context);
+                push_ref_a1(&mut item, row, col, context, context.name_formula);
+                if !push_item(&mut stack, &mut stack_bytes, &mut work_bytes, item) {
                     return (String::new(), used_relative_ref, work_bytes);
                 }
                 i += n;
@@ -801,17 +847,12 @@ fn decompile_impl(rgce: &[u8], rgb_extra: &[u8], context: &Context<'_>) -> (Stri
                 if context.name_formula {
                     used_relative_ref = true;
                 }
-                if !push_item(
-                    &mut stack,
-                    &mut stack_bytes,
-                    &mut work_bytes,
-                    format!(
-                        "{}{}:{}",
-                        sheet_prefix(ixti, context),
-                        ref_a1(r0, c0, context, context.name_formula),
-                        ref_a1(r1, c1, context, context.name_formula)
-                    ),
-                ) {
+                let mut item = String::with_capacity(32);
+                push_sheet_prefix(&mut item, ixti, context);
+                push_ref_a1(&mut item, r0, c0, context, context.name_formula);
+                item.push(':');
+                push_ref_a1(&mut item, r1, c1, context, context.name_formula);
+                if !push_item(&mut stack, &mut stack_bytes, &mut work_bytes, item) {
                     return (String::new(), used_relative_ref, work_bytes);
                 }
                 i += n;
@@ -825,12 +866,10 @@ fn decompile_impl(rgce: &[u8], rgb_extra: &[u8], context: &Context<'_>) -> (Stri
                     return (joined(&stack), used_relative_ref, work_bytes);
                 }
                 i += 2 + bytes;
-                if !push_item(
-                    &mut stack,
-                    &mut stack_bytes,
-                    &mut work_bytes,
-                    format!("{}#REF!", sheet_prefix(ixti, context)),
-                ) {
+                let mut item = String::with_capacity(20);
+                push_sheet_prefix(&mut item, ixti, context);
+                item.push_str("#REF!");
+                if !push_item(&mut stack, &mut stack_bytes, &mut work_bytes, item) {
                     return (String::new(), used_relative_ref, work_bytes);
                 }
             }
@@ -843,12 +882,10 @@ fn decompile_impl(rgce: &[u8], rgb_extra: &[u8], context: &Context<'_>) -> (Stri
                     return (joined(&stack), used_relative_ref, work_bytes);
                 }
                 i += 2 + bytes;
-                if !push_item(
-                    &mut stack,
-                    &mut stack_bytes,
-                    &mut work_bytes,
-                    format!("{}#REF!", sheet_prefix(ixti, context)),
-                ) {
+                let mut item = String::with_capacity(20);
+                push_sheet_prefix(&mut item, ixti, context);
+                item.push_str("#REF!");
+                if !push_item(&mut stack, &mut stack_bytes, &mut work_bytes, item) {
                     return (String::new(), used_relative_ref, work_bytes);
                 }
             }
@@ -867,15 +904,8 @@ fn decompile_impl(rgce: &[u8], rgb_extra: &[u8], context: &Context<'_>) -> (Stri
                 if stack.len() < arity {
                     return (joined(&stack), used_relative_ref, work_bytes);
                 }
-                let args = pop_args(&mut stack, arity);
-                let popped_bytes: usize = args.iter().map(String::len).sum();
-                stack_bytes = stack_bytes.saturating_sub(popped_bytes);
-                if !push_item(
-                    &mut stack,
-                    &mut stack_bytes,
-                    &mut work_bytes,
-                    format!("{}({})", function.name, args.join(",")),
-                ) {
+                let item = build_call(&mut stack, &mut stack_bytes, arity, function.name, None);
+                if !push_item(&mut stack, &mut stack_bytes, &mut work_bytes, item) {
                     return (String::new(), used_relative_ref, work_bytes);
                 }
             }
@@ -892,15 +922,14 @@ fn decompile_impl(rgce: &[u8], rgb_extra: &[u8], context: &Context<'_>) -> (Stri
                     if stack.len() < cargs {
                         return (joined(&stack), used_relative_ref, work_bytes);
                     }
-                    let args = pop_args(&mut stack, cargs);
-                    let popped_bytes: usize = args.iter().map(String::len).sum();
-                    stack_bytes = stack_bytes.saturating_sub(popped_bytes);
-                    if !push_item(
+                    let item = build_call(
                         &mut stack,
                         &mut stack_bytes,
-                        &mut work_bytes,
-                        format!("_xlfn.CETAB{}({})", raw_id & 0x7FFF, args.join(",")),
-                    ) {
+                        cargs,
+                        "_xlfn.CETAB",
+                        Some(u32::from(raw_id & 0x7FFF)),
+                    );
+                    if !push_item(&mut stack, &mut stack_bytes, &mut work_bytes, item) {
                         return (String::new(), used_relative_ref, work_bytes);
                     }
                     continue;
@@ -912,15 +941,8 @@ fn decompile_impl(rgce: &[u8], rgb_extra: &[u8], context: &Context<'_>) -> (Stri
                 if stack.len() < cargs {
                     return (joined(&stack), used_relative_ref, work_bytes);
                 }
-                let args = pop_args(&mut stack, cargs);
-                let popped_bytes: usize = args.iter().map(String::len).sum();
-                stack_bytes = stack_bytes.saturating_sub(popped_bytes);
-                if !push_item(
-                    &mut stack,
-                    &mut stack_bytes,
-                    &mut work_bytes,
-                    format!("{}({})", function.name, args.join(",")),
-                ) {
+                let item = build_call(&mut stack, &mut stack_bytes, cargs, function.name, None);
+                if !push_item(&mut stack, &mut stack_bytes, &mut work_bytes, item) {
                     return (String::new(), used_relative_ref, work_bytes);
                 }
             }
@@ -1071,10 +1093,34 @@ fn parse_ser_ar_biff12(extra: &[u8], offset: &mut usize) -> Option<String> {
     }
 }
 
-fn pop_args(stack: &mut Vec<String>, n: usize) -> Vec<String> {
-    let mut args: Vec<String> = (0..n).filter_map(|_| stack.pop()).collect();
-    args.reverse();
-    args
+fn build_call(
+    stack: &mut Vec<String>,
+    stack_bytes: &mut usize,
+    arity: usize,
+    prefix: &str,
+    numeric_suffix: Option<u32>,
+) -> String {
+    let start = stack.len() - arity;
+    let args = &stack[start..];
+    let popped_bytes: usize = args.iter().map(String::len).sum();
+    *stack_bytes = stack_bytes.saturating_sub(popped_bytes);
+    let commas = arity.saturating_sub(1);
+    let suffix_cap = if numeric_suffix.is_some() { 5 } else { 0 };
+    let mut out = String::with_capacity(prefix.len() + suffix_cap + 2 + popped_bytes + commas);
+    out.push_str(prefix);
+    if let Some(num) = numeric_suffix {
+        push_u32(&mut out, num);
+    }
+    out.push('(');
+    for (idx, arg) in args.iter().enumerate() {
+        if idx > 0 {
+            out.push(',');
+        }
+        out.push_str(arg);
+    }
+    out.push(')');
+    stack.truncate(start);
+    out
 }
 
 fn joined(stack: &[String]) -> String {

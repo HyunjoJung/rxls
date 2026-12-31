@@ -2198,6 +2198,7 @@ fn late_formula_definition_growth_is_charged_and_atomic() {
             value,
             text: crate::model::CellText::Explicit("cached".to_string()),
             style_idx: None,
+            direct_overlay_idx: None,
             xlsx_font_size_pt: None,
             hyperlink: None,
         }

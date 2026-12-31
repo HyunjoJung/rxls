@@ -12,7 +12,8 @@ use super::{
 use crate::format::Formats;
 use crate::model::{
     Cell, CellEntry, CellStyle, CellText, Color, DataValidation, DvKind, DvOp, HeaderFooterKind,
-    ImportedAxisMeasure, PageSetup, PrintLossKind, PrintMetadata, PrintPageOrder, Sheet,
+    ImportedAxisMeasure, LazyBlankStyles, LazyRowStyles, PageSetup, PrintLossKind, PrintMetadata,
+    PrintPageOrder, Sheet,
 };
 use crate::{error_code, rk_to_f64, MAX_TEXT_BYTES};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -1186,14 +1187,13 @@ pub(super) fn decode_cell_indexed(
             if let (Some(&v), Some(&is_err)) = (data.get(6), data.get(7)) {
                 if is_err == 0 {
                     let b = v != 0;
-                    let text = if b { "TRUE" } else { "FALSE" }.to_string();
                     push_cell_interned(
                         cells,
                         style_sink,
                         row,
                         col,
                         Cell::Bool(b),
-                        text,
+                        CellText::SameAsValue,
                         ixfe,
                         styles,
                         style_budget,
@@ -1206,8 +1206,8 @@ pub(super) fn decode_cell_indexed(
                         style_sink,
                         row,
                         col,
-                        Cell::Error(code.clone()),
-                        code,
+                        Cell::Error(code),
+                        CellText::SameAsValue,
                         ixfe,
                         styles,
                         style_budget,
@@ -1247,14 +1247,13 @@ pub(super) fn decode_cell_indexed(
                         0x00 => *last_formula = Some((sheet_idx, row, col, ixfe, formula)),
                         0x01 => {
                             let b = res[2] != 0;
-                            let text = if b { "TRUE" } else { "FALSE" }.to_string();
                             push_cell_interned(
                                 cells,
                                 style_sink,
                                 row,
                                 col,
                                 wrap_formula(&formula, Cell::Bool(b)),
-                                text,
+                                CellText::SameAsValue,
                                 ixfe,
                                 styles,
                                 style_budget,
@@ -1263,14 +1262,14 @@ pub(super) fn decode_cell_indexed(
                         }
                         0x02 => {
                             let code = error_code(res[2]).to_string();
-                            let cell = wrap_formula(&formula, Cell::Error(code.clone()));
+                            let cell = wrap_formula(&formula, Cell::Error(code));
                             push_cell_interned(
                                 cells,
                                 style_sink,
                                 row,
                                 col,
                                 cell,
-                                code,
+                                CellText::SameAsValue,
                                 ixfe,
                                 styles,
                                 style_budget,
@@ -1292,7 +1291,7 @@ pub(super) fn decode_cell_indexed(
                                         formula: fs,
                                         cached: Box::new(Cell::Text(String::new())),
                                     },
-                                    String::new(),
+                                    CellText::SameAsValue,
                                     ixfe,
                                     styles,
                                     style_budget,
@@ -1305,12 +1304,12 @@ pub(super) fn decode_cell_indexed(
                     let f = f64::from_le_bytes(res.try_into().unwrap_or([0; 8]));
                     match formula {
                         Some(fs) => {
-                            let cached = if formats.is_datetime(ixfe) {
+                            let (is_datetime, text) = formats.render_cell_number(f, ixfe);
+                            let cached = if is_datetime {
                                 Cell::Date(f)
                             } else {
                                 Cell::Number(f)
                             };
-                            let text = formats.render(f, ixfe);
                             let cell = Cell::Formula {
                                 formula: fs,
                                 cached: Box::new(cached),
@@ -1366,7 +1365,8 @@ fn wrap_formula(formula: &Option<String>, cached: Cell) -> Cell {
 pub(super) fn retain_blank_cell_styles(
     typ: u16,
     data: &[u8],
-    blank_styles: &mut BTreeMap<(u32, u16), CellStyle>,
+    lazy_blank_styles: &mut Option<Box<LazyBlankStyles>>,
+    blank_style_remap: &mut Vec<Option<u32>>,
     styles: &XlsStyles,
     style_budget: &mut usize,
 ) {
@@ -1374,11 +1374,38 @@ pub(super) fn retain_blank_cell_styles(
         return;
     };
     let row = u32::from(row);
+    let mut push_blank = |col: u16, ixfe: u16| -> bool {
+        let Some((style, cost)) = styles.xf_style_and_cost(ixfe) else {
+            return true;
+        };
+        if cost > *style_budget {
+            *style_budget = 0;
+            return false;
+        }
+        *style_budget -= cost;
+        let lazy = lazy_blank_styles.get_or_insert_with(|| Box::new(LazyBlankStyles::default()));
+        let idx = usize::from(ixfe);
+        if idx >= blank_style_remap.len() {
+            blank_style_remap.resize(idx + 1, None);
+        }
+        let interned = match blank_style_remap[idx] {
+            Some(slot) => slot,
+            None => {
+                let Ok(slot) = u32::try_from(lazy.styles.len()) else {
+                    return true;
+                };
+                lazy.styles.push(style.clone());
+                blank_style_remap[idx] = Some(slot);
+                slot
+            }
+        };
+        lazy.push_run(row, col, interned);
+        true
+    };
     match typ {
         BLANK => {
-            if let Some(style) = u16le(data, 4).and_then(|ixfe| styles.clone_xf(ixfe, style_budget))
-            {
-                blank_styles.insert((row, first_col), style);
+            if let Some(ixfe) = u16le(data, 4) {
+                let _ = push_blank(first_col, ixfe);
             }
         }
         MULBLANK => {
@@ -1396,8 +1423,8 @@ pub(super) fn retain_blank_cell_styles(
                 let Some(ixfe) = u16le(data, 4 + offset * 2) else {
                     break;
                 };
-                if let Some(style) = styles.clone_xf(ixfe, style_budget) {
-                    blank_styles.insert((row, first_col + offset as u16), style);
+                if !push_blank(first_col + offset as u16, ixfe) {
+                    break;
                 }
             }
         }
@@ -1479,7 +1506,7 @@ pub(super) fn decode_string_cell(
                             // Preserve formula identity: a string-result formula
                             // becomes `Cell::Formula { cached: Text }`, not bare text.
                             Some(fstr) => {
-                                let display = formats.render_text(&s, ixfe);
+                                let display = formats.render_cell_text(&s, ixfe);
                                 let cell = Cell::Formula {
                                     formula: fstr,
                                     cached: Box::new(Cell::Text(s)),
@@ -1691,6 +1718,7 @@ pub(super) fn parse_pane_freeze(data: &[u8]) -> Option<(u32, u16)> {
 pub(super) fn apply_row_outline(
     data: &[u8],
     sheet: &mut Sheet,
+    row_style_remap: &mut Vec<Option<u32>>,
     explicit_visible_rows: &mut BTreeSet<u32>,
     styles: &XlsStyles,
     style_budget: &mut usize,
@@ -1735,8 +1763,29 @@ pub(super) fn apply_row_outline(
     // `fGhostDirty` signals that the 12-bit row XF index is meaningful.
     if options & 0x80 != 0 {
         let ixfe = ((options >> 16) & 0x0FFF) as u16;
-        if let Some(style) = styles.clone_xf(ixfe, style_budget) {
-            sheet.row_formats.insert(row, style);
+        if let Some((style, cost)) = styles.xf_style_and_cost(ixfe) {
+            if cost > *style_budget {
+                *style_budget = 0;
+            } else {
+                *style_budget -= cost;
+                let lazy = sheet
+                    .lazy_row_styles
+                    .get_or_insert_with(|| Box::new(LazyRowStyles::default()));
+                let idx = usize::from(ixfe);
+                if idx >= row_style_remap.len() {
+                    row_style_remap.resize(idx + 1, None);
+                }
+                let interned = match row_style_remap[idx] {
+                    Some(slot) => Some(slot),
+                    None => u32::try_from(lazy.styles.len()).ok().inspect(|&slot| {
+                        lazy.styles.push(style.clone());
+                        row_style_remap[idx] = Some(slot);
+                    }),
+                };
+                if let Some(slot) = interned {
+                    lazy.entries.push((row, slot));
+                }
+            }
         }
     }
 }
@@ -1944,7 +1993,7 @@ fn push_text(
     style_budget: &mut usize,
     budget: &mut usize,
 ) {
-    let text = formats.render_text(&s, ixfe);
+    let text = formats.render_cell_text(&s, ixfe);
     push_cell_interned(
         cells,
         style_sink,
@@ -1972,8 +2021,8 @@ fn push_number(
     style_budget: &mut usize,
     budget: &mut usize,
 ) {
-    let text = formats.render(value, ixfe);
-    let cell = if formats.is_datetime(ixfe) {
+    let (is_datetime, text) = formats.render_cell_number(value, ixfe);
+    let cell = if is_datetime {
         Cell::Date(value)
     } else {
         Cell::Number(value)
@@ -2017,7 +2066,7 @@ pub(super) fn push_cell(
         row,
         col,
         value,
-        text,
+        CellText::Explicit(text),
         ixfe,
         styles,
         style_budget,
@@ -2032,7 +2081,7 @@ fn push_cell_interned(
     row: u32,
     col: u16,
     value: Cell,
-    text: String,
+    text: CellText,
     ixfe: u16,
     styles: &XlsStyles,
     style_budget: &mut usize,
@@ -2049,7 +2098,7 @@ fn push_cell_interned(
     // LABELSST can clone one pooled string into many cells, and a fourth number-
     // format section can hide every clone; charging only rendered bytes would
     // therefore turn a small SST into unbounded retained heap growth.
-    let cost = retained_cell_cost(&value, &text);
+    let cost = retained_cell_text_cost(&value, &text);
     if cost > *budget {
         *budget = 0;
         return;
@@ -2060,13 +2109,21 @@ fn push_cell_interned(
         row,
         col,
         value,
-        text: CellText::Explicit(text),
+        text,
         style_idx,
+        direct_overlay_idx: None,
         xlsx_font_size_pt: None,
         hyperlink: None,
     });
 }
 
+fn retained_cell_text_cost(value: &Cell, text: &CellText) -> usize {
+    std::mem::size_of::<CellEntry>()
+        .saturating_add(text.explicit_capacity())
+        .saturating_add(retained_cell_value_heap_bytes(value))
+}
+
+#[cfg(test)]
 pub(super) fn retained_cell_cost(value: &Cell, text: &String) -> usize {
     std::mem::size_of::<CellEntry>()
         .saturating_add(text.capacity())

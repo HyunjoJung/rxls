@@ -2802,6 +2802,7 @@ fn finish_cell(
                 value: value.clone(),
                 text: CellText::Explicit(display),
                 style_idx,
+                direct_overlay_idx: None,
                 xlsx_font_size_pt: None,
                 hyperlink: None,
             });

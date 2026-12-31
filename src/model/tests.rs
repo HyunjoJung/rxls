@@ -429,6 +429,7 @@ fn compact_display_index_bounds_large_sparse_range_and_point_queries() {
             value: Cell::Number(f64::from(row)),
             text: crate::model::CellText::Explicit(row.to_string()),
             style_idx: None,
+            direct_overlay_idx: None,
             xlsx_font_size_pt: None,
             hyperlink: None,
         });
@@ -653,6 +654,7 @@ fn xlsx_cell_font_provenance_does_not_cross_inherited_font_layers() {
             value: Cell::Text("value".to_string()),
             text: crate::model::CellText::SameAsValue,
             style_idx,
+            direct_overlay_idx: None,
             xlsx_font_size_pt: Some(14),
             hyperlink: None,
         });
@@ -948,6 +950,7 @@ fn cell_entry_layout_is_compact_and_lazy_number_text_defers_allocation() {
         value: Cell::Text("hello".to_string()),
         text: super::CellText::SameAsValue,
         style_idx: None,
+        direct_overlay_idx: None,
         xlsx_font_size_pt: None,
         hyperlink: None,
     });
@@ -957,6 +960,7 @@ fn cell_entry_layout_is_compact_and_lazy_number_text_defers_allocation() {
         value: Cell::Number(42.0),
         text: super::CellText::LazyNumber,
         style_idx: None,
+        direct_overlay_idx: None,
         xlsx_font_size_pt: None,
         hyperlink: None,
     });
@@ -966,6 +970,7 @@ fn cell_entry_layout_is_compact_and_lazy_number_text_defers_allocation() {
         value: Cell::Bool(true),
         text: super::CellText::SameAsValue,
         style_idx: None,
+        direct_overlay_idx: None,
         xlsx_font_size_pt: None,
         hyperlink: None,
     });
@@ -975,6 +980,7 @@ fn cell_entry_layout_is_compact_and_lazy_number_text_defers_allocation() {
         value: Cell::Number(1.23456789e-5),
         text: super::CellText::LazyNumber,
         style_idx: None,
+        direct_overlay_idx: None,
         xlsx_font_size_pt: None,
         hyperlink: None,
     });
@@ -1012,6 +1018,7 @@ fn write_blank_styled_invalidates_lazy_formatted_texts_for_shifted_cells() {
             value: Cell::Number(val),
             text: CellText::LazyNumber,
             style_idx: None,
+            direct_overlay_idx: None,
             xlsx_font_size_pt: None,
             hyperlink: None,
         });

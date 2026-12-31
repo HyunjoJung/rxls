@@ -4,10 +4,14 @@ use std::io::{Cursor, Read};
 
 use crate::error::{Error, Result};
 
+const MAX_PROP_STREAM_BYTES: u64 = 4 << 20;
+
 #[derive(Debug)]
 pub(crate) struct WorkbookStream {
     pub(crate) bytes: Vec<u8>,
     pub(crate) container_mode: crate::ContainerParseMode,
+    pub(crate) summary_info: Option<Vec<u8>>,
+    pub(crate) doc_summary_info: Option<Vec<u8>>,
 }
 
 /// `.xls` magic — OLE2/CFB compound file header.
@@ -40,10 +44,27 @@ pub(crate) fn read_workbook_stream(bytes: &[u8]) -> Result<WorkbookStream> {
             for name in ["/Workbook", "/Book"] {
                 if cfb.exists(name) && cfb.is_stream(name) {
                     return match read_whole_stream(&mut cfb, name) {
-                        Ok(bytes) => Ok(WorkbookStream {
-                            bytes,
-                            container_mode: crate::ContainerParseMode::Primary,
-                        }),
+                        Ok(stream_bytes) => {
+                            let summary_info = read_optional_stream_from_cfb(
+                                &mut cfb,
+                                &["/\u{0005}SummaryInformation", "\u{0005}SummaryInformation"],
+                                MAX_PROP_STREAM_BYTES,
+                            );
+                            let doc_summary_info = read_optional_stream_from_cfb(
+                                &mut cfb,
+                                &[
+                                    "/\u{0005}DocumentSummaryInformation",
+                                    "\u{0005}DocumentSummaryInformation",
+                                ],
+                                MAX_PROP_STREAM_BYTES,
+                            );
+                            Ok(WorkbookStream {
+                                bytes: stream_bytes,
+                                container_mode: crate::ContainerParseMode::Primary,
+                                summary_info,
+                                doc_summary_info,
+                            })
+                        }
                         Err(error) if is_strictly_valid(bytes) => Err(error.into()),
                         Err(_) => read_damaged_container(bytes),
                     };
@@ -82,6 +103,8 @@ fn read_damaged_container(bytes: &[u8]) -> Result<WorkbookStream> {
         tolerant::DamagedRead::Workbook(bytes) => Ok(WorkbookStream {
             bytes,
             container_mode: crate::ContainerParseMode::TolerantCfbDirectoryWalk,
+            summary_info: None,
+            doc_summary_info: None,
         }),
         tolerant::DamagedRead::Invalid => Err(Error::InvalidCfb("not a valid .xls compound file")),
     }
@@ -110,38 +133,28 @@ fn read_whole_stream<R: Read + std::io::Seek>(
     Ok(buf)
 }
 
-/// Read bounded optional root-level OLE metadata streams in a single CFB open.
-/// Advisory property streams larger than `max_bytes` are skipped.
-pub(crate) fn read_optional_streams(
-    bytes: &[u8],
-    name_sets: &[&[&str]],
+/// Read one bounded optional root-level OLE metadata stream from an already-open
+/// CFB container. Advisory property streams larger than `max_bytes` are skipped.
+fn read_optional_stream_from_cfb<R: Read + std::io::Seek>(
+    cfb: &mut cfb::CompoundFile<R>,
+    names: &[&str],
     max_bytes: u64,
-) -> Vec<Option<Vec<u8>>> {
-    let mut results = vec![None; name_sets.len()];
-    if !is_ole2(bytes) {
-        return results;
-    }
-    let Ok(mut cfb) = cfb::CompoundFile::open(Cursor::new(bytes)) else {
-        return results;
-    };
-    for (slot, names) in results.iter_mut().zip(name_sets) {
-        for name in *names {
-            if cfb.exists(name) && cfb.is_stream(name) {
-                if let Ok(stream) = cfb.open_stream(name) {
-                    if stream.len() <= max_bytes {
-                        let mut buf = Vec::new();
-                        if stream.take(max_bytes + 1).read_to_end(&mut buf).is_ok()
-                            && buf.len() as u64 <= max_bytes
-                        {
-                            *slot = Some(buf);
-                            break;
-                        }
+) -> Option<Vec<u8>> {
+    for name in names {
+        if cfb.exists(name) && cfb.is_stream(name) {
+            if let Ok(stream) = cfb.open_stream(name) {
+                if stream.len() <= max_bytes {
+                    let mut buf = Vec::new();
+                    if stream.take(max_bytes + 1).read_to_end(&mut buf).is_ok()
+                        && buf.len() as u64 <= max_bytes
+                    {
+                        return Some(buf);
                     }
                 }
             }
         }
     }
-    results
+    None
 }
 
 /// A minimal, panic-free OLE2/CFB reader used only as a fallback for containers
