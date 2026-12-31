@@ -3422,3 +3422,109 @@ fn parses_date1904_flag() {
     let off = rec(BRT_WB_PROP, &[0x00, 0, 0, 0]);
     assert!(!parse_workbook(&off, &[]).1, "bit 0 clear => 1900");
 }
+
+fn beta2_bundle_sh(name: &str, rid: Option<&str>, hs_state: u32, tab_id: u32) -> Vec<u8> {
+    let mut payload = hs_state.to_le_bytes().to_vec();
+    payload.extend_from_slice(&0u32.to_le_bytes()); // Extra 4-byte Excel 2007 Beta 2 header field.
+    payload.extend_from_slice(&tab_id.to_le_bytes());
+    match rid {
+        Some(rid) => payload.extend_from_slice(&wstr(rid)),
+        None => payload.extend_from_slice(&null_wstr()),
+    }
+    payload.extend_from_slice(&wstr(name));
+    rec(BRT_BUNDLE_SH, &payload)
+}
+
+#[test]
+fn reads_excel_2007_beta2_xlsb_dom_and_streaming() {
+    let mut wb_bin = beta2_bundle_sh("Sheet1", Some("rId1"), 0, 1);
+    wb_bin.extend_from_slice(&beta2_bundle_sh("Sheet2", Some("rId2"), 1, 2));
+
+    let mut sst = vec![0u8]; // BrtSSTItem flags = plain
+    sst.extend_from_slice(&wstr(
+        "This is an example spreadsheet created with Microsoft Excel 2007 Beta 2.",
+    ));
+    let sst_bin = rec(BRT_SST_ITEM, &sst);
+
+    let mut sheet1 = rec(BRT_ROW_HDR, &0u32.to_le_bytes());
+    let mut cell = 0u32.to_le_bytes().to_vec(); // col 0
+    cell.extend_from_slice(&0u32.to_le_bytes()); // style 0
+    cell.extend_from_slice(&0u32.to_le_bytes()); // isst 0
+    sheet1.extend_from_slice(&rec(BRT_CELL_ISST, &cell));
+
+    let rels = r#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+        <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.bin"/>
+        <Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet2.bin"/>
+    </Relationships>"#;
+
+    let mut zw = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+    let opt = SimpleFileOptions::default();
+    for (name, body) in [
+        ("xl/workbook.bin", wb_bin.as_slice()),
+        ("xl/_rels/workbook.bin.rels", rels.as_bytes()),
+        ("xl/sharedStrings.bin", sst_bin.as_slice()),
+        ("xl/worksheets/sheet1.bin", sheet1.as_slice()),
+        ("xl/worksheets/sheet2.bin", [].as_slice()),
+    ] {
+        zw.start_file(name, opt).unwrap();
+        zw.write_all(body).unwrap();
+    }
+    let bytes = zw.finish().unwrap().into_inner();
+
+    let wb = Workbook::open(&bytes).unwrap();
+    assert_eq!(wb.sheet_names(), vec!["Sheet1", "Sheet2"]);
+    assert!(!wb.sheets[0].is_hidden());
+    assert!(wb.sheets[1].is_hidden());
+    assert_eq!(
+        wb.sheets[0].formatted(0, 0),
+        Some("This is an example spreadsheet created with Microsoft Excel 2007 Beta 2.")
+    );
+    assert!(wb
+        .text()
+        .contains("This is an example spreadsheet created with Microsoft Excel 2007 Beta 2."));
+
+    let mut reader = crate::WorkbookReader::open(std::io::Cursor::new(&bytes)).unwrap();
+    assert_eq!(reader.sheet_names(), vec!["Sheet1", "Sheet2"]);
+    assert_eq!(reader.sheet_metadata()[1].visible, SheetVisible::Hidden);
+    let cells: Vec<_> = reader
+        .worksheet_cells_at(0)
+        .unwrap()
+        .map(|cell| cell.unwrap().into_cell())
+        .collect();
+    assert_eq!(
+        cells,
+        vec![crate::Cell::Text(
+            "This is an example spreadsheet created with Microsoft Excel 2007 Beta 2.".to_string()
+        )]
+    );
+}
+
+#[test]
+fn beta2_xlsb_still_enforces_sheet_limit_and_duplicate_part_rejection() {
+    let mut wb_bin = beta2_bundle_sh("Sheet1", Some("rId1"), 0, 1);
+    wb_bin.extend_from_slice(&beta2_bundle_sh("Sheet2", Some("rId2"), 0, 2));
+    let dup_rels = r#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+        <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.bin"/>
+        <Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.bin"/>
+    </Relationships>"#;
+    let mut zw = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+    let opt = SimpleFileOptions::default();
+    for (name, body) in [
+        ("xl/workbook.bin", wb_bin.as_slice()),
+        ("xl/_rels/workbook.bin.rels", dup_rels.as_bytes()),
+        ("xl/worksheets/sheet1.bin", [].as_slice()),
+    ] {
+        zw.start_file(name, opt).unwrap();
+        zw.write_all(body).unwrap();
+    }
+    let dup_bytes = zw.finish().unwrap().into_inner();
+    assert!(Workbook::open(&dup_bytes).is_err());
+    assert!(crate::WorkbookReader::open(std::io::Cursor::new(&dup_bytes)).is_err());
+
+    let limited = crate::OpenOptions::default().max_sheets(1);
+    assert!(Workbook::open_with_options(&dup_bytes, &limited).is_err());
+    assert!(
+        crate::WorkbookReader::open_with_options(std::io::Cursor::new(&dup_bytes), &limited)
+            .is_err()
+    );
+}
