@@ -71,10 +71,10 @@ class WorkflowPolicyTests(unittest.TestCase):
                     1,
                 ),
                 "baseline": original.replace(
-                    "--baseline-version 0.2.2", "--baseline-version 0.2.1", 1
+                    "--baseline-version 0.3.0", "--baseline-version 0.2.2", 1
                 ),
                 "release_type": original.replace(
-                    "--release-type minor", "--release-type patch", 1
+                    "--release-type patch", "--release-type minor", 1
                 ),
                 "feature_mode": original.replace(
                     "--only-explicit-features", "--all-features", 1
