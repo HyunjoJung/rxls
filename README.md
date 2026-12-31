@@ -42,7 +42,7 @@ and the [roadmap](ROADMAP.md) for project direction and focused contribution pri
 
 | Format | Read | Create | Preserve and edit | Public visible-value check |
 |---|:---:|:---:|:---:|---|
-| `.xls` (BIFF8/5/7) | Yes | No | No | 414/414 vs `xlrd` |
+| `.xls` (BIFF2–8) | Yes | No | No | 416/416 vs `xlrd` |
 | `.xlsx` | Yes | Styled XLSX | Yes | 387/387 vs `openpyxl` |
 | `.xlsm` | Yes | No | Yes, including retained VBA | Included in the OOXML result |
 | `.xlsb` | Yes | No | No | 18/18 vs `pyxlsb` |
@@ -173,9 +173,9 @@ unsafe structural dependencies. See the complete
 ## Validation
 
 <!-- public-corpus-summary:en:start -->
-**Public corpus (2026-08-22):** 916 files, 868 opened, 48 expected rejections,
+**Public corpus (2026-08-22):** 916 files, 870 opened, 46 expected rejections,
 0 unexpected failures, and 0 unexpected accepts. Visible-value checks reached
-100.000% mean parity or recall across 414 comparable `.xls`, 387
+100.000% mean parity or recall across 416 comparable `.xls`, 387
 `.xlsx`/`.xlsm`, 18 `.xlsb`, and 14 `.ods` files.
 <!-- public-corpus-summary:en:end -->
 

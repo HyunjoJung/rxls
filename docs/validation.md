@@ -13,20 +13,20 @@ benchmarks.
 **Current public-corpus gate (2026-08-22).** The pinned fetch recipe selects 916
 files from Apache POI and calamine at immutable upstream commits: 448 `.xls`,
 413 `.xlsx`, 18 `.xlsm`, 21 `.xlsb`, and 16 `.ods`. `rxls corpus-report` opens
-868; the remaining 48 are explicit expected rejections for encrypted input,
+870; the remaining 46 are explicit expected rejections for encrypted input,
 unsupported legacy BIFF, malformed containers, structurally invalid BIFF streams, or malformed OOXML package relationships.
 The report records 0 unexpected failures and 0 unexpected accepts. Public visible-value checks report:
 
 | Format | Comparable files | Result |
 |---|---:|---:|
-| `.xls` vs `xlrd` | 414 | 100.000% mean parity; 414/414 at least 99% |
+| `.xls` vs `xlrd` | 416 | 100.000% mean parity; 416/416 at least 99% |
 | `.xlsx`/`.xlsm` vs `openpyxl` | 387 | 100.000% mean parity; 387/387 at least 99% |
 | `.xlsb` vs `pyxlsb` plus committed residual oracles | 18 | 100.000% mean parity |
 | `.ods` vs bounded ODF XML visible-text oracle | 14 | 100.000% mean recall |
 <!-- public-corpus-baseline:end -->
 
 The corpus manifest records 916 eligible files: 448 XLS, 413 XLSX, 18 XLSM, 21
-XLSB, and 16 ODS. Of the 48 expected rejections, each exact path and rejection
+XLSB, and 16 ODS. Of the 46 expected rejections, each exact path and rejection
 class is checked in. The gate fails on an unexpected failure, an unexpected
 accept, a changed count, or parity below the recorded baseline.
 

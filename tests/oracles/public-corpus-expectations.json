@@ -275,20 +275,6 @@
       "source": "apache-poi"
     },
     {
-      "decision": "unsupported_legacy_biff",
-      "evidence": "parser_or_support_classification",
-      "kind": "legacy_biff",
-      "path": "test-data/spreadsheet/testEXCEL_3.xls",
-      "source": "apache-poi"
-    },
-    {
-      "decision": "unsupported_legacy_biff",
-      "evidence": "parser_or_support_classification",
-      "kind": "legacy_biff",
-      "path": "test-data/spreadsheet/testEXCEL_4.xls",
-      "source": "apache-poi"
-    },
-    {
       "decision": "excluded_malformed_workbook",
       "evidence": "ooxml_package_relationships_invalid",
       "kind": "invalid_ooxml_relationships",

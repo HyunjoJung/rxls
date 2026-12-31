@@ -203,7 +203,6 @@ impl WorkbookBudget {
     /// Charge a retained cell against the workbook text budget. Sets
     /// `text_remaining = 0` on exhaustion so `Workbook.text_truncated` reflects
     /// omitted cells.
-    #[cfg(any(feature = "xlsx", feature = "ods"))]
     pub(crate) fn charge_cell(&mut self, cost: usize) -> bool {
         if cost > self.text_remaining {
             self.text_remaining = 0;

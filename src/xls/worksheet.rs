@@ -2117,7 +2117,7 @@ fn push_cell_interned(
     });
 }
 
-fn retained_cell_text_cost(value: &Cell, text: &CellText) -> usize {
+pub(super) fn retained_cell_text_cost(value: &Cell, text: &CellText) -> usize {
     std::mem::size_of::<CellEntry>()
         .saturating_add(text.explicit_capacity())
         .saturating_add(retained_cell_value_heap_bytes(value))

@@ -222,7 +222,6 @@ impl Formats {
     }
 
     /// Record an explicit `(ifmt, code)` pair (used by BIFF2/3/4 `FORMAT` records).
-    #[allow(dead_code)]
     pub(crate) fn insert_custom_format(&mut self, ifmt: u16, code: String) {
         self.compiled_custom
             .insert(ifmt, CompiledCustomFormat::compile(&code));
@@ -230,7 +229,6 @@ impl Formats {
     }
 
     /// Record an explicit `XF` format index directly (used by BIFF2/3/4 `XF` records).
-    #[allow(dead_code)]
     pub(crate) fn push_xf_ifmt(&mut self, ifmt: u16) {
         self.xf_ifmt.push(ifmt);
     }
@@ -266,7 +264,15 @@ impl Formats {
         value: f64,
         ixfe: u16,
     ) -> (bool, crate::model::CellText) {
-        let ifmt = self.ifmt_for(ixfe);
+        self.render_cell_number_by_ifmt(value, self.ifmt_for(ixfe))
+    }
+
+    /// Classify and render a numeric cell value using a direct format index `ifmt`.
+    pub(crate) fn render_cell_number_by_ifmt(
+        &self,
+        value: f64,
+        ifmt: u16,
+    ) -> (bool, crate::model::CellText) {
         if let Some(compiled) = self.compiled_custom.get(&ifmt) {
             if compiled.is_bare_general() && value.to_bits() != (-0.0_f64).to_bits() {
                 return (false, crate::model::CellText::LazyNumber);
@@ -288,7 +294,15 @@ impl Formats {
     /// Apply an explicit fourth text section for a cell XF, borrowing the cell's
     /// own string (`CellText::SameAsValue`) when no text section applies.
     pub(crate) fn render_cell_text(&self, value: &str, ixfe: u16) -> crate::model::CellText {
-        let ifmt = self.ifmt_for(ixfe);
+        self.render_cell_text_by_ifmt(value, self.ifmt_for(ixfe))
+    }
+
+    /// Apply an explicit fourth text section using a direct format index `ifmt`.
+    pub(crate) fn render_cell_text_by_ifmt(
+        &self,
+        value: &str,
+        ifmt: u16,
+    ) -> crate::model::CellText {
         match self
             .compiled_custom
             .get(&ifmt)

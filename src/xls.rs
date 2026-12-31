@@ -8,6 +8,7 @@
 //! metadata, and the codepage/date/format globals — into the [`crate::Workbook`]
 //! model.
 
+mod biff234;
 mod style;
 mod workbook;
 mod worksheet;
@@ -371,7 +372,11 @@ impl Workbook {
 
 pub(crate) fn open_with_options(bytes: &[u8], options: &crate::OpenOptions) -> Result<Workbook> {
     let force_codepage = options.codepage_override();
-    let stream = crate::ole::read_workbook_stream(bytes)?;
+    let stream = match crate::ole::read_workbook_stream(bytes) {
+        Ok(stream) => stream,
+        Err(Error::LegacyBiff) => return biff234::open_with_options(bytes, options),
+        Err(err) => return Err(err),
+    };
     let mut wb = stream.bytes;
     let container_parse_mode = stream.container_mode;
     let summary_info = stream.summary_info;

@@ -8,9 +8,9 @@
         "opened": 15
       },
       ".xls": {
-        "failed": 26,
+        "failed": 24,
         "files": 448,
-        "opened": 422
+        "opened": 424
       },
       ".xlsb": {
         "failed": 2,
@@ -29,10 +29,10 @@
       }
     },
     "eligible_files": 916,
-    "expected_rejections": 48,
-    "failed": 48,
+    "expected_rejections": 46,
+    "failed": 46,
     "manifest_files": 916,
-    "opened": 868,
+    "opened": 870,
     "skipped": 0,
     "unexpected_accepts": 0,
     "unexpected_failures": 0
@@ -52,11 +52,11 @@
       "rxls_extracted": 411
     },
     "xls": {
-      "at_least_99": 414,
-      "comparable": 414,
+      "at_least_99": 416,
+      "comparable": 416,
       "files": 448,
       "mean_percent": 100.0,
-      "rxls_extracted": 422
+      "rxls_extracted": 424
     },
     "xlsb": {
       "comparable": 18,
