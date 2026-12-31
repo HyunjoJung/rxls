@@ -3936,8 +3936,10 @@ fn biff4w_sheet_name_filter_skips_unselected_sheet_before_budget_charge() {
     biff4w.extend_from_slice(&rec(0x0085, &bs2));
     biff4w.extend_from_slice(&rec(EOF, &[]));
 
-    // Sheet 1 ("Heavy"): enough text to easily exceed a 512-byte retained budget.
+    // Sheet 1 ("Heavy"): enough text to easily exceed a 512-byte retained budget,
+    // plus a sheet-level PROTECT record that must not leak into workbook structure protection.
     biff4w.extend_from_slice(&rec(0x0409, &[0x00, 0x00, 0x10, 0x00, 0xD3, 0x10]));
+    biff4w.extend_from_slice(&rec(0x0012, &1u16.to_le_bytes()));
     for row in 0..30u16 {
         let mut lbl = Vec::new();
         lbl.extend_from_slice(&row.to_le_bytes());
@@ -3961,6 +3963,7 @@ fn biff4w_sheet_name_filter_skips_unselected_sheet_before_budget_charge() {
         .sheet_names(["Keep"]);
     let wb = Workbook::open_with_options(&biff4w, &opts).expect("filtered BIFF4W opens");
     assert!(!wb.text_truncated);
+    assert!(!wb.protect_structure);
     assert_eq!(wb.sheets.len(), 1);
     assert_eq!(wb.sheets[0].name, "Keep");
     assert_eq!(

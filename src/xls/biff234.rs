@@ -423,14 +423,14 @@ pub(super) fn open_with_options(bytes: &[u8], options: &crate::OpenOptions) -> R
             }
             PROTECT => {
                 if u16le(data, 0) == Some(1) {
-                    if cur_sheet.is_none() {
+                    if is_workbook_globals && top_count == 1 && depth == 1 {
                         protect_structure = true;
                     } else if let Some(sheet) = cur_sheet.and_then(|idx| sheets.get_mut(idx)) {
                         sheet.protect = true;
                     }
                 }
             }
-            BOUNDSHEET_BIFF4W if is_workbook_globals && cur_sheet.is_none() => {
+            BOUNDSHEET_BIFF4W if is_workbook_globals && top_count == 1 && depth == 1 => {
                 if sheets.len() >= options.sheet_limit() {
                     return Err(Error::Biff("workbook has too many sheets"));
                 }
