@@ -1091,3 +1091,45 @@ fn authoring_style_interning_switches_to_hash_index_and_deduplicates() {
     }
     assert_eq!(sheet.cell_styles.len(), 128);
 }
+
+#[cfg(feature = "xlsx")]
+#[test]
+fn write_blank_styled_on_single_cell_imported_sheet_uses_blank_style() {
+    let mut authored = Workbook::new();
+    let sheet = authored.add_sheet("Single");
+    let initial = CellStyle::new().set_font_color([0x11, 0x22, 0x33]);
+    sheet.write_styled(0, 0, 5.0, &initial);
+    let bytes = authored.to_xlsx();
+
+    let mut wb = Workbook::open(&bytes).expect("reopen single-cell xlsx");
+    let blank_style = CellStyle::new().fill([0xAA, 0xBB, 0xCC]);
+    wb.sheets[0].write_blank_styled(0, 0, &blank_style);
+
+    assert_eq!(wb.sheets[0].cell(0, 0), None);
+    assert_eq!(wb.sheets[0].resolved_cell_style(0, 0), Some(blank_style));
+}
+
+#[cfg(feature = "xlsx")]
+#[test]
+fn writing_one_cell_on_shared_overlay_sheet_does_not_materialize_all_overlays() {
+    let mut authored = Workbook::new();
+    let sheet = authored.add_sheet("SharedOverlay");
+    let shared_style = CellStyle::new().set_font_color([0x44, 0x55, 0x66]);
+    for row in 0..256u32 {
+        sheet.write_styled(row, 0, f64::from(row), &shared_style);
+    }
+    let bytes = authored.to_xlsx();
+
+    let opts = crate::OpenOptions::new().max_style_bytes(4_096);
+    let mut wb = Workbook::open_with_options(&bytes, &opts).expect("open with tight style budget");
+    assert!(wb.sheets[0].direct_cell_formats.is_empty());
+    assert!(!wb.sheets[0].direct_cell_overlay_table.is_empty());
+
+    wb.sheets[0].write(0, 0, 999.0);
+    assert!(
+        wb.sheets[0].direct_cell_formats.is_empty(),
+        "mutating one cell must not expand interned overlays into direct_cell_formats"
+    );
+    assert!(wb.sheets[0].direct_cell_overlay(0, 0).is_none());
+    assert!(wb.sheets[0].direct_cell_overlay(1, 0).is_some());
+}

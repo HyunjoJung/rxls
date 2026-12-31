@@ -153,6 +153,7 @@ pub(super) struct DisplayCellIndexEntry {
 pub(crate) struct DisplayCellIndex {
     pub(super) cells: Vec<DisplayCellIndexEntry>,
     pub(super) read_hyperlinks: Vec<DisplayCellIndexEntry>,
+    pub(super) has_direct_overlay: bool,
 }
 
 impl DisplayCellIndex {
@@ -1374,9 +1375,15 @@ impl Sheet {
                     source_index,
                 });
             }
+            let cells = DisplayCellIndex::compact_last_by_coordinate(cells);
+            let has_direct_overlay = !self.direct_cell_overlay_table.is_empty()
+                && cells
+                    .iter()
+                    .any(|entry| self.cells[entry.source_index].direct_overlay_idx.is_some());
             DisplayCellIndex {
-                cells: DisplayCellIndex::compact_last_by_coordinate(cells),
+                cells,
                 read_hyperlinks: DisplayCellIndex::compact_last_by_coordinate(read_hyperlinks),
+                has_direct_overlay,
             }
         })
     }
@@ -1520,7 +1527,9 @@ impl Sheet {
     }
 
     fn has_direct_cell_overlays(&self) -> bool {
-        !self.direct_cell_formats.is_empty() || !self.direct_cell_overlay_table.is_empty()
+        !self.direct_cell_formats.is_empty()
+            || (!self.direct_cell_overlay_table.is_empty()
+                && self.display_cell_index().has_direct_overlay)
     }
 
     fn row_style_at(&self, row: u32) -> Option<&CellStyle> {
@@ -1545,23 +1554,6 @@ impl Sheet {
                 .as_deref()
                 .and_then(|lazy| lazy.get(row, col))
         })
-    }
-
-    fn materialize_direct_cell_overlays(&mut self) {
-        if self.direct_cell_overlay_table.is_empty() {
-            return;
-        }
-        let table = std::mem::take(&mut self.direct_cell_overlay_table);
-        for entry in &mut self.cells {
-            if let Some(idx) = entry.direct_overlay_idx.take() {
-                if let Some(overlay) = table.get(idx as usize) {
-                    self.direct_cell_formats
-                        .insert((entry.row, entry.col), overlay.clone());
-                }
-            } else if !self.direct_cell_formats.is_empty() {
-                self.direct_cell_formats.remove(&(entry.row, entry.col));
-            }
-        }
     }
 
     fn materialize_lazy_col_spans(&mut self) {
@@ -2589,6 +2581,9 @@ impl Sheet {
     pub fn write_blank_styled(&mut self, row: u32, col: u16, style: &CellStyle) {
         self.materialize_lazy_blank_styles();
         self.rich.remove(&(row, col));
+        if !self.direct_cell_formats.is_empty() {
+            self.direct_cell_formats.remove(&(row, col));
+        }
         self.invalidate_cell_caches();
         if self.xlsb_cell_font_sizes_pt.len() == self.cells.len() {
             let source_font_sizes = std::mem::take(&mut self.xlsb_cell_font_sizes_pt);
@@ -3013,9 +3008,6 @@ impl Sheet {
             self.materialize_lazy_blank_styles();
         }
         self.blank_styles.remove(&(row, col));
-        if !self.direct_cell_overlay_table.is_empty() {
-            self.materialize_direct_cell_overlays();
-        }
         if !self.direct_cell_formats.is_empty() {
             self.direct_cell_formats.remove(&(row, col));
         }

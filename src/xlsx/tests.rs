@@ -4860,3 +4860,42 @@ fn empty_styled_cells_do_not_intern_styles_and_tight_budget_drops_interned_style
     assert!(tight_parsed.cell_styles.is_empty());
     assert_eq!(tight_parsed.style_limit_losses, 1);
 }
+
+#[test]
+fn unclosed_value_tag_cannot_leak_into_later_worksheet_sections() {
+    let theme = ThemeColors::default();
+    let styles = Styles::default();
+
+    // 1) An unclosed `<v>` inside `<c r="A1"><v>123</c>` fails closed on the
+    //    mismatched end tag without panicking or leaking text into cell values.
+    let malformed = r#"<worksheet><sheetData><row r="1"><c r="A1"><v>123</c></row></sheetData>
+        <dataValidations><dataValidation sqref="B1" type="list"><formula1>"a,b"</formula1></dataValidation></dataValidations>
+        <headerFooter><oddHeader>ReportHeader</oddHeader></headerFooter>
+    </worksheet>"#;
+    let mut budget = crate::MAX_TEXT_BYTES;
+    let parsed_malformed = parse_sheet(malformed, &[], &styles, &theme, false, &mut budget);
+    assert!(parsed_malformed.cells.is_empty());
+    assert!(parsed_malformed.data_validations.is_empty());
+    assert!(parsed_malformed.page_setup.is_none());
+
+    // 2) A stray `<v>` outside any `<c>` cannot capture text or block subsequent
+    //    `<dataValidations>` and `<headerFooter>` elements.
+    let stray = r#"<worksheet><sheetData><row r="1"><c r="A1"><v>42</v></c></row></sheetData>
+        <v>ignored</v>
+        <dataValidations><dataValidation sqref="B1" type="list"><formula1>"a,b"</formula1></dataValidation></dataValidations>
+        <headerFooter><oddHeader>ReportHeader</oddHeader></headerFooter>
+    </worksheet>"#;
+    let mut budget = crate::MAX_TEXT_BYTES;
+    let parsed_stray = parse_sheet(stray, &[], &styles, &theme, false, &mut budget);
+    assert_eq!(parsed_stray.cells.len(), 1);
+    assert_eq!(parsed_stray.cells[0].value, Cell::Number(42.0));
+    assert_eq!(parsed_stray.data_validations.len(), 1);
+    assert_eq!(parsed_stray.data_validations[0].formula1, "\"a,b\"");
+    assert_eq!(
+        parsed_stray
+            .page_setup
+            .as_ref()
+            .and_then(|ps| ps.header.as_deref()),
+        Some("ReportHeader")
+    );
+}

@@ -324,7 +324,6 @@ pub(super) fn parse_sheet_bounded(
     wb_budget: &mut crate::limits::WorkbookBudget,
 ) -> ParsedSheet {
     let mut r = Reader::from_str(xml);
-    r.config_mut().check_end_names = false;
     let mut parsed = ParsedSheet::default();
     parsed.cells.reserve((xml.len() / 48).min(65_536));
     let shared_has_rich = shared.iter().any(|s| !s.runs.is_empty());
@@ -1254,7 +1253,7 @@ pub(super) fn parse_sheet_bounded(
                 }
                 _ => {}
             },
-            Ok(Event::Text(t)) if in_v => {
+            Ok(Event::Text(t)) if in_v && rc.is_some() => {
                 if matches!(ctype, CellType::FormulaString | CellType::InlineString) {
                     if let Some(prev) = val_borrowed.take() {
                         value.push_str(prev);
@@ -1272,8 +1271,8 @@ pub(super) fn parse_sheet_bounded(
                     value.push_str(t.as_ref());
                 }
             }
-            Ok(Event::Text(t)) if in_f => formula.push_str(t.as_ref()),
-            Ok(Event::Text(t)) if in_is_t && !in_rph => {
+            Ok(Event::Text(t)) if in_f && rc.is_some() => formula.push_str(t.as_ref()),
+            Ok(Event::Text(t)) if in_is_t && !in_rph && rc.is_some() => {
                 inline_text_element.push_str(&t.xml10_content());
             }
             Ok(Event::Text(t)) if header_footer_capture.is_some() => {
@@ -1332,14 +1331,14 @@ pub(super) fn parse_sheet_bounded(
                         {
                             formula2.push_str(text);
                         }
-                    } else if in_f {
+                    } else if in_f && rc.is_some() {
                         formula.push_str(text);
-                    } else if in_v {
+                    } else if in_v && rc.is_some() {
                         if let Some(prev) = val_borrowed.take() {
                             value.push_str(prev);
                         }
                         value.push_str(text);
-                    } else if in_is_t && !in_rph {
+                    } else if in_is_t && !in_rph && rc.is_some() {
                         inline_text_element.push_str(text);
                     }
                 });
@@ -1373,7 +1372,7 @@ pub(super) fn parse_sheet_bounded(
                     }
                 }
             }
-            Ok(Event::CData(t)) if in_v => {
+            Ok(Event::CData(t)) if in_v && rc.is_some() => {
                 if let Some(prev) = val_borrowed.take() {
                     value.push_str(prev);
                 }
@@ -1383,7 +1382,7 @@ pub(super) fn parse_sheet_bounded(
                     value.push_str(t.as_ref());
                 }
             }
-            Ok(Event::CData(t)) if in_is_t && !in_rph => {
+            Ok(Event::CData(t)) if in_is_t && !in_rph && rc.is_some() => {
                 inline_text_element.push_str(&t.xml10_content());
             }
             Ok(Event::End(e)) => match local(e.name().as_ref()) {
@@ -1452,9 +1451,16 @@ pub(super) fn parse_sheet_bounded(
                         wb_budget,
                     );
                 }
+                b"row" | b"sheetData" => {
+                    (in_v, in_f, in_is_t, in_rph) = (false, false, false, false);
+                    val_borrowed = None;
+                    rc = None;
+                }
                 b"c" => {
+                    (in_v, in_f, in_is_t, in_rph) = (false, false, false, false);
+                    let raw_borrowed = val_borrowed.take();
                     if let Some((row, col)) = rc.take() {
-                        let raw_val = val_borrowed.unwrap_or(value.as_str());
+                        let raw_val = raw_borrowed.unwrap_or(value.as_str());
                         let cell_value = if ctype == CellType::InlineString && inline_text_seen {
                             std::borrow::Cow::Borrowed(inline_value.as_str())
                         } else if matches!(ctype, CellType::FormulaString | CellType::InlineString)

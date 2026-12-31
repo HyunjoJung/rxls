@@ -307,8 +307,10 @@ pub(crate) fn open_with_options(bytes: &[u8], options: &crate::OpenOptions) -> R
         .map_err(|_| Error::Zip("not a valid .xlsb ZIP container"))?;
     crate::ziputil::validate_compression_with_limit(&mut zip, options.inflated_bytes_limit())?;
 
-    let mut inflate_budget =
-        crate::ziputil::ZipInflateBudget::with_limit(options.inflated_bytes_limit());
+    let mut inflate_budget = crate::ziputil::ZipInflateBudget::with_limit_and_source_len(
+        options.inflated_bytes_limit(),
+        bytes.len() as u64,
+    );
     let mut wb_budget = crate::limits::WorkbookBudget::from_options(options);
 
     let shared = part_with_budget(&mut zip, "xl/sharedStrings.bin", &mut inflate_budget)
