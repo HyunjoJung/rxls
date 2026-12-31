@@ -169,9 +169,9 @@ fn parse_indexed_colors(xml: &str, losses: &mut Vec<StyleLoss>) -> Vec<Color> {
                         }
                     }
                     _ if !in_indexed_colors && name != b"colors" && is_stylesheet_section(name) => {
-                        if r.read_to_end(qname).is_err() {
+                        let Ok(_) = r.read_to_end(qname) else {
                             break;
-                        }
+                        };
                     }
                     _ => {}
                 }

@@ -1014,45 +1014,43 @@ pub(crate) fn open_with_options(bytes: &[u8], options: &crate::OpenOptions) -> R
                     }
                 }
             }
-            LABELSST | NUMBER | RK | MULRK | BOOLERR | FORMULA | FORMULA_ALT => {
+            LABELSST | NUMBER | RK | MULRK | BOOLERR | FORMULA | FORMULA_ALT if depth == 1 => {
                 // Cell records live at the top level of a worksheet
                 // substream (depth 1). Records nested inside an embedded
                 // chart / pivot substream (depth > 1) are skipped so their
                 // payload is never misread as cells (which would inflate the
                 // containing sheet with chart junk).
-                if depth == 1 {
-                    if let Some(si) = cur_sheet.filter(|&si| {
-                        si < sheets.len() && sheet_selected.get(si).copied().unwrap_or(false)
-                    }) {
-                        let sheet = &mut sheets[si];
-                        let mut style_sink = XlsStyleSink {
-                            cell_styles: &mut sheet.cell_styles,
-                            remap: &mut sheet_style_remaps[si],
-                        };
-                        decode_cell_indexed(
-                            typ,
-                            data,
-                            &sst_strings,
-                            si,
-                            &mut sheet.cells,
-                            &mut style_sink,
-                            &mut sheet_formula_indices[si],
-                            &mut last_formula,
-                            &mut formats,
-                            &mut wb_budget.text_remaining,
-                            &mut wb_budget.formula_work_remaining,
-                            &xls_styles,
-                            &mut wb_budget.style_remaining,
-                            &formula_sheet_names,
-                            &extern_sheets,
-                            &external_names,
-                            &formula_names,
-                            ctx,
-                            &formula_definitions,
-                            &mut non_shared_cache,
-                            &mut ptg_scratch,
-                        );
-                    }
+                if let Some(si) = cur_sheet.filter(|&si| {
+                    si < sheets.len() && sheet_selected.get(si).copied().unwrap_or(false)
+                }) {
+                    let sheet = &mut sheets[si];
+                    let mut style_sink = XlsStyleSink {
+                        cell_styles: &mut sheet.cell_styles,
+                        remap: &mut sheet_style_remaps[si],
+                    };
+                    decode_cell_indexed(
+                        typ,
+                        data,
+                        &sst_strings,
+                        si,
+                        &mut sheet.cells,
+                        &mut style_sink,
+                        &mut sheet_formula_indices[si],
+                        &mut last_formula,
+                        &mut formats,
+                        &mut wb_budget.text_remaining,
+                        &mut wb_budget.formula_work_remaining,
+                        &xls_styles,
+                        &mut wb_budget.style_remaining,
+                        &formula_sheet_names,
+                        &extern_sheets,
+                        &external_names,
+                        &formula_names,
+                        ctx,
+                        &formula_definitions,
+                        &mut non_shared_cache,
+                        &mut ptg_scratch,
+                    );
                 }
             }
             _ => {}
