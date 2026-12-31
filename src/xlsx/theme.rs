@@ -3,7 +3,7 @@
 use quick_xml::events::Event;
 use quick_xml::Reader;
 
-use super::{attr, local, theme_markup_is_supported, unique_attr};
+use super::{local, theme_markup_is_supported, unique_attr};
 use crate::Color;
 
 fn parse_chart_rgb(value: &str) -> Option<Color> {
@@ -585,17 +585,88 @@ pub(super) fn color_attr(
     theme: &ThemeColors,
     indexed_colors: &[Color],
 ) -> Option<Color> {
-    attr(e, b"rgb")
-        .as_deref()
-        .and_then(parse_color)
-        .or_else(|| {
-            let idx = attr(e, b"theme").and_then(|s| s.parse::<usize>().ok())?;
-            let tint = attr(e, b"tint").and_then(|s| s.parse::<f64>().ok());
-            theme.color(idx, tint)
-        })
-        .or_else(|| {
-            let idx = attr(e, b"indexed").and_then(|s| s.parse::<usize>().ok())?;
-            let tint = attr(e, b"tint").and_then(|s| s.parse::<f64>().ok());
-            indexed_color(idx, indexed_colors, tint)
-        })
+    let mut rgb: Option<Color> = None;
+    let mut rgb_seen = false;
+    let mut theme_idx: Option<usize> = None;
+    let mut theme_seen = false;
+    let mut indexed_idx: Option<usize> = None;
+    let mut indexed_seen = false;
+    let mut tint: Option<f64> = None;
+    let mut tint_seen = false;
+
+    let mut attrs = e.attributes();
+    attrs.with_checks(false);
+    for a in attrs.flatten() {
+        let key = local(a.key.as_ref());
+        match key {
+            b"rgb" if !rgb_seen => {
+                let raw = a.value.as_ref();
+                let decoded = if raw
+                    .as_bytes()
+                    .iter()
+                    .any(|&b| matches!(b, b'&' | b'\t' | b'\r' | b'\n'))
+                {
+                    crate::xmlattr::decode(&a).map(std::borrow::Cow::Owned)
+                } else {
+                    Some(std::borrow::Cow::Borrowed(raw))
+                };
+                if let Some(v) = decoded {
+                    rgb_seen = true;
+                    rgb = parse_color(&v);
+                }
+            }
+            b"theme" if !theme_seen => {
+                let raw = a.value.as_ref();
+                let decoded = if raw
+                    .as_bytes()
+                    .iter()
+                    .any(|&b| matches!(b, b'&' | b'\t' | b'\r' | b'\n'))
+                {
+                    crate::xmlattr::decode(&a).map(std::borrow::Cow::Owned)
+                } else {
+                    Some(std::borrow::Cow::Borrowed(raw))
+                };
+                if let Some(v) = decoded {
+                    theme_seen = true;
+                    theme_idx = v.parse::<usize>().ok();
+                }
+            }
+            b"indexed" if !indexed_seen => {
+                let raw = a.value.as_ref();
+                let decoded = if raw
+                    .as_bytes()
+                    .iter()
+                    .any(|&b| matches!(b, b'&' | b'\t' | b'\r' | b'\n'))
+                {
+                    crate::xmlattr::decode(&a).map(std::borrow::Cow::Owned)
+                } else {
+                    Some(std::borrow::Cow::Borrowed(raw))
+                };
+                if let Some(v) = decoded {
+                    indexed_seen = true;
+                    indexed_idx = v.parse::<usize>().ok();
+                }
+            }
+            b"tint" if !tint_seen => {
+                let raw = a.value.as_ref();
+                let decoded = if raw
+                    .as_bytes()
+                    .iter()
+                    .any(|&b| matches!(b, b'&' | b'\t' | b'\r' | b'\n'))
+                {
+                    crate::xmlattr::decode(&a).map(std::borrow::Cow::Owned)
+                } else {
+                    Some(std::borrow::Cow::Borrowed(raw))
+                };
+                if let Some(v) = decoded {
+                    tint_seen = true;
+                    tint = v.parse::<f64>().ok();
+                }
+            }
+            _ => {}
+        }
+    }
+
+    rgb.or_else(|| theme_idx.and_then(|idx| theme.color(idx, tint)))
+        .or_else(|| indexed_idx.and_then(|idx| indexed_color(idx, indexed_colors, tint)))
 }

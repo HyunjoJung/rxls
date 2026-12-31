@@ -21,17 +21,111 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 pub(super) type SheetRange = (u32, u16, u32, u16);
 type SheetRanges = Vec<SheetRange>;
 
-#[derive(Clone, Debug)]
 pub(super) struct FormulaDefinition {
     pub(super) anchor: (u32, u16),
     pub(super) range: SheetRange,
     pub(super) rgce: Vec<u8>,
     pub(super) rgb_extra: Vec<u8>,
     pub(super) is_array: bool,
+    pub(super) cached: Option<CachedSharedFormula>,
 }
 
 pub(super) type FormulaDefinitions = HashMap<(usize, u32, u16), FormulaDefinition>;
+pub(super) type NonSharedFormulaCache<'a> = HashMap<&'a [u8], (String, usize)>;
 pub(super) type PendingFormula = (usize, u32, u16, u16, Option<String>);
+
+/// Bounded tracker for explicit BIFF `ROW` visibility overrides.
+///
+/// Stays small for ordinary short sheets and promotes to a fixed 8 KiB bitset
+/// (65,536 BIFF8 rows) once 128 events accumulate so repeated `ROW` records
+/// cannot grow memory linearly.
+#[derive(Debug)]
+pub(super) enum ExplicitVisibleRows {
+    Small(Vec<(u32, bool)>),
+    Bitset(Box<[u64; 1024]>),
+}
+
+impl Default for ExplicitVisibleRows {
+    fn default() -> Self {
+        Self::Small(Vec::new())
+    }
+}
+
+impl ExplicitVisibleRows {
+    pub(super) fn record(&mut self, row: u32, visible: bool) {
+        if row > 65_535 {
+            return;
+        }
+        match self {
+            Self::Small(events) => {
+                if events.last().is_some_and(|&(last_row, _)| last_row == row) {
+                    if let Some(last) = events.last_mut() {
+                        last.1 = visible;
+                    }
+                    return;
+                }
+                if events.len() < 128 {
+                    events.push((row, visible));
+                    return;
+                }
+                let mut bits = Box::new([0u64; 1024]);
+                for &(r, v) in events.iter() {
+                    let idx = (r as usize) >> 6;
+                    let mask = 1u64 << (r & 63);
+                    if v {
+                        bits[idx] |= mask;
+                    } else {
+                        bits[idx] &= !mask;
+                    }
+                }
+                let idx = (row as usize) >> 6;
+                let mask = 1u64 << (row & 63);
+                if visible {
+                    bits[idx] |= mask;
+                } else {
+                    bits[idx] &= !mask;
+                }
+                *self = Self::Bitset(bits);
+            }
+            Self::Bitset(bits) => {
+                let idx = (row as usize) >> 6;
+                let mask = 1u64 << (row & 63);
+                if visible {
+                    bits[idx] |= mask;
+                } else {
+                    bits[idx] &= !mask;
+                }
+            }
+        }
+    }
+
+    fn into_visible_set(self) -> BTreeSet<u32> {
+        let mut explicit_visible_rows = BTreeSet::new();
+        match self {
+            Self::Small(events) => {
+                for (row, visible) in events {
+                    if visible {
+                        explicit_visible_rows.insert(row);
+                    } else {
+                        explicit_visible_rows.remove(&row);
+                    }
+                }
+            }
+            Self::Bitset(bits) => {
+                for (word_idx, &word) in bits.iter().enumerate() {
+                    let mut w = word;
+                    let base = (word_idx as u32) << 6;
+                    while w != 0 {
+                        let bit = w.trailing_zeros();
+                        explicit_visible_rows.insert(base + bit);
+                        w &= w - 1;
+                    }
+                }
+            }
+        }
+        explicit_visible_rows
+    }
+}
 
 /// Sheet-wide BIFF geometry records are retained separately until the workbook
 /// generation is known and record-order-independent precedence can be applied.
@@ -40,7 +134,7 @@ pub(super) struct XlsSheetDefaults {
     def_col_width_256: Option<u32>,
     standard_col_width_256: Option<u32>,
     row_height: Option<BiffDefaultRowHeight>,
-    pub(super) explicit_visible_rows: BTreeSet<u32>,
+    pub(super) explicit_visible_rows: ExplicitVisibleRows,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -97,7 +191,8 @@ impl XlsSheetDefaults {
             .map(|height| ImportedAxisMeasure::Twips(height.twips));
         sheet.biff_application_default_row_height = sheet.is_worksheet && self.row_height.is_none();
         if sheet.is_worksheet && self.row_height.is_some_and(|height| height.hidden) {
-            sheet.default_hidden_row_exceptions = Some(self.explicit_visible_rows);
+            sheet.default_hidden_row_exceptions =
+                Some(self.explicit_visible_rows.into_visible_set());
         }
     }
 }
@@ -751,6 +846,7 @@ pub(super) fn parse_formula_definition(typ: u16, data: &[u8]) -> Option<FormulaD
         rgce,
         rgb_extra: data.get(rgce_end..).unwrap_or_default().to_vec(),
         is_array: typ == ARRAY,
+        cached: None,
     })
 }
 
@@ -776,18 +872,25 @@ pub(super) fn formula_context<'a>(
     }
 }
 
-pub(super) type StaticFormulaCache = HashMap<(usize, u32, u16), String>;
+pub(super) enum CachedSharedFormula {
+    Static(String),
+    Template(crate::ptg::CompiledSharedFormula),
+}
+
+const MAX_NON_SHARED_FORMULA_CACHE: usize = 16_384;
+const MAX_CACHED_NON_SHARED_FORMULA_BYTES: usize = 2_048;
 
 #[allow(clippy::too_many_arguments)]
-fn decompile_formula_source(
-    rgce: &[u8],
+fn decompile_formula_source<'a>(
+    rgce: &'a [u8],
     rgb_extra: &[u8],
     sheet_idx: usize,
     row: u32,
     col: u16,
     ctx: Ctx,
     definitions: &FormulaDefinitions,
-    static_cache: &StaticFormulaCache,
+    non_shared_cache: &mut NonSharedFormulaCache<'a>,
+    ptg_scratch: &mut crate::ptg::PtgScratch,
     formula_work: &mut usize,
     sheet_names: &[String],
     extern_sheets: &[crate::ptg::ExternSheet],
@@ -797,22 +900,42 @@ fn decompile_formula_source(
     if *formula_work == 0 {
         return None;
     }
+    let is_shared_ref;
     let (tokens, extra, base_row, base_col) =
         if let Some((anchor_row, anchor_col)) = crate::ptg::exp_anchor(rgce, rgb_extra, false) {
+            is_shared_ref = true;
             let key = (sheet_idx, anchor_row, anchor_col);
             let definition = definitions.get(&key)?;
             let (row_first, col_first, row_last, col_last) = definition.range;
             if row < row_first || row > row_last || col < col_first || col > col_last {
                 return None;
             }
-            if let Some(cached) = static_cache.get(&key) {
-                let cost = cached.len().max(16);
-                if cost > *formula_work {
-                    *formula_work = 0;
-                    return None;
+            if let Some(cached) = definition.cached.as_ref() {
+                match cached {
+                    CachedSharedFormula::Static(s) => {
+                        let cost = s.len().max(16);
+                        if cost > *formula_work {
+                            *formula_work = 0;
+                            return None;
+                        }
+                        *formula_work -= cost;
+                        return (!s.is_empty()).then(|| s.clone());
+                    }
+                    CachedSharedFormula::Template(template) => {
+                        let formula = template.render(row, col);
+                        let cost = template
+                            .work_bytes()
+                            .max(formula.len())
+                            .max(definition.rgce.len())
+                            .max(16);
+                        if cost > *formula_work {
+                            *formula_work = 0;
+                            return None;
+                        }
+                        *formula_work -= cost;
+                        return (!formula.is_empty()).then_some(formula);
+                    }
                 }
-                *formula_work -= cost;
-                return (!cached.is_empty()).then(|| cached.clone());
             }
             let (base_row, base_col) = if definition.is_array {
                 definition.anchor
@@ -826,6 +949,18 @@ fn decompile_formula_source(
                 base_col,
             )
         } else {
+            is_shared_ref = false;
+            if rgb_extra.is_empty() {
+                if let Some((cached, work_bytes)) = non_shared_cache.get(rgce) {
+                    let cost = (*work_bytes).max(cached.len()).max(rgce.len()).max(16);
+                    if cost > *formula_work {
+                        *formula_work = 0;
+                        return None;
+                    }
+                    *formula_work -= cost;
+                    return (!cached.is_empty()).then(|| cached.clone());
+                }
+            }
             (rgce, rgb_extra, row, col)
         };
     let context = formula_context(
@@ -837,13 +972,23 @@ fn decompile_formula_source(
         external_names,
         defined_names,
     );
-    let (formula, _, work_bytes) = crate::ptg::decompile_parsed_with_meta(tokens, extra, &context);
+    let (formula, used_relative_ref, work_bytes) =
+        crate::ptg::decompile_parsed_with_meta_scratch(tokens, extra, &context, ptg_scratch);
     let cost = work_bytes.max(formula.len()).max(tokens.len()).max(16);
     if cost > *formula_work {
         *formula_work = 0;
         return None;
     }
     *formula_work -= cost;
+    if !is_shared_ref
+        && rgb_extra.is_empty()
+        && !used_relative_ref
+        && !formula.is_empty()
+        && formula.len() <= MAX_CACHED_NON_SHARED_FORMULA_BYTES
+        && non_shared_cache.len() < MAX_NON_SHARED_FORMULA_CACHE
+    {
+        non_shared_cache.insert(rgce, (formula.clone(), work_bytes));
+    }
     (!formula.is_empty()).then_some(formula)
 }
 
@@ -851,7 +996,7 @@ fn decompile_formula_source(
 #[allow(clippy::too_many_arguments)]
 pub(super) fn apply_formula_definition(
     sheet_idx: usize,
-    definition: &FormulaDefinition,
+    definition: &mut FormulaDefinition,
     cells: &mut [CellEntry],
     last_formula: &mut Option<PendingFormula>,
     budget: &mut usize,
@@ -862,13 +1007,13 @@ pub(super) fn apply_formula_definition(
     defined_names: &[String],
 ) {
     let mut formula_work = crate::limits::MAX_WORKBOOK_FORMULA_DECOMPILE_BYTES;
-    let mut static_cache = StaticFormulaCache::new();
+    let mut ptg_scratch = crate::ptg::PtgScratch::default();
     apply_formula_definition_indexed(
         sheet_idx,
         definition,
         cells,
         None,
-        &mut static_cache,
+        &mut ptg_scratch,
         last_formula,
         budget,
         &mut formula_work,
@@ -883,10 +1028,10 @@ pub(super) fn apply_formula_definition(
 #[allow(clippy::too_many_arguments)]
 pub(super) fn apply_formula_definition_indexed(
     sheet_idx: usize,
-    definition: &FormulaDefinition,
+    definition: &mut FormulaDefinition,
     cells: &mut [CellEntry],
     formula_cell_indices: Option<&HashMap<(u32, u16), usize>>,
-    static_cache: &mut StaticFormulaCache,
+    ptg_scratch: &mut crate::ptg::PtgScratch,
     last_formula: &mut Option<PendingFormula>,
     budget: &mut usize,
     formula_work: &mut usize,
@@ -908,8 +1053,22 @@ pub(super) fn apply_formula_definition_indexed(
         external_names,
         defined_names,
     );
-    let (formula, used_relative_ref, work_bytes) =
-        crate::ptg::decompile_parsed_with_meta(&definition.rgce, &definition.rgb_extra, &context);
+    let (formula, used_relative_ref, work_bytes, template) = if definition.is_array {
+        let (f, rel, wb) = crate::ptg::decompile_parsed_with_meta_scratch(
+            &definition.rgce,
+            &definition.rgb_extra,
+            &context,
+            ptg_scratch,
+        );
+        (f, rel, wb, None)
+    } else {
+        crate::ptg::compile_shared_formula_scratch(
+            &definition.rgce,
+            &definition.rgb_extra,
+            &context,
+            ptg_scratch,
+        )
+    };
     let work_cost = work_bytes
         .max(formula.len())
         .max(definition.rgce.len())
@@ -922,11 +1081,10 @@ pub(super) fn apply_formula_definition_indexed(
     if formula.is_empty() {
         return;
     }
-    if (!used_relative_ref || definition.is_array) && static_cache.len() < 65_536 {
-        static_cache.insert(
-            (sheet_idx, definition.anchor.0, definition.anchor.1),
-            formula.clone(),
-        );
+    if !used_relative_ref || definition.is_array {
+        definition.cached = Some(CachedSharedFormula::Static(formula.clone()));
+    } else if let Some(template) = template {
+        definition.cached = Some(CachedSharedFormula::Template(template));
     }
     if let Some((si, row, col, _ixfe, source)) = last_formula.as_mut() {
         if (*si, *row, *col) == (sheet_idx, definition.anchor.0, definition.anchor.1) {
@@ -1026,7 +1184,7 @@ pub(super) fn decode_cell(
     sheet_idx: usize,
     cells: &mut Vec<CellEntry>,
     last_formula: &mut Option<PendingFormula>,
-    formats: &Formats,
+    formats: &mut Formats,
     budget: &mut usize,
     styles: &XlsStyles,
     style_budget: &mut usize,
@@ -1038,7 +1196,8 @@ pub(super) fn decode_cell(
     formula_definitions: &FormulaDefinitions,
 ) {
     let mut formula_work = crate::limits::MAX_WORKBOOK_FORMULA_DECOMPILE_BYTES;
-    let static_cache = StaticFormulaCache::new();
+    let mut non_shared_cache = NonSharedFormulaCache::new();
+    let mut ptg_scratch = crate::ptg::PtgScratch::default();
     let mut indices = HashMap::new();
     let mut cell_styles = Vec::new();
     let mut style_remap = Vec::new();
@@ -1066,21 +1225,22 @@ pub(super) fn decode_cell(
         defined_names,
         ctx,
         formula_definitions,
-        &static_cache,
+        &mut non_shared_cache,
+        &mut ptg_scratch,
     );
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(super) fn decode_cell_indexed(
+pub(super) fn decode_cell_indexed<'a>(
     typ: u16,
-    data: &[u8],
+    data: &'a [u8],
     sst: &[String],
     sheet_idx: usize,
     cells: &mut Vec<CellEntry>,
     style_sink: &mut XlsStyleSink<'_>,
     formula_cell_indices: &mut HashMap<(u32, u16), usize>,
     last_formula: &mut Option<PendingFormula>,
-    formats: &Formats,
+    formats: &mut Formats,
     budget: &mut usize,
     formula_work: &mut usize,
     styles: &XlsStyles,
@@ -1091,7 +1251,8 @@ pub(super) fn decode_cell_indexed(
     defined_names: &[String],
     ctx: Ctx,
     formula_definitions: &FormulaDefinitions,
-    static_cache: &StaticFormulaCache,
+    non_shared_cache: &mut NonSharedFormulaCache<'a>,
+    ptg_scratch: &mut crate::ptg::PtgScratch,
 ) {
     if *budget == 0 {
         return; // text budget exhausted — stop accumulating
@@ -1106,18 +1267,20 @@ pub(super) fn decode_cell_indexed(
         LABELSST => {
             if let Some(isst) = u32le(data, 6) {
                 if let Some(s) = sst.get(isst as usize) {
-                    push_text(
-                        cells,
-                        style_sink,
-                        row,
-                        col,
-                        s.clone(),
-                        ixfe,
-                        formats,
-                        styles,
-                        style_budget,
-                        budget,
-                    );
+                    if !s.is_empty() {
+                        push_text(
+                            cells,
+                            style_sink,
+                            row,
+                            col,
+                            s.clone(),
+                            ixfe,
+                            formats,
+                            styles,
+                            style_budget,
+                            budget,
+                        );
+                    }
                 }
             }
         }
@@ -1222,6 +1385,12 @@ pub(super) fn decode_cell_indexed(
             // The `rgce` token blob (after result(8) + grbit(2) + chn(4) + cce(2))
             // is decompiled to the formula source; when recovered, the cell is a
             // `Cell::Formula { formula, cached }`, else just the cached value.
+            let is_ptg_exp_anchor = u16le(data, 20).is_some_and(|cce| {
+                cce >= 5
+                    && data.get(22).copied() == Some(0x01)
+                    && u16le(data, 23).map(u32::from) == Some(row)
+                    && u16le(data, 25) == Some(col)
+            });
             let formula = u16le(data, 20).and_then(|cce| {
                 let end = 22usize.saturating_add(cce as usize).min(data.len());
                 decompile_formula_source(
@@ -1232,7 +1401,8 @@ pub(super) fn decode_cell_indexed(
                     col,
                     ctx,
                     formula_definitions,
-                    static_cache,
+                    non_shared_cache,
+                    ptg_scratch,
                     formula_work,
                     sheet_names,
                     extern_sheets,
@@ -1241,6 +1411,7 @@ pub(super) fn decode_cell_indexed(
                 )
             });
             let before_len = cells.len();
+            let track_anchor_index = is_ptg_exp_anchor || formula.is_none();
             if let Some(res) = data.get(6..14) {
                 if res[6] == 0xFF && res[7] == 0xFF {
                     match res[0] {
@@ -1342,7 +1513,7 @@ pub(super) fn decode_cell_indexed(
                     }
                 }
             }
-            if cells.len() > before_len {
+            if track_anchor_index && cells.len() > before_len {
                 formula_cell_indices.insert((row, col), cells.len() - 1);
             }
         }
@@ -1447,7 +1618,7 @@ pub(super) fn decode_string_cell(
     last_formula: &mut Option<PendingFormula>,
     ctx: Ctx,
     budget: &mut usize,
-    formats: &Formats,
+    formats: &mut Formats,
     styles: &XlsStyles,
     style_budget: &mut usize,
 ) {
@@ -1719,7 +1890,7 @@ pub(super) fn apply_row_outline(
     data: &[u8],
     sheet: &mut Sheet,
     row_style_remap: &mut Vec<Option<u32>>,
-    explicit_visible_rows: &mut BTreeSet<u32>,
+    explicit_visible_rows: &mut ExplicitVisibleRows,
     styles: &XlsStyles,
     style_budget: &mut usize,
     biff8: bool,
@@ -1750,9 +1921,9 @@ pub(super) fn apply_row_outline(
     }
     if options & 0x20 != 0 {
         sheet.hidden_rows.insert(row);
-        explicit_visible_rows.remove(&row);
+        explicit_visible_rows.record(row, false);
     } else {
-        explicit_visible_rows.insert(row);
+        explicit_visible_rows.record(row, true);
     }
     if level > 0 {
         sheet.row_outline.insert(row, level);
@@ -1988,7 +2159,7 @@ fn push_text(
     col: u16,
     s: String,
     ixfe: u16,
-    formats: &Formats,
+    formats: &mut Formats,
     styles: &XlsStyles,
     style_budget: &mut usize,
     budget: &mut usize,
@@ -2016,7 +2187,7 @@ fn push_number(
     col: u16,
     value: f64,
     ixfe: u16,
-    formats: &Formats,
+    formats: &mut Formats,
     styles: &XlsStyles,
     style_budget: &mut usize,
     budget: &mut usize,
@@ -2113,7 +2284,6 @@ fn push_cell_interned(
         style_idx,
         direct_overlay_idx: None,
         xlsx_font_size_pt: None,
-        hyperlink: None,
     });
 }
 

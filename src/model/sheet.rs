@@ -113,9 +113,6 @@ pub(crate) struct CellEntry {
     /// This private provenance is absent for authored cells, other container
     /// formats, and ambiguous/fractional/invalid XLSX style records.
     pub(crate) xlsx_font_size_pt: Option<u16>,
-    /// External hyperlink target (authoring). Read only by the `.xlsx` writer.
-    #[cfg_attr(not(feature = "xlsx"), allow(dead_code))]
-    pub(crate) hyperlink: Option<String>,
 }
 
 /// One deduplicated, display-ready worksheet cell.
@@ -641,10 +638,14 @@ pub struct Sheet {
     pub(crate) read_merges: Vec<(u32, u16, u32, u16)>,
     /// External hyperlinks discovered when **reading** a file (for example `.xlsx`
     /// worksheet rels or `.ods` `text:a` links). Each entry is `(row, col, url)`,
-    /// 0-based. Kept separate from the per-cell authoring [`CellEntry::hyperlink`]
-    /// used by the writer so surfacing them via [`Sheet::hyperlinks`] never
-    /// disturbs authoring state.
+    /// 0-based. Kept separate from [`Self::authored_hyperlinks`] used by the
+    /// writer so surfacing them via [`Sheet::hyperlinks`] never disturbs
+    /// authoring state.
     pub(crate) read_hyperlinks: Vec<(u32, u16, String)>,
+    /// External hyperlink targets for authored cells, keyed by entry index in
+    /// [`Sheet::cells`]. Stored out-of-line so reader cells pay zero bytes per
+    /// cell when no authored hyperlinks exist.
+    pub(crate) authored_hyperlinks: BTreeMap<usize, String>,
     /// Frozen panes split at `(row, col)` (authoring).
     pub(crate) freeze: Option<(u32, u16)>,
     /// Autofilter range `(r0, c0, r1, c1)` (authoring).
@@ -1115,6 +1116,7 @@ impl Default for Sheet {
             merges: Vec::default(),
             read_merges: Vec::default(),
             read_hyperlinks: Vec::default(),
+            authored_hyperlinks: BTreeMap::default(),
             freeze: None,
             autofilter: None,
             page_setup: None,
@@ -1163,9 +1165,50 @@ impl Sheet {
     /// Flatten this sheet to text: rows sorted top-to-bottom, cells tab-joined
     /// left-to-right.
     pub fn to_text(&self) -> String {
+        let mut out = String::with_capacity(self.estimated_text_bytes());
+        self.push_text_into(&mut out);
+        out
+    }
+
+    pub(crate) fn estimated_text_bytes(&self) -> usize {
+        // For huge sheets (>16K cells), avoid scanning the full CellEntry array
+        // a second time just for capacity estimation; use a fast linear heuristic
+        // instead. Smaller sheets (including large-string/few-cell sheets) fit
+        // in L2 cache and benefit from exact sizing to prevent large reallocs.
+        const EXACT_ESTIMATE_MAX_CELLS: usize = 16_384;
+        let len = self
+            .display_cell_index
+            .get()
+            .map_or(self.cells.len(), |index| index.cells.len());
+        if len > EXACT_ESTIMATE_MAX_CELLS {
+            return len.saturating_mul(6).min(1 << 23);
+        }
+        let mut total = 0usize;
+        let mut account = |entry: &CellEntry| match entry.text.borrowed(&entry.value) {
+            Some(text) if !text.is_empty() => {
+                total = total.saturating_add(text.len()).saturating_add(1);
+            }
+            Some(_) => {}
+            None if CellText::lazy_number_value(&entry.value).is_some() => {
+                total = total.saturating_add(9);
+            }
+            None => {}
+        };
+        if let Some(index) = self.display_cell_index.get() {
+            for indexed in &index.cells {
+                account(&self.cells[indexed.source_index]);
+            }
+        } else {
+            for entry in &self.cells {
+                account(entry);
+            }
+        }
+        total
+    }
+
+    pub(crate) fn push_text_into(&self, out: &mut String) {
         // Last-write-wins per (row, col) — agree with `cell()`/`rows()` and Excel,
         // rather than emitting a re-written coordinate twice.
-        let mut out = String::with_capacity(self.cells.len().saturating_mul(4).min(1 << 22));
         let mut cur_row: Option<u32> = None;
         let mut emit_entry = |entry: &CellEntry| {
             let borrowed = entry.text.borrowed(&entry.value);
@@ -1192,14 +1235,14 @@ impl Sheet {
             if let Some(text) = borrowed {
                 out.push_str(text);
             } else if let Some(n) = lazy {
-                crate::push_formatted_number(&mut out, n);
+                crate::push_formatted_number(out, n);
             }
         };
         if let Some(index) = self.display_cell_index.get() {
             for indexed in &index.cells {
                 emit_entry(&self.cells[indexed.source_index]);
             }
-            return out;
+            return;
         }
         let strictly_sorted = self.cells.windows(2).all(|pair| {
             DisplayCellIndex::packed_coordinate(pair[0].row, pair[0].col)
@@ -1214,7 +1257,6 @@ impl Sheet {
                 emit_entry(&self.cells[indexed.source_index]);
             }
         }
-        out
     }
 
     /// Export non-empty worksheet rows as CSV using comma separators.
@@ -1473,7 +1515,7 @@ impl Sheet {
             formatted: self.entry_text(entry_index),
             explicit_style: self.entry_style(entry),
             rich_text: self.rich.get(&coordinate).map(Vec::as_slice),
-            hyperlink: entry.hyperlink.as_deref().or_else(|| {
+            hyperlink: self.authored_hyperlink(entry_index).or_else(|| {
                 read_hyperlink_index
                     .and_then(|index| self.read_hyperlinks.get(index))
                     .map(|(_, _, target)| target.as_str())
@@ -2585,24 +2627,39 @@ impl Sheet {
             self.direct_cell_formats.remove(&(row, col));
         }
         self.invalidate_cell_caches();
-        if self.xlsb_cell_font_sizes_pt.len() == self.cells.len() {
-            let source_font_sizes = std::mem::take(&mut self.xlsb_cell_font_sizes_pt);
-            let mut retained_font_sizes = Vec::with_capacity(source_font_sizes.len());
-            let mut source_index = 0;
-            self.cells.retain(|entry| {
-                let retain = entry.row != row || entry.col != col;
-                if retain {
+        let has_xlsb_sizes = self.xlsb_cell_font_sizes_pt.len() == self.cells.len();
+        let source_font_sizes = if has_xlsb_sizes {
+            std::mem::take(&mut self.xlsb_cell_font_sizes_pt)
+        } else {
+            self.xlsb_cell_font_sizes_pt.clear();
+            Vec::new()
+        };
+        let mut retained_font_sizes = Vec::with_capacity(source_font_sizes.len());
+        let mut source_hyperlinks = std::mem::take(&mut self.authored_hyperlinks);
+        let has_hyperlinks = !source_hyperlinks.is_empty();
+        let mut retained_hyperlinks = BTreeMap::new();
+        let mut source_index = 0usize;
+        let mut next_index = 0usize;
+        self.cells.retain(|entry| {
+            let retain = entry.row != row || entry.col != col;
+            if retain {
+                if has_xlsb_sizes {
                     retained_font_sizes.push(source_font_sizes[source_index]);
                 }
-                source_index += 1;
-                retain
-            });
+                if has_hyperlinks {
+                    if let Some(target) = source_hyperlinks.remove(&source_index) {
+                        retained_hyperlinks.insert(next_index, target);
+                    }
+                }
+                next_index += 1;
+            }
+            source_index += 1;
+            retain
+        });
+        if has_xlsb_sizes {
             self.xlsb_cell_font_sizes_pt = retained_font_sizes;
-        } else {
-            self.cells
-                .retain(|entry| entry.row != row || entry.col != col);
-            self.xlsb_cell_font_sizes_pt.clear();
         }
+        self.authored_hyperlinks = retained_hyperlinks;
         self.blank_styles.insert((row, col), style.clone());
     }
     /// Write a format-only blank cell at `(row, col)` with a [`Format`].
@@ -3019,6 +3076,7 @@ impl Sheet {
         ));
         let style_idx = self.intern_cell_style(style);
         self.invalidate_cell_caches();
+        let entry_idx = self.cells.len();
         self.cells.push(CellEntry {
             row,
             col,
@@ -3027,9 +3085,21 @@ impl Sheet {
             style_idx,
             direct_overlay_idx: None,
             xlsx_font_size_pt: None,
-            hyperlink,
         });
+        if let Some(target) = hyperlink {
+            self.authored_hyperlinks.insert(entry_idx, target);
+        }
         self.xlsb_cell_font_sizes_pt.push(None);
+    }
+
+    #[inline]
+    pub(crate) fn authored_hyperlink(&self, entry_index: usize) -> Option<&str> {
+        if self.authored_hyperlinks.is_empty() {
+            return None;
+        }
+        self.authored_hyperlinks
+            .get(&entry_index)
+            .map(String::as_str)
     }
 
     fn effective_authored_num_fmt<'a>(

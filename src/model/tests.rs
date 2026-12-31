@@ -431,7 +431,6 @@ fn compact_display_index_bounds_large_sparse_range_and_point_queries() {
             style_idx: None,
             direct_overlay_idx: None,
             xlsx_font_size_pt: None,
-            hyperlink: None,
         });
     }
 
@@ -656,7 +655,6 @@ fn xlsx_cell_font_provenance_does_not_cross_inherited_font_layers() {
             style_idx,
             direct_overlay_idx: None,
             xlsx_font_size_pt: Some(14),
-            hyperlink: None,
         });
         sheet
     }
@@ -952,7 +950,6 @@ fn cell_entry_layout_is_compact_and_lazy_number_text_defers_allocation() {
         style_idx: None,
         direct_overlay_idx: None,
         xlsx_font_size_pt: None,
-        hyperlink: None,
     });
     sheet.cells.push(CellEntry {
         row: 0,
@@ -962,7 +959,6 @@ fn cell_entry_layout_is_compact_and_lazy_number_text_defers_allocation() {
         style_idx: None,
         direct_overlay_idx: None,
         xlsx_font_size_pt: None,
-        hyperlink: None,
     });
     sheet.cells.push(CellEntry {
         row: 0,
@@ -972,7 +968,6 @@ fn cell_entry_layout_is_compact_and_lazy_number_text_defers_allocation() {
         style_idx: None,
         direct_overlay_idx: None,
         xlsx_font_size_pt: None,
-        hyperlink: None,
     });
     sheet.cells.push(CellEntry {
         row: 0,
@@ -982,7 +977,6 @@ fn cell_entry_layout_is_compact_and_lazy_number_text_defers_allocation() {
         style_idx: None,
         direct_overlay_idx: None,
         xlsx_font_size_pt: None,
-        hyperlink: None,
     });
 
     // Typed cell iteration and `to_text` do not allocate the lazy display cache.
@@ -1020,7 +1014,6 @@ fn write_blank_styled_invalidates_lazy_formatted_texts_for_shifted_cells() {
             style_idx: None,
             direct_overlay_idx: None,
             xlsx_font_size_pt: None,
-            hyperlink: None,
         });
     }
 
@@ -1132,4 +1125,77 @@ fn writing_one_cell_on_shared_overlay_sheet_does_not_materialize_all_overlays() 
     );
     assert!(wb.sheets[0].direct_cell_overlay(0, 0).is_none());
     assert!(wb.sheets[0].direct_cell_overlay(1, 0).is_some());
+}
+
+#[test]
+fn workbook_text_matches_joined_sheet_to_text_and_keeps_authored_hyperlinks() {
+    let mut wb = Workbook::new();
+    let s1 = wb.add_sheet("First");
+    s1.write_url(0, 0, "https://example.com", "hello");
+    s1.write(0, 1, 42.0);
+    s1.write(2, 0, true);
+    let _empty = wb.add_sheet("Empty");
+    let s3 = wb.add_sheet("Third");
+    s3.write(0, 0, "tail");
+
+    let expected = format!(
+        "# First\n{}\n\n# Empty\n{}\n\n# Third\n{}\n",
+        wb.sheets[0].to_text(),
+        wb.sheets[1].to_text(),
+        wb.sheets[2].to_text(),
+    );
+    assert_eq!(wb.text(), expected);
+    assert_eq!(
+        wb.sheets[0]
+            .display_cells()
+            .find(|cell| cell.row == 0 && cell.col == 0)
+            .and_then(|cell| cell.hyperlink),
+        Some("https://example.com")
+    );
+}
+
+#[cfg(feature = "xlsx")]
+#[test]
+fn write_blank_styled_remaps_and_drops_authored_hyperlinks() {
+    // (a) Deleting an earlier cell must remap surviving hyperlink indices cleanly
+    //     both in memory and after round-tripping through `to_xlsx()`.
+    let mut wb = Workbook::new();
+    let s = wb.add_sheet("Links");
+    s.write(0, 0, "A");
+    s.write_url(0, 1, "https://good.example", "B");
+    s.write(0, 2, "C");
+    s.write_blank_styled(0, 0, &CellStyle::default());
+
+    let b = wb.sheets[0]
+        .display_cells()
+        .find(|c| c.row == 0 && c.col == 1)
+        .expect("B1");
+    let c = wb.sheets[0]
+        .display_cells()
+        .find(|c| c.row == 0 && c.col == 2)
+        .expect("C1");
+    assert_eq!(b.hyperlink, Some("https://good.example"));
+    assert_eq!(c.hyperlink, None);
+
+    let bytes = wb.to_xlsx();
+    let reopened = Workbook::open(&bytes).expect("reopen remapped hyperlinks");
+    assert_eq!(
+        reopened.sheets[0].hyperlinks(),
+        &[(0, 1, "https://good.example".to_string())]
+    );
+
+    // (b) Deleting a hyperlinked cell must drop its entry so a later cell does
+    //     not inherit the stale hyperlink.
+    let mut wb2 = Workbook::new();
+    let s2 = wb2.add_sheet("Drop");
+    s2.write_url(0, 0, "https://stale.example", "old");
+    s2.write_blank_styled(0, 0, &CellStyle::default());
+    s2.write(5, 5, "unrelated");
+    let new_cell = wb2.sheets[0]
+        .display_cells()
+        .find(|cell| cell.row == 5 && cell.col == 5)
+        .expect("F6");
+    assert_eq!(new_cell.hyperlink, None);
+    let reopened2 = Workbook::open(&wb2.to_xlsx()).expect("reopen dropped hyperlink");
+    assert!(reopened2.sheets[0].hyperlinks().is_empty());
 }

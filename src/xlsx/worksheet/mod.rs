@@ -24,10 +24,10 @@ use crate::{
     ProtectionOptions, Sparkline, SparklineKind,
 };
 
-use cells::build_cell;
 pub(super) use cells::retained_cell_cost;
 #[cfg(test)]
 pub(super) use cells::RETAINED_CELL_RECORD_BYTES;
+use cells::{build_cell, BuildCell};
 pub(crate) use cells::{parse_xlsx_number, CellType};
 use rules::{
     parse_conditional_rule, parse_data_validation, push_current_conditional_format,
@@ -242,6 +242,85 @@ fn decode_attr_bounded<'a>(
     Ok(crate::xmlattr::decode(attribute).map(std::borrow::Cow::Owned))
 }
 
+/// Fast single-pass ASCII attribute parser for `<c ...>` elements
+/// (ECMA-376 §18.3.1.4). Handles ordinary `key="value"` attributes without
+/// entity references, namespace prefixes, single quotes, or control whitespace,
+/// preserving first-attribute-wins semantics. Returns `None` on any syntax
+/// outside that subset so the caller falls back to `quick-xml`'s full
+/// attribute decoder.
+struct FastCellAttrs {
+    ref_pos: Option<Option<(u32, u16)>>,
+    ctype: CellType,
+    style_idx: usize,
+}
+
+#[inline]
+fn parse_c_attrs_fast(raw_attrs: &str) -> Option<FastCellAttrs> {
+    let bytes = raw_attrs.as_bytes();
+    let mut i = 0;
+    let mut r_seen = false;
+    let mut ref_pos = None;
+    let mut t_seen = false;
+    let mut ctype = CellType::Number;
+    let mut s_seen = false;
+    let mut style_idx = 0usize;
+    while i < bytes.len() {
+        while i < bytes.len() && bytes[i] == b' ' {
+            i += 1;
+        }
+        if i >= bytes.len() {
+            break;
+        }
+        let key_start = i;
+        while i < bytes.len() && bytes[i] != b'=' {
+            if matches!(bytes[i], b' ' | b'"' | b'\'' | b':' | b'\t' | b'\r' | b'\n') {
+                return None;
+            }
+            i += 1;
+        }
+        let key = &bytes[key_start..i];
+        if key.is_empty() || i + 1 >= bytes.len() || bytes[i + 1] != b'"' {
+            return None;
+        }
+        i += 2; // skip `="`
+        let val_start = i;
+        while i < bytes.len() && bytes[i] != b'"' {
+            if matches!(bytes[i], b'&' | b'\t' | b'\r' | b'\n') {
+                return None;
+            }
+            i += 1;
+        }
+        if i >= bytes.len() {
+            return None;
+        }
+        let val = &raw_attrs[val_start..i];
+        i += 1; // skip closing `"`
+        if i < bytes.len() && bytes[i] != b' ' {
+            return None;
+        }
+        match key {
+            b"r" if !r_seen => {
+                r_seen = true;
+                ref_pos = Some(parse_ref(val));
+            }
+            b"t" if !t_seen => {
+                t_seen = true;
+                ctype = CellType::from_attr(val);
+            }
+            b"s" if !s_seen => {
+                s_seen = true;
+                style_idx = val.parse().unwrap_or(0);
+            }
+            _ => {}
+        }
+    }
+    Some(FastCellAttrs {
+        ref_pos,
+        ctype,
+        style_idx,
+    })
+}
+
 /// Intern one accepted valued cell's XF style into the sheet's style table,
 /// charging each newly retained sheet-local `CellStyle` copy against the
 /// workbook metadata/text budget so repeated sheets cannot bypass the 256 MiB
@@ -325,7 +404,6 @@ pub(super) fn parse_sheet_bounded(
 ) -> ParsedSheet {
     let mut r = Reader::from_str(xml);
     let mut parsed = ParsedSheet::default();
-    parsed.cells.reserve((xml.len() / 48).min(65_536));
     let shared_has_rich = shared.iter().any(|s| !s.runs.is_empty());
     let mut style_remap: Vec<Option<Option<u32>>> = Vec::new();
     let mut overlay_remap: Vec<Option<Option<u32>>> = Vec::new();
@@ -333,7 +411,14 @@ pub(super) fn parse_sheet_bounded(
     let mut col_style_remap: Vec<Option<u32>> = Vec::new();
     let mut last_ht_raw = String::new();
     let mut last_ht_parsed: Option<(f32, Option<ImportedAxisMeasure>)> = None;
+    let mut last_col_width_raw = String::new();
+    let mut last_col_width_parsed: (Option<f32>, Option<ImportedAxisMeasure>) = (None, None);
     let mut remaining_refs = crate::MAX_XML_GENERAL_REFS;
+    // Deferred implicit-column state for empty `<c r="..."/>` elements so large
+    // styled-blank worksheets skip parsing `r`/`s`/`t` unless a subsequent `<c>`
+    // omits `r`.
+    let mut deferred_empty_c: Option<quick_xml::events::BytesStart<'_>> = None;
+    let mut deferred_empty_after: u32 = 0;
     // Current cell state.
     let mut rc: Option<(u32, u16)> = None;
     let mut ctype = CellType::Number;
@@ -397,6 +482,70 @@ pub(super) fn parse_sheet_bounded(
     let mut in_selected_sheet_view = false;
     loop {
         match r.read_event() {
+            // Fast path for self-closing empty `<c .../>` elements (no value,
+            // no formula, no End event): enforce general-ref budget when `&`
+            // appears and defer `cur_col` parsing unless a later `<c>` omits `r`.
+            Ok(Event::Empty(e)) if local(e.name().as_ref()) == b"c" => {
+                (in_v, in_f, in_is_t, in_rph) = (false, false, false, false);
+                let has_amp = e.as_ref().as_bytes().contains(&b'&');
+                let starts_with_r = !has_amp && {
+                    let raw_attrs = e.attributes_raw().trim_ascii_start();
+                    raw_attrs.starts_with("r=\"") || raw_attrs.starts_with("r='")
+                };
+                if starts_with_r {
+                    deferred_empty_c = Some(e);
+                    deferred_empty_after = 0;
+                } else {
+                    let mut ref_pos: Option<Option<(u32, u16)>> = None;
+                    let mut attrs = e.attributes();
+                    attrs.with_checks(false);
+                    for attribute in attrs.flatten() {
+                        let is_r = local(attribute.key.as_ref()) == b"r";
+                        if has_amp || (is_r && ref_pos.is_none()) {
+                            let decoded = match decode_attr_bounded(&attribute, &mut remaining_refs)
+                            {
+                                Ok(val) => val,
+                                Err(()) => {
+                                    wb_budget.text_remaining = 0;
+                                    return ParsedSheet::default();
+                                }
+                            };
+                            if is_r && ref_pos.is_none() {
+                                if let Some(val) = decoded {
+                                    ref_pos = Some(parse_ref(&val));
+                                    if !has_amp {
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    match ref_pos {
+                        Some(Some((_, col))) => {
+                            deferred_empty_c = None;
+                            deferred_empty_after = 0;
+                            cur_col = col
+                                .checked_add(1)
+                                .filter(|column| *column <= MAX_XLSX_COLUMN_INDEX);
+                        }
+                        Some(None) => {
+                            deferred_empty_c = None;
+                            deferred_empty_after = 0;
+                            cur_col = None;
+                        }
+                        None => {
+                            if deferred_empty_c.is_some() {
+                                deferred_empty_after = deferred_empty_after.saturating_add(1);
+                            } else {
+                                cur_col = cur_col
+                                    .and_then(|c| c.checked_add(1))
+                                    .filter(|column| *column <= MAX_XLSX_COLUMN_INDEX);
+                            }
+                        }
+                    }
+                }
+                rc = None;
+            }
             // A self-closing `<f/>` (a shared-formula follower has no formula text)
             // must NOT open formula-text capture: otherwise pretty-printing
             // whitespace between `<f/>` and `<v>` is captured as the formula and the
@@ -464,7 +613,9 @@ pub(super) fn parse_sheet_bounded(
                     let mut row_hidden = false;
                     let mut style_seen = false;
                     let mut row_style_idx: Option<usize> = None;
-                    for attribute in e.attributes().flatten() {
+                    let mut attrs = e.attributes();
+                    attrs.with_checks(false);
+                    for attribute in attrs.flatten() {
                         let key = local(attribute.key.as_ref());
                         let decoded = match decode_attr_bounded(&attribute, &mut remaining_refs) {
                             Ok(val) => val,
@@ -550,6 +701,8 @@ pub(super) fn parse_sheet_bounded(
                     };
                     row_started = true;
                     cur_col = Some(0);
+                    deferred_empty_c = None;
+                    deferred_empty_after = 0;
                     if let Some(cur_row) = cur_row {
                         if let Some(level) = outline_level {
                             parsed.row_outline.insert(cur_row, level);
@@ -561,11 +714,13 @@ pub(super) fn parse_sheet_bounded(
                             parsed.row_heights.insert(cur_row, height);
                             if let Some(measure) = exact_measure {
                                 parsed.imported_row_axis_measures.insert(cur_row, measure);
-                            } else {
+                            } else if !parsed.imported_row_axis_measures.is_empty() {
                                 parsed.imported_row_axis_measures.remove(&cur_row);
                             }
                             if custom_height {
-                                parsed.automatic_row_height_candidates.remove(&cur_row);
+                                if !parsed.automatic_row_height_candidates.is_empty() {
+                                    parsed.automatic_row_height_candidates.remove(&cur_row);
+                                }
                             } else {
                                 parsed.automatic_row_height_candidates.insert(cur_row);
                             }
@@ -696,28 +851,87 @@ pub(super) fn parse_sheet_bounded(
                         continue;
                     }
                     col_records_seen += 1;
-                    let first = attr(&e, b"min")
-                        .and_then(|s| s.parse::<u32>().ok())
-                        .unwrap_or(1)
-                        .max(1);
-                    let last = attr(&e, b"max")
-                        .and_then(|s| s.parse::<u32>().ok())
-                        .unwrap_or(first)
-                        .min(16_384);
-                    let outline_level = attr(&e, b"outlineLevel")
-                        .and_then(|s| s.parse::<u8>().ok())
-                        .filter(|level| (1..=7).contains(level));
+                    // Single-pass zero-allocation extraction of `<col>` attributes
+                    // (ECMA-376 §18.3.1.13), preserving first-attribute-wins order.
+                    let mut min_seen = false;
+                    let mut first: u32 = 1;
+                    let mut max_seen = false;
+                    let mut last_opt: Option<u32> = None;
+                    let mut outline_seen = false;
+                    let mut outline_level: Option<u8> = None;
+                    let mut width_seen = false;
+                    let mut width: Option<f32> = None;
+                    let mut width_measure: Option<ImportedAxisMeasure> = None;
+                    let mut hidden_seen = false;
+                    let mut hidden = false;
+                    let mut style_seen = false;
+                    let mut style_index: Option<usize> = None;
+                    let mut attrs = e.attributes();
+                    attrs.with_checks(false);
+                    for attribute in attrs.flatten() {
+                        let key = local(attribute.key.as_ref());
+                        let decoded = match decode_attr_bounded(&attribute, &mut remaining_refs) {
+                            Ok(val) => val,
+                            Err(()) => {
+                                wb_budget.text_remaining = 0;
+                                return ParsedSheet::default();
+                            }
+                        };
+                        match key {
+                            b"min" if !min_seen => {
+                                if let Some(val) = decoded {
+                                    min_seen = true;
+                                    first = val.parse::<u32>().unwrap_or(1).max(1);
+                                }
+                            }
+                            b"max" if !max_seen => {
+                                if let Some(val) = decoded {
+                                    max_seen = true;
+                                    last_opt = val.parse::<u32>().ok();
+                                }
+                            }
+                            b"outlineLevel" if !outline_seen => {
+                                if let Some(val) = decoded {
+                                    outline_seen = true;
+                                    outline_level = val
+                                        .parse::<u8>()
+                                        .ok()
+                                        .filter(|level| (1..=7).contains(level));
+                                }
+                            }
+                            b"width" if !width_seen => {
+                                if let Some(val) = decoded {
+                                    width_seen = true;
+                                    if !last_col_width_raw.is_empty()
+                                        && val.as_ref() == last_col_width_raw
+                                    {
+                                        (width, width_measure) = last_col_width_parsed;
+                                    } else {
+                                        width = val.trim().parse::<f32>().ok();
+                                        width_measure = parse_character_axis_measure(&val);
+                                        last_col_width_raw.clear();
+                                        last_col_width_raw.push_str(&val);
+                                        last_col_width_parsed = (width, width_measure);
+                                    }
+                                }
+                            }
+                            b"hidden" if !hidden_seen => {
+                                if let Some(val) = decoded {
+                                    hidden_seen = true;
+                                    hidden = attr_true(&val);
+                                }
+                            }
+                            b"style" if !style_seen => {
+                                if let Some(val) = decoded {
+                                    style_seen = true;
+                                    style_index = val.parse::<usize>().ok();
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                    let last = last_opt.unwrap_or(first).min(16_384);
                     if first <= last {
-                        let width_source = attr(&e, b"width");
-                        let width = width_source
-                            .as_deref()
-                            .and_then(|s| s.trim().parse::<f32>().ok());
-                        let width_measure = width_source
-                            .as_deref()
-                            .and_then(parse_character_axis_measure);
-                        let hidden = attr(&e, b"hidden").as_deref().is_some_and(attr_true);
-                        let style_index =
-                            attr(&e, b"style").and_then(|value| value.parse::<usize>().ok());
                         let style = style_index.and_then(|index| styles.cell_style(index));
                         let remaining_ops =
                             crate::limits::MAX_COL_EXPAND_OPS_PER_SHEET - col_expand_ops;
@@ -857,47 +1071,88 @@ pub(super) fn parse_sheet_bounded(
                 b"c" => {
                     // Single-pass zero-allocation extraction of `<c r t s>`
                     // (ECMA-376 §18.3.1.4), preserving first-attribute-wins order.
-                    let mut r_seen = false;
                     let mut ref_pos: Option<Option<(u32, u16)>> = None;
-                    let mut t_seen = false;
-                    ctype = CellType::Number;
-                    let mut s_seen = false;
-                    style_idx = 0;
-                    for attribute in e.attributes().flatten() {
-                        let key = local(attribute.key.as_ref());
-                        let decoded = match decode_attr_bounded(&attribute, &mut remaining_refs) {
-                            Ok(val) => val,
-                            Err(()) => {
-                                wb_budget.text_remaining = 0;
-                                return ParsedSheet::default();
-                            }
-                        };
-                        match key {
-                            b"r" if !r_seen => {
-                                if let Some(val) = decoded {
-                                    r_seen = true;
-                                    ref_pos = Some(parse_ref(&val));
+                    if let Some(fast) = parse_c_attrs_fast(e.attributes_raw()) {
+                        ref_pos = fast.ref_pos;
+                        ctype = fast.ctype;
+                        style_idx = fast.style_idx;
+                    } else {
+                        let mut r_seen = false;
+                        let mut t_seen = false;
+                        ctype = CellType::Number;
+                        let mut s_seen = false;
+                        style_idx = 0;
+                        let mut attrs = e.attributes();
+                        attrs.with_checks(false);
+                        for attribute in attrs.flatten() {
+                            let key = local(attribute.key.as_ref());
+                            let decoded = match decode_attr_bounded(&attribute, &mut remaining_refs)
+                            {
+                                Ok(val) => val,
+                                Err(()) => {
+                                    wb_budget.text_remaining = 0;
+                                    return ParsedSheet::default();
                                 }
-                            }
-                            b"t" if !t_seen => {
-                                if let Some(val) = decoded {
-                                    t_seen = true;
-                                    ctype = CellType::from_attr(&val);
+                            };
+                            match key {
+                                b"r" if !r_seen => {
+                                    if let Some(val) = decoded {
+                                        r_seen = true;
+                                        ref_pos = Some(parse_ref(&val));
+                                    }
                                 }
-                            }
-                            b"s" if !s_seen => {
-                                if let Some(val) = decoded {
-                                    s_seen = true;
-                                    style_idx = val.parse().unwrap_or(0);
+                                b"t" if !t_seen => {
+                                    if let Some(val) = decoded {
+                                        t_seen = true;
+                                        ctype = CellType::from_attr(&val);
+                                    }
                                 }
+                                b"s" if !s_seen => {
+                                    if let Some(val) = decoded {
+                                        s_seen = true;
+                                        style_idx = val.parse().unwrap_or(0);
+                                    }
+                                }
+                                _ => {}
                             }
-                            _ => {}
                         }
                     }
                     // Use the explicit `r` when present (and resync the implicit
-                    // column to it); otherwise fall back to the running position.
+                    // column to it); otherwise fall back to the running position,
+                    // resolving any deferred empty `<c r="..."/>` elements first.
                     // A cell reference never repairs an invalid enclosing row:
                     // only a later valid `<row r>` may resynchronize row order.
+                    if ref_pos.is_some() {
+                        deferred_empty_c = None;
+                        deferred_empty_after = 0;
+                    } else if let Some(prev_e) = deferred_empty_c.take() {
+                        let skip = 1u32.saturating_add(deferred_empty_after);
+                        deferred_empty_after = 0;
+                        let mut prev_ref_pos: Option<Option<(u32, u16)>> = None;
+                        let mut prev_attrs = prev_e.attributes();
+                        prev_attrs.with_checks(false);
+                        for attribute in prev_attrs.flatten() {
+                            if local(attribute.key.as_ref()) == b"r" {
+                                if let Ok(Some(val)) =
+                                    decode_attr_bounded(&attribute, &mut remaining_refs)
+                                {
+                                    prev_ref_pos = Some(parse_ref(&val));
+                                    break;
+                                }
+                            }
+                        }
+                        cur_col = match prev_ref_pos {
+                            Some(Some((_, col))) => u32::from(col)
+                                .checked_add(skip)
+                                .and_then(|c| u16::try_from(c).ok())
+                                .filter(|column| *column <= MAX_XLSX_COLUMN_INDEX),
+                            Some(None) => None,
+                            None => cur_col
+                                .and_then(|col| u32::from(col).checked_add(skip))
+                                .and_then(|c| u16::try_from(c).ok())
+                                .filter(|column| *column <= MAX_XLSX_COLUMN_INDEX),
+                        };
+                    }
                     rc = match (cur_row, ref_pos) {
                         (Some(_), Some(Some((row, col)))) => {
                             cur_col = col
@@ -1588,7 +1843,7 @@ pub(super) fn parse_sheet_bounded(
                         } else {
                             f_array_ref = None;
                         }
-                        if let Some(mut entry) = build_cell(
+                        let mut entry = match build_cell(
                             row,
                             col,
                             ctype,
@@ -1598,56 +1853,70 @@ pub(super) fn parse_sheet_bounded(
                             shared,
                             styles,
                             date1904,
+                            wb_budget.text_remaining,
                         ) {
-                            let retained_cost = retained_cell_cost(&entry);
-                            if !wb_budget.charge_cell(retained_cost) {
+                            BuildCell::Entry(entry) => entry,
+                            BuildCell::Empty => continue,
+                            BuildCell::BudgetExceeded => {
+                                wb_budget.text_remaining = 0;
+                                wb_budget.mark_truncated();
                                 break;
                             }
-                            entry.style_idx = intern_xlsx_cell_style(
-                                style_idx,
-                                styles,
-                                &mut parsed.cell_styles,
-                                &mut style_remap,
-                                wb_budget,
-                                &mut parsed.style_limit_losses,
-                            );
-                            // Coordinate sidecars follow the retained cell stream's
-                            // last-write-wins contract too. Clear an earlier
-                            // duplicate before installing the final cell's rich
-                            // text or direct-format overlay.
-                            if !parsed.rich.is_empty() {
-                                parsed.rich.remove(&(row, col));
-                            }
-                            if shared_has_rich && ctype == CellType::SharedString {
-                                if let Some(runs) = cell_value
-                                    .trim()
-                                    .parse::<usize>()
-                                    .ok()
-                                    .and_then(|index| shared.get(index))
-                                    .map(|shared| shared.runs.as_slice())
-                                    .filter(|runs| !runs.is_empty())
-                                {
-                                    let run_cost = crate::limits::retained_runs_cost(runs);
-                                    if wb_budget.charge_metadata(run_cost) {
-                                        parsed.rich.insert((row, col), runs.to_vec());
-                                    }
-                                }
-                            } else if ctype == CellType::InlineString && !inline_runs.is_empty() {
-                                let run_cost = crate::limits::retained_runs_cost(&inline_runs);
-                                if wb_budget.charge_metadata(run_cost) {
-                                    parsed.rich.insert((row, col), inline_runs.clone());
-                                }
-                            }
-                            entry.direct_overlay_idx = intern_xlsx_cell_overlay(
-                                style_idx,
-                                styles,
-                                &mut parsed.direct_cell_overlay_table,
-                                &mut overlay_remap,
-                                wb_budget,
-                                &mut parsed.style_limit_losses,
-                            );
-                            parsed.cells.push(entry);
+                        };
+                        let retained_cost = retained_cell_cost(&entry);
+                        if !wb_budget.charge_cell(retained_cost) {
+                            break;
                         }
+                        if parsed.cells.is_empty() {
+                            let reserve_cap = (xml.len() / 36)
+                                .min(wb_budget.text_remaining / cells::RETAINED_CELL_RECORD_BYTES)
+                                .min(65_536);
+                            parsed.cells.reserve(reserve_cap);
+                        }
+                        entry.style_idx = intern_xlsx_cell_style(
+                            style_idx,
+                            styles,
+                            &mut parsed.cell_styles,
+                            &mut style_remap,
+                            wb_budget,
+                            &mut parsed.style_limit_losses,
+                        );
+                        // Coordinate sidecars follow the retained cell stream's
+                        // last-write-wins contract too. Clear an earlier
+                        // duplicate before installing the final cell's rich
+                        // text or direct-format overlay.
+                        if !parsed.rich.is_empty() {
+                            parsed.rich.remove(&(row, col));
+                        }
+                        if shared_has_rich && ctype == CellType::SharedString {
+                            if let Some(runs) = cell_value
+                                .trim()
+                                .parse::<usize>()
+                                .ok()
+                                .and_then(|index| shared.get(index))
+                                .map(|shared| shared.runs.as_slice())
+                                .filter(|runs| !runs.is_empty())
+                            {
+                                let run_cost = crate::limits::retained_runs_cost(runs);
+                                if wb_budget.charge_metadata(run_cost) {
+                                    parsed.rich.insert((row, col), runs.to_vec());
+                                }
+                            }
+                        } else if ctype == CellType::InlineString && !inline_runs.is_empty() {
+                            let run_cost = crate::limits::retained_runs_cost(&inline_runs);
+                            if wb_budget.charge_metadata(run_cost) {
+                                parsed.rich.insert((row, col), inline_runs.clone());
+                            }
+                        }
+                        entry.direct_overlay_idx = intern_xlsx_cell_overlay(
+                            style_idx,
+                            styles,
+                            &mut parsed.direct_cell_overlay_table,
+                            &mut overlay_remap,
+                            wb_budget,
+                            &mut parsed.style_limit_losses,
+                        );
+                        parsed.cells.push(entry);
                     }
                 }
                 _ => {}
@@ -1657,6 +1926,12 @@ pub(super) fn parse_sheet_bounded(
         }
     }
     push_current_conditional_format(&mut parsed, current_cf.take(), wb_budget);
+    // Reclaim excess capacity when a padded sheet holds far fewer valued cells
+    // than its initial reservation so multi-sheet workbooks stay within the
+    // retained-memory budget.
+    if parsed.cells.capacity() > parsed.cells.len().saturating_mul(2).max(1_024) {
+        parsed.cells.shrink_to_fit();
+    }
     parsed
 }
 

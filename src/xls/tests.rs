@@ -1307,7 +1307,7 @@ fn rstring_cell_is_decoded_like_label() {
     let mut rich = BTreeMap::new();
     let mut lf = None;
     let mut budget = MAX_TEXT_BYTES;
-    let formats = Formats::default();
+    let mut formats = Formats::default();
     let styles = XlsStyles::default();
     let mut style_budget = MAX_XLS_RETAINED_STYLE_BYTES;
     let mut cell_styles = Vec::new();
@@ -1326,7 +1326,7 @@ fn rstring_cell_is_decoded_like_label() {
         &mut lf,
         ctx8(),
         &mut budget,
-        &formats,
+        &mut formats,
         &styles,
         &mut style_budget,
     );
@@ -1615,7 +1615,7 @@ fn biff8_custom_number_format_drives_display_text() {
 
 #[test]
 fn boolerr_and_formula_results() {
-    let f = &Formats::default();
+    let f = &mut Formats::default();
     let mut cells = Vec::new();
     let mut lf = None;
     let mut budget = MAX_TEXT_BYTES;
@@ -1688,7 +1688,7 @@ fn boolerr_and_formula_results() {
 #[test]
 fn xls_formula_decompiled_to_source() {
     // A FORMULA record with a real rgce surfaces Cell::Formula { source, cached }.
-    let f = &Formats::default();
+    let f = &mut Formats::default();
     let mut cells = Vec::new();
     let mut lf = None;
     let mut budget = MAX_TEXT_BYTES;
@@ -1781,7 +1781,7 @@ fn xls_formula_resolves_namex_from_supbook_externname_table() {
 fn xls_formula_record_type_0406_uses_formula_decoder() {
     // Apache POI's WrongFormulaRecordType.xls carries formula records with
     // sid 0x0406. The payload is the standard BIFF8 FORMULA layout.
-    let f = &Formats::default();
+    let f = &mut Formats::default();
     let mut cells = Vec::new();
     let mut lf = None;
     let mut budget = MAX_TEXT_BYTES;
@@ -1969,7 +1969,7 @@ fn xls_formula_resolves_3d_sheet_names_and_absolute_markers() {
 fn xls_blank_result_formula_keeps_identity() {
     // A FORMULA whose cached result is blank (res[0]=0x03) must still surface
     // as Cell::Formula when the rgce decompiles instead of being dropped.
-    let f = &Formats::default();
+    let f = &mut Formats::default();
     let mut cells = Vec::new();
     let mut lf = None;
     let mut budget = MAX_TEXT_BYTES;
@@ -2200,16 +2200,16 @@ fn late_formula_definition_growth_is_charged_and_atomic() {
             style_idx: None,
             direct_overlay_idx: None,
             xlsx_font_size_pt: None,
-            hyperlink: None,
         }
     }
 
-    let definition = FormulaDefinition {
+    let mut definition = FormulaDefinition {
         anchor: (0, 0),
         range: (0, 0, 0, 0),
         rgce: vec![0x1E, 42, 0], // PtgInt(42)
         rgb_extra: Vec::new(),
         is_array: false,
+        cached: None,
     };
 
     let mut cells = vec![entry(Cell::Error("cached".to_string()))];
@@ -2218,7 +2218,7 @@ fn late_formula_definition_growth_is_charged_and_atomic() {
     let mut budget = starting_budget;
     apply_formula_definition(
         0,
-        &definition,
+        &mut definition,
         &mut cells,
         &mut last_formula,
         &mut budget,
@@ -2244,7 +2244,7 @@ fn late_formula_definition_growth_is_charged_and_atomic() {
     let mut budget = std::mem::size_of::<Cell>().saturating_sub(1);
     apply_formula_definition(
         0,
-        &definition,
+        &mut definition,
         &mut cells,
         &mut last_formula,
         &mut budget,
@@ -2266,7 +2266,7 @@ fn late_formula_definition_growth_is_charged_and_atomic() {
     let mut budget = 0;
     apply_formula_definition(
         0,
-        &definition,
+        &mut definition,
         &mut cells,
         &mut last_formula,
         &mut budget,
@@ -2316,7 +2316,7 @@ fn repeated_hidden_labelsst_clones_exhaust_the_retained_cell_budget() {
             0,
             &mut cells,
             &mut last_formula,
-            &formats,
+            &mut formats,
             &mut budget,
             &styles,
             &mut style_budget,
@@ -3970,4 +3970,30 @@ fn biff4w_sheet_name_filter_skips_unselected_sheet_before_budget_charge() {
         wb.sheets[0].cell(0, 0),
         Some(&Cell::Text("Preserved".to_string()))
     );
+}
+
+#[test]
+fn explicit_visible_rows_promotes_to_bounded_bitset_and_deduplicates() {
+    let mut defaults = super::worksheet::XlsSheetDefaults::default();
+    defaults.apply_record(DEFAULTROWHEIGHT, &[0x02, 0x00, 0x00, 0x01]); // fUnsynced=0, fDyZero=1 (hidden)
+    for row in 0..250u32 {
+        defaults.explicit_visible_rows.record(row, true);
+    }
+    // Duplicate events for the same rows must stay O(1) and honor last-write-wins.
+    for _ in 0..500 {
+        defaults.explicit_visible_rows.record(10, false);
+        defaults.explicit_visible_rows.record(20, true);
+    }
+    defaults.explicit_visible_rows.record(200, false);
+    let mut sheet = Sheet::new("HiddenDefault");
+    sheet.is_worksheet = true;
+    defaults.apply_to(&mut sheet);
+    let visible = sheet
+        .default_hidden_row_exceptions
+        .expect("default hidden row exceptions");
+    assert_eq!(visible.len(), 248);
+    assert!(!visible.contains(&10));
+    assert!(visible.contains(&20));
+    assert!(!visible.contains(&200));
+    assert!(visible.contains(&249));
 }

@@ -1051,7 +1051,9 @@ fn theme_markup_is_supported(xml: &str) -> bool {
 }
 
 pub(crate) fn attr(e: &quick_xml::events::BytesStart<'_>, key: &[u8]) -> Option<String> {
-    e.attributes().flatten().find_map(|a| {
+    let mut attrs = e.attributes();
+    attrs.with_checks(false);
+    attrs.flatten().find_map(|a| {
         if local(a.key.as_ref()) == key {
             crate::xmlattr::decode(&a)
         } else {
@@ -1185,7 +1187,11 @@ struct SharedString {
 /// `<sst><si>…<t>text</t>…</si>` — concatenate `<t>` runs within each `<si>`,
 /// but skip `<rPh>` (East Asian phonetic / ruby guide) text, which is not part of
 /// the displayed string.
-fn parse_shared_strings(xml: &str, theme: &ThemeColors, indexed: &[Color]) -> Vec<SharedString> {
+fn parse_shared_strings<'a>(
+    xml: &'a str,
+    theme: &ThemeColors,
+    indexed: &[Color],
+) -> Vec<SharedString> {
     let mut r = Reader::from_str(xml);
     let mut out = Vec::new();
     let mut cur = SharedString::default();
@@ -1193,6 +1199,7 @@ fn parse_shared_strings(xml: &str, theme: &ThemeColors, indexed: &[Color]) -> Ve
     let mut in_si = false;
     let mut in_t = false;
     let mut in_rph = false;
+    let mut t_borrowed: Option<&'a str> = None;
     let mut text_element = String::new();
     loop {
         match r.read_event() {
@@ -1205,6 +1212,7 @@ fn parse_shared_strings(xml: &str, theme: &ThemeColors, indexed: &[Color]) -> Ve
                 b"rPh" => in_rph = true,
                 b"t" => {
                     in_t = true;
+                    t_borrowed = None;
                     text_element.clear();
                 }
                 b"rFont" if run.is_some() => {
@@ -1308,25 +1316,55 @@ fn parse_shared_strings(xml: &str, theme: &ThemeColors, indexed: &[Color]) -> Ve
                 b"rPh" => in_rph = false,
                 b"t" => {
                     if in_si && in_t && !in_rph {
-                        let text = crate::xstring::decode(&text_element);
-                        cur.text.push_str(&text);
-                        if let Some(run) = run.as_mut() {
-                            run.text.push_str(&text);
+                        let raw = t_borrowed.take().unwrap_or(text_element.as_str());
+                        let text = crate::xstring::decode(raw);
+                        if cur.text.is_empty() && run.is_none() {
+                            match text {
+                                std::borrow::Cow::Borrowed(s) => cur.text = s.to_owned(),
+                                std::borrow::Cow::Owned(s) => cur.text = s,
+                            }
+                        } else {
+                            cur.text.push_str(&text);
+                            if let Some(run) = run.as_mut() {
+                                run.text.push_str(&text);
+                            }
                         }
                     }
                     in_t = false;
+                    t_borrowed = None;
                 }
                 _ => {}
             },
             Ok(Event::Text(t)) if in_si && in_t && !in_rph => {
-                // XML 1.0 normalizes raw CR/CRLF before ST_Xstring decoding.
-                // Numeric character references are appended separately below.
-                text_element.push_str(&t.xml10_content());
+                // Fast path: borrow the single text chunk directly when it has
+                // no CR characters needing XML 1.0 line-ending normalization.
+                if t_borrowed.is_none() && text_element.is_empty() {
+                    match t.into_inner() {
+                        std::borrow::Cow::Borrowed(s) if !s.as_bytes().contains(&b'\r') => {
+                            t_borrowed = Some(s);
+                        }
+                        other => {
+                            let bt = quick_xml::events::BytesText::from_escaped(other);
+                            text_element.push_str(&bt.xml10_content());
+                        }
+                    }
+                } else {
+                    if let Some(prev) = t_borrowed.take() {
+                        text_element.push_str(prev);
+                    }
+                    text_element.push_str(&t.xml10_content());
+                }
             }
             Ok(Event::GeneralRef(reference)) if in_si && in_t && !in_rph => {
+                if let Some(prev) = t_borrowed.take() {
+                    text_element.push_str(prev);
+                }
                 append_general_ref(&mut text_element, &reference);
             }
             Ok(Event::CData(t)) if in_si && in_t && !in_rph => {
+                if let Some(prev) = t_borrowed.take() {
+                    text_element.push_str(prev);
+                }
                 text_element.push_str(&t.xml10_content());
             }
             Ok(Event::Eof) | Err(_) => break,

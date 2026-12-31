@@ -327,7 +327,19 @@ fn image_extension(format: ImageFmt) -> &'static str {
 impl Workbook {
     /// Flatten every worksheet to text, each prefixed with `# <name>`.
     pub fn text(&self) -> String {
-        let mut out = String::new();
+        let mut capacity = 0usize;
+        let mut first = true;
+        for sheet in self.sheets.iter().filter(|s| s.is_worksheet) {
+            if !first {
+                capacity = capacity.saturating_add(1);
+            }
+            first = false;
+            capacity = capacity
+                .saturating_add(sheet.name.len())
+                .saturating_add(4)
+                .saturating_add(sheet.estimated_text_bytes());
+        }
+        let mut out = String::with_capacity(capacity);
         for sheet in self.sheets.iter().filter(|s| s.is_worksheet) {
             if !out.is_empty() {
                 out.push('\n');
@@ -335,7 +347,7 @@ impl Workbook {
             out.push_str("# ");
             out.push_str(&sheet.name);
             out.push('\n');
-            out.push_str(&sheet.to_text());
+            sheet.push_text_into(&mut out);
             out.push('\n');
         }
         out

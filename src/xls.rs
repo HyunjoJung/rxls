@@ -26,8 +26,8 @@ use worksheet::{
     apply_sheet_page_setups, apply_wsbool_outline, decode_cell_indexed, decode_string_cell,
     formula_context, parse_dv, parse_formula_definition, parse_hlink, parse_mergecells,
     parse_note_obj_id, parse_note_sh, parse_pane_freeze, parse_sheet_ext_tab_color, parse_txo_text,
-    parse_window2, retain_blank_cell_styles, FormulaDefinitions, PendingFormula,
-    StaticFormulaCache, XlsPageSetup, XlsSheetDefaults, XlsStyleSink,
+    parse_window2, retain_blank_cell_styles, FormulaDefinitions, NonSharedFormulaCache,
+    PendingFormula, XlsPageSetup, XlsSheetDefaults, XlsStyleSink,
 };
 #[cfg(test)]
 use worksheet::{
@@ -418,7 +418,8 @@ pub(crate) fn open_with_options(bytes: &[u8], options: &crate::OpenOptions) -> R
     let mut cur_sheet: Option<usize> = None;
     let mut last_formula: Option<PendingFormula> = None;
     let mut formula_definitions = FormulaDefinitions::new();
-    let mut static_formula_cache = StaticFormulaCache::new();
+    let mut non_shared_cache = NonSharedFormulaCache::new();
+    let mut ptg_scratch = crate::ptg::PtgScratch::default();
     let mut formats = Formats::default();
     let mut xls_styles = XlsStyles::default();
     let mut palette = BIFF_DEFAULT_PALETTE;
@@ -717,7 +718,7 @@ pub(crate) fn open_with_options(bytes: &[u8], options: &crate::OpenOptions) -> R
                 }
             }
             TXO => {
-                let mut chunks: Vec<&[u8]> = vec![data];
+                let mut extra_chunks: Vec<&[u8]> = Vec::new();
                 while pos + 4 <= wb.len() {
                     if u16le(&wb, pos) != Some(CONTINUE) {
                         break;
@@ -728,9 +729,18 @@ pub(crate) fn open_with_options(bytes: &[u8], options: &crate::OpenOptions) -> R
                     if cend > wb.len() {
                         break;
                     }
-                    chunks.push(&wb[cstart..cend]);
+                    if extra_chunks.is_empty() {
+                        extra_chunks.push(data);
+                    }
+                    extra_chunks.push(&wb[cstart..cend]);
                     pos = cend;
                 }
+                let single = [data];
+                let chunks: &[&[u8]] = if extra_chunks.is_empty() {
+                    &single
+                } else {
+                    &extra_chunks
+                };
                 if depth == 1 {
                     if let Some(si) = cur_sheet.filter(|&si| {
                         si < sheets.len() && sheet_selected.get(si).copied().unwrap_or(false)
@@ -746,7 +756,7 @@ pub(crate) fn open_with_options(bytes: &[u8], options: &crate::OpenOptions) -> R
                                 }
                             };
                             if let Some(text) =
-                                parse_txo_text(&chunks, &mut wb_budget.text_remaining)
+                                parse_txo_text(chunks, &mut wb_budget.text_remaining)
                                     .filter(|text| !text.is_empty())
                             {
                                 match keyed_note_id {
@@ -909,17 +919,14 @@ pub(crate) fn open_with_options(bytes: &[u8], options: &crate::OpenOptions) -> R
                     if let Some(si) = cur_sheet.filter(|&si| {
                         si < sheets.len() && sheet_selected.get(si).copied().unwrap_or(false)
                     }) {
-                        if let Some(definition) = parse_formula_definition(typ, data) {
+                        if let Some(mut definition) = parse_formula_definition(typ, data) {
                             let key = (si, definition.anchor.0, definition.anchor.1);
-                            if formula_definitions.len() < 65_536 {
-                                formula_definitions.insert(key, definition.clone());
-                            }
                             apply_formula_definition_indexed(
                                 si,
-                                &definition,
+                                &mut definition,
                                 &mut sheets[si].cells,
                                 Some(&sheet_formula_indices[si]),
-                                &mut static_formula_cache,
+                                &mut ptg_scratch,
                                 &mut last_formula,
                                 &mut wb_budget.text_remaining,
                                 &mut wb_budget.formula_work_remaining,
@@ -929,6 +936,9 @@ pub(crate) fn open_with_options(bytes: &[u8], options: &crate::OpenOptions) -> R
                                 &external_names,
                                 &formula_names,
                             );
+                            if formula_definitions.len() < 65_536 {
+                                formula_definitions.insert(key, definition);
+                            }
                         }
                     }
                 }
@@ -955,7 +965,7 @@ pub(crate) fn open_with_options(bytes: &[u8], options: &crate::OpenOptions) -> R
                 // body plus any following CONTINUE bodies into one logical
                 // byte stream before decoding — otherwise a long label or
                 // formula-string is silently truncated at the record cap.
-                let mut chunks: Vec<&[u8]> = vec![data];
+                let mut extra_chunks: Vec<&[u8]> = Vec::new();
                 while pos + 4 <= wb.len() {
                     if u16le(&wb, pos) != Some(CONTINUE) {
                         break;
@@ -966,13 +976,22 @@ pub(crate) fn open_with_options(bytes: &[u8], options: &crate::OpenOptions) -> R
                     if cend > wb.len() {
                         break;
                     }
-                    chunks.push(&wb[cstart..cend]);
+                    if extra_chunks.is_empty() {
+                        extra_chunks.push(data);
+                    }
+                    extra_chunks.push(&wb[cstart..cend]);
                     pos = cend;
                 }
                 if depth == 1 {
                     if let Some(si) = cur_sheet.filter(|&si| {
                         si < sheets.len() && sheet_selected.get(si).copied().unwrap_or(false)
                     }) {
+                        let single = [data];
+                        let chunks: &[&[u8]] = if extra_chunks.is_empty() {
+                            &single
+                        } else {
+                            &extra_chunks
+                        };
                         let sheet = &mut sheets[si];
                         let mut style_sink = XlsStyleSink {
                             cell_styles: &mut sheet.cell_styles,
@@ -980,7 +999,7 @@ pub(crate) fn open_with_options(bytes: &[u8], options: &crate::OpenOptions) -> R
                         };
                         decode_string_cell(
                             typ,
-                            &chunks,
+                            chunks,
                             si,
                             &mut sheet.cells,
                             &mut style_sink,
@@ -988,14 +1007,14 @@ pub(crate) fn open_with_options(bytes: &[u8], options: &crate::OpenOptions) -> R
                             &mut last_formula,
                             ctx,
                             &mut wb_budget.text_remaining,
-                            &formats,
+                            &mut formats,
                             &xls_styles,
                             &mut wb_budget.style_remaining,
                         );
                     }
                 }
             }
-            _ => {
+            LABELSST | NUMBER | RK | MULRK | BOOLERR | FORMULA | FORMULA_ALT => {
                 // Cell records live at the top level of a worksheet
                 // substream (depth 1). Records nested inside an embedded
                 // chart / pivot substream (depth > 1) are skipped so their
@@ -1019,7 +1038,7 @@ pub(crate) fn open_with_options(bytes: &[u8], options: &crate::OpenOptions) -> R
                             &mut style_sink,
                             &mut sheet_formula_indices[si],
                             &mut last_formula,
-                            &formats,
+                            &mut formats,
                             &mut wb_budget.text_remaining,
                             &mut wb_budget.formula_work_remaining,
                             &xls_styles,
@@ -1030,11 +1049,13 @@ pub(crate) fn open_with_options(bytes: &[u8], options: &crate::OpenOptions) -> R
                             &formula_names,
                             ctx,
                             &formula_definitions,
-                            &static_formula_cache,
+                            &mut non_shared_cache,
+                            &mut ptg_scratch,
                         );
                     }
                 }
             }
+            _ => {}
         }
     }
     if !saw_global_header {

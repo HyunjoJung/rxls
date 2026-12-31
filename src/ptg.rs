@@ -222,34 +222,16 @@ fn push_ref_a1(
     push_u32(out, (row + 1) as u32);
 }
 
+#[cfg(test)]
 fn ref_a1(row: u32, col_packed: u16, context: &Context<'_>, relative_payload: bool) -> String {
     let mut out = String::with_capacity(12);
     push_ref_a1(&mut out, row, col_packed, context, relative_payload);
     out
 }
 
-fn area_a1(
-    r0: u32,
-    c0: u16,
-    r1: u32,
-    c1: u16,
-    context: &Context<'_>,
-    relative_payload: bool,
-) -> String {
-    let mut out = String::with_capacity(24);
-    push_ref_a1(&mut out, r0, c0, context, relative_payload);
-    out.push(':');
-    push_ref_a1(&mut out, r1, c1, context, relative_payload);
-    out
-}
-
 fn sign_extend(value: u32, bits: u32) -> i64 {
     let shift = 64 - bits;
     ((i64::from(value)) << shift) >> shift
-}
-
-fn absolute_a1(row: u32, col: u16) -> String {
-    ref_a1(row, col & 0x3FFF, &Context::new(true), false)
 }
 
 fn bounded_name(name: &str) -> &str {
@@ -362,7 +344,65 @@ pub(crate) fn decompile_parsed_with_meta(
     rgb_extra: &[u8],
     context: &Context<'_>,
 ) -> (String, bool, usize) {
-    decompile_impl(rgce, rgb_extra, context)
+    let mut scratch = PtgScratch::default();
+    decompile_parsed_with_meta_scratch(rgce, rgb_extra, context, &mut scratch)
+}
+
+/// Decompile a parsed formula reusing caller-owned scratch buffers so hot
+/// worksheet formula loops avoid per-formula heap allocations.
+pub(crate) fn decompile_parsed_with_meta_scratch(
+    rgce: &[u8],
+    rgb_extra: &[u8],
+    context: &Context<'_>,
+    scratch: &mut PtgScratch,
+) -> (String, bool, usize) {
+    let outcome = decompile_ast(rgce, rgb_extra, context, scratch);
+    let formula = match outcome.status {
+        AstStatus::BudgetExceeded => String::new(),
+        AstStatus::Complete => scratch.emit_top(false),
+        AstStatus::Partial => scratch.emit_top(true),
+    };
+    (formula, outcome.used_relative_ref, outcome.work_bytes)
+}
+
+/// Compile a `SHRFMLA` definition once at its anchor coordinate, returning both
+/// the anchor formula string and (when the formula contains relative tokens and
+/// decompiled cleanly) a reusable template for O(segments) follower rendering.
+pub(crate) fn compile_shared_formula_scratch(
+    rgce: &[u8],
+    rgb_extra: &[u8],
+    context: &Context<'_>,
+    scratch: &mut PtgScratch,
+) -> (String, bool, usize, Option<CompiledSharedFormula>) {
+    let outcome = decompile_ast(rgce, rgb_extra, context, scratch);
+    match outcome.status {
+        AstStatus::BudgetExceeded => (
+            String::new(),
+            outcome.used_relative_ref,
+            outcome.work_bytes,
+            None,
+        ),
+        AstStatus::Partial => (
+            scratch.emit_top(true),
+            outcome.used_relative_ref,
+            outcome.work_bytes,
+            None,
+        ),
+        AstStatus::Complete => {
+            let formula = scratch.emit_top(false);
+            let template = if outcome.used_relative_ref && !context.name_formula {
+                scratch.build_shared_template(context.biff12, outcome.work_bytes)
+            } else {
+                None
+            };
+            (
+                formula,
+                outcome.used_relative_ref,
+                outcome.work_bytes,
+                template,
+            )
+        }
+    }
 }
 
 pub(crate) fn decompile_detailed(
@@ -370,7 +410,9 @@ pub(crate) fn decompile_detailed(
     rgb_extra: &[u8],
     context: &Context<'_>,
 ) -> DecompileResult {
-    let (formula, _, _) = decompile_impl(rgce, rgb_extra, context);
+    let mut scratch = PtgScratch::default();
+    let (formula, _, _) =
+        decompile_parsed_with_meta_scratch(rgce, rgb_extra, context, &mut scratch);
     let diagnostics = if formula.starts_with("_xlfn.RXLS_PARTIAL(") {
         vec![FormulaDiagnostic {
             kind: FormulaDiagnosticKind::IncompleteTokenStream,
@@ -384,27 +426,409 @@ pub(crate) fn decompile_detailed(
     }
 }
 
-fn decompile_impl(rgce: &[u8], rgb_extra: &[u8], context: &Context<'_>) -> (String, bool, usize) {
+#[derive(Clone, Copy)]
+enum NodeKind {
+    Static(&'static str),
+    Slice {
+        start: u32,
+        len: u32,
+    },
+    RelRef {
+        start: u32,
+        len: u32,
+        row: u32,
+        col_packed: u16,
+    },
+    RelArea {
+        start: u32,
+        len: u32,
+        r0: u32,
+        c0: u16,
+        r1: u32,
+        c1: u16,
+    },
+    Unary {
+        prefix: &'static str,
+        suffix: &'static str,
+        child: u32,
+    },
+    Binary {
+        op: &'static str,
+        left: u32,
+        right: u32,
+    },
+    Call {
+        prefix: &'static str,
+        cetab_id: Option<u32>,
+        args_start: u32,
+        args_len: u16,
+    },
+}
+
+#[derive(Clone, Copy)]
+struct Node {
+    kind: NodeKind,
+    byte_len: usize,
+}
+
+#[derive(Clone, Copy)]
+enum EmitStep {
+    Node(u32),
+    Str(&'static str),
+}
+
+/// Reusable scratch arenas for [`decompile_parsed_with_meta_scratch`] and
+/// [`compile_shared_formula_scratch`].
+#[derive(Default)]
+pub(crate) struct PtgScratch {
+    nodes: Vec<Node>,
+    arg_pool: Vec<u32>,
+    text_buf: String,
+    stack: Vec<u32>,
+    emit_stack: Vec<EmitStep>,
+    utf16_buf: Vec<u16>,
+}
+
+impl PtgScratch {
+    fn clear(&mut self) {
+        self.nodes.clear();
+        self.arg_pool.clear();
+        self.text_buf.clear();
+        self.stack.clear();
+        self.emit_stack.clear();
+    }
+
+    #[inline]
+    fn push_node(&mut self, kind: NodeKind, byte_len: usize) -> u32 {
+        let idx = self.nodes.len() as u32;
+        self.nodes.push(Node { kind, byte_len });
+        idx
+    }
+
+    fn emit_top(&mut self, partial: bool) -> String {
+        let Some(&root) = self.stack.last() else {
+            return if partial {
+                "_xlfn.RXLS_PARTIAL()".to_string()
+            } else {
+                String::new()
+            };
+        };
+        let root_len = self.nodes[root as usize].byte_len;
+        if root_len == 0 {
+            return if partial {
+                "_xlfn.RXLS_PARTIAL()".to_string()
+            } else {
+                String::new()
+            };
+        }
+        let extra = if partial {
+            "_xlfn.RXLS_PARTIAL()".len()
+        } else {
+            0
+        };
+        let mut out = String::with_capacity(root_len.saturating_add(extra));
+        if partial {
+            out.push_str("_xlfn.RXLS_PARTIAL(");
+        }
+        self.emit_stack.clear();
+        self.emit_stack.push(EmitStep::Node(root));
+        while let Some(step) = self.emit_stack.pop() {
+            match step {
+                EmitStep::Str(s) => out.push_str(s),
+                EmitStep::Node(idx) => match self.nodes[idx as usize].kind {
+                    NodeKind::Static(s) => out.push_str(s),
+                    NodeKind::Slice { start, len }
+                    | NodeKind::RelRef { start, len, .. }
+                    | NodeKind::RelArea { start, len, .. } => {
+                        let s = start as usize;
+                        out.push_str(&self.text_buf[s..s + len as usize]);
+                    }
+                    NodeKind::Unary {
+                        prefix,
+                        suffix,
+                        child,
+                    } => {
+                        if !suffix.is_empty() {
+                            self.emit_stack.push(EmitStep::Str(suffix));
+                        }
+                        self.emit_stack.push(EmitStep::Node(child));
+                        if !prefix.is_empty() {
+                            out.push_str(prefix);
+                        }
+                    }
+                    NodeKind::Binary { op, left, right } => {
+                        self.emit_stack.push(EmitStep::Node(right));
+                        self.emit_stack.push(EmitStep::Str(op));
+                        self.emit_stack.push(EmitStep::Node(left));
+                    }
+                    NodeKind::Call {
+                        prefix,
+                        cetab_id,
+                        args_start,
+                        args_len,
+                    } => {
+                        out.push_str(prefix);
+                        if let Some(num) = cetab_id {
+                            push_u32(&mut out, num);
+                        }
+                        out.push('(');
+                        self.emit_stack.push(EmitStep::Str(")"));
+                        let start = args_start as usize;
+                        let count = usize::from(args_len);
+                        for k in (0..count).rev() {
+                            self.emit_stack
+                                .push(EmitStep::Node(self.arg_pool[start + k]));
+                            if k > 0 {
+                                self.emit_stack.push(EmitStep::Str(","));
+                            }
+                        }
+                    }
+                },
+            }
+        }
+        if partial {
+            out.push(')');
+        }
+        out
+    }
+
+    fn build_shared_template(
+        &mut self,
+        biff12: bool,
+        work_bytes: usize,
+    ) -> Option<CompiledSharedFormula> {
+        let &root = self.stack.last()?;
+        let root_len = self.nodes[root as usize].byte_len;
+        if root_len == 0 {
+            return None;
+        }
+        let mut text = String::with_capacity(root_len);
+        let mut pieces: Vec<SharedPiece> = Vec::new();
+        let mut rel_ref_count = 0usize;
+        let push_lit = |text: &mut String, pieces: &mut Vec<SharedPiece>, s: &str| {
+            if s.is_empty() {
+                return;
+            }
+            let start = text.len();
+            text.push_str(s);
+            let added = s.len();
+            if let Some(SharedPiece::Literal { len, .. }) = pieces.last_mut() {
+                *len = len.saturating_add(added as u32);
+            } else {
+                pieces.push(SharedPiece::Literal {
+                    start: start as u32,
+                    len: added as u32,
+                });
+            }
+        };
+
+        self.emit_stack.clear();
+        self.emit_stack.push(EmitStep::Node(root));
+        while let Some(step) = self.emit_stack.pop() {
+            match step {
+                EmitStep::Str(s) => push_lit(&mut text, &mut pieces, s),
+                EmitStep::Node(idx) => match self.nodes[idx as usize].kind {
+                    NodeKind::Static(s) => push_lit(&mut text, &mut pieces, s),
+                    NodeKind::Slice { start, len } => {
+                        let s = start as usize;
+                        push_lit(&mut text, &mut pieces, &self.text_buf[s..s + len as usize]);
+                    }
+                    NodeKind::RelRef {
+                        row, col_packed, ..
+                    } => {
+                        pieces.push(SharedPiece::RelRef { row, col_packed });
+                        rel_ref_count += 1;
+                    }
+                    NodeKind::RelArea { r0, c0, r1, c1, .. } => {
+                        pieces.push(SharedPiece::RelRef {
+                            row: r0,
+                            col_packed: c0,
+                        });
+                        push_lit(&mut text, &mut pieces, ":");
+                        pieces.push(SharedPiece::RelRef {
+                            row: r1,
+                            col_packed: c1,
+                        });
+                        rel_ref_count += 2;
+                    }
+                    NodeKind::Unary {
+                        prefix,
+                        suffix,
+                        child,
+                    } => {
+                        if !suffix.is_empty() {
+                            self.emit_stack.push(EmitStep::Str(suffix));
+                        }
+                        self.emit_stack.push(EmitStep::Node(child));
+                        if !prefix.is_empty() {
+                            push_lit(&mut text, &mut pieces, prefix);
+                        }
+                    }
+                    NodeKind::Binary { op, left, right } => {
+                        self.emit_stack.push(EmitStep::Node(right));
+                        self.emit_stack.push(EmitStep::Str(op));
+                        self.emit_stack.push(EmitStep::Node(left));
+                    }
+                    NodeKind::Call {
+                        prefix,
+                        cetab_id,
+                        args_start,
+                        args_len,
+                    } => {
+                        push_lit(&mut text, &mut pieces, prefix);
+                        if let Some(num) = cetab_id {
+                            let start = text.len();
+                            push_u32(&mut text, num);
+                            let added = text.len() - start;
+                            if let Some(SharedPiece::Literal { len, .. }) = pieces.last_mut() {
+                                *len = len.saturating_add(added as u32);
+                            } else {
+                                pieces.push(SharedPiece::Literal {
+                                    start: start as u32,
+                                    len: added as u32,
+                                });
+                            }
+                        }
+                        push_lit(&mut text, &mut pieces, "(");
+                        self.emit_stack.push(EmitStep::Str(")"));
+                        let start = args_start as usize;
+                        let count = usize::from(args_len);
+                        for k in (0..count).rev() {
+                            self.emit_stack
+                                .push(EmitStep::Node(self.arg_pool[start + k]));
+                            if k > 0 {
+                                self.emit_stack.push(EmitStep::Str(","));
+                            }
+                        }
+                    }
+                },
+            }
+        }
+        Some(CompiledSharedFormula {
+            text,
+            pieces,
+            rel_ref_count,
+            biff12,
+            work_bytes,
+        })
+    }
+}
+
+#[derive(Clone, Copy)]
+enum SharedPiece {
+    Literal { start: u32, len: u32 },
+    RelRef { row: u32, col_packed: u16 },
+}
+
+/// Pre-compiled `SHRFMLA` template that renders follower cells at `(row, col)`
+/// in a single linear pass without re-parsing `rgce`.
+pub(crate) struct CompiledSharedFormula {
+    text: String,
+    pieces: Vec<SharedPiece>,
+    rel_ref_count: usize,
+    biff12: bool,
+    work_bytes: usize,
+}
+
+impl CompiledSharedFormula {
+    /// Cumulative decompilation work bytes measured on the anchor formula.
+    #[inline]
+    pub(crate) fn work_bytes(&self) -> usize {
+        self.work_bytes
+    }
+
+    /// Instantiate this shared formula for a follower cell at `(row, col)`.
+    pub(crate) fn render(&self, row: u32, col: u16) -> String {
+        let context = Context {
+            biff12: self.biff12,
+            biff5: false,
+            name_formula: false,
+            base_row: row,
+            base_col: col,
+            sheet_names: &[],
+            extern_sheets: &[],
+            external_names: &[],
+            defined_names: &[],
+        };
+        let cap = self
+            .text
+            .len()
+            .saturating_add(self.rel_ref_count.saturating_mul(8))
+            .min(crate::limits::MAX_FORMULA_DECOMPILE_BYTES);
+        let mut out = String::with_capacity(cap);
+        for &piece in &self.pieces {
+            match piece {
+                SharedPiece::Literal { start, len } => {
+                    let s = start as usize;
+                    out.push_str(&self.text[s..s + len as usize]);
+                }
+                SharedPiece::RelRef {
+                    row: r,
+                    col_packed: c,
+                } => {
+                    push_ref_a1(&mut out, r, c, &context, true);
+                }
+            }
+            if out.len() > crate::limits::MAX_FORMULA_DECOMPILE_BYTES {
+                return String::new();
+            }
+        }
+        out
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum AstStatus {
+    Complete,
+    Partial,
+    BudgetExceeded,
+}
+
+struct AstOutcome {
+    status: AstStatus,
+    used_relative_ref: bool,
+    work_bytes: usize,
+}
+
+fn decimal_digits_len(mut value: u32) -> usize {
+    let mut len = 1usize;
+    while value >= 10 {
+        value /= 10;
+        len += 1;
+    }
+    len
+}
+
+fn decompile_ast(
+    rgce: &[u8],
+    rgb_extra: &[u8],
+    context: &Context<'_>,
+    scratch: &mut PtgScratch,
+) -> AstOutcome {
     use crate::limits::{MAX_FORMULA_DECOMPILE_BYTES, MAX_PTG_RGCE_BYTES, MAX_PTG_WORK_BYTES};
     const MAX_PTG_STACK_ITEMS: usize = 2_048;
 
+    scratch.clear();
     if rgce.len() > MAX_PTG_RGCE_BYTES {
-        return (String::new(), false, rgce.len().min(MAX_PTG_WORK_BYTES));
+        return AstOutcome {
+            status: AstStatus::BudgetExceeded,
+            used_relative_ref: false,
+            work_bytes: rgce.len().min(MAX_PTG_WORK_BYTES),
+        };
     }
 
-    let mut stack: Vec<String> = Vec::with_capacity(16);
     let mut stack_bytes = 0usize;
     let mut work_bytes = 0usize;
     let mut used_relative_ref = false;
 
-    let push_item = |stack: &mut Vec<String>,
-                     stack_bytes: &mut usize,
-                     work_bytes: &mut usize,
-                     item: String|
+    let push_checked = |scratch: &mut PtgScratch,
+                        stack_bytes: &mut usize,
+                        work_bytes: &mut usize,
+                        kind: NodeKind,
+                        len: usize|
      -> bool {
-        let len = item.len();
         let item_work = len.max(std::mem::size_of::<String>());
-        if stack.len() >= MAX_PTG_STACK_ITEMS
+        if scratch.stack.len() >= MAX_PTG_STACK_ITEMS
             || stack_bytes.saturating_add(len) > MAX_FORMULA_DECOMPILE_BYTES
             || work_bytes.saturating_add(item_work) > MAX_PTG_WORK_BYTES
         {
@@ -412,7 +836,8 @@ fn decompile_impl(rgce: &[u8], rgb_extra: &[u8], context: &Context<'_>) -> (Stri
         }
         *stack_bytes += len;
         *work_bytes += item_work;
-        stack.push(item);
+        let idx = scratch.push_node(kind, len);
+        scratch.stack.push(idx);
         true
     };
 
@@ -442,20 +867,36 @@ fn decompile_impl(rgce: &[u8], rgb_extra: &[u8], context: &Context<'_>) -> (Stri
                     0x0E => "<>",
                     _ => "?",
                 };
-                let (Some(b), Some(mut a)) = (stack.pop(), stack.pop()) else {
-                    return (joined(&stack), used_relative_ref, work_bytes);
+                let (Some(b), Some(a)) = (scratch.stack.pop(), scratch.stack.pop()) else {
+                    return AstOutcome {
+                        status: AstStatus::Partial,
+                        used_relative_ref,
+                        work_bytes,
+                    };
                 };
-                let added = op.len().saturating_add(b.len());
+                let b_len = scratch.nodes[b as usize].byte_len;
+                let a_len = scratch.nodes[a as usize].byte_len;
+                let added = op.len().saturating_add(b_len);
                 if stack_bytes.saturating_add(op.len()) > MAX_FORMULA_DECOMPILE_BYTES
                     || work_bytes.saturating_add(added) > MAX_PTG_WORK_BYTES
                 {
-                    return (String::new(), used_relative_ref, work_bytes);
+                    return AstOutcome {
+                        status: AstStatus::BudgetExceeded,
+                        used_relative_ref,
+                        work_bytes,
+                    };
                 }
                 stack_bytes += op.len();
                 work_bytes += added;
-                a.push_str(op);
-                a.push_str(&b);
-                stack.push(a);
+                let idx = scratch.push_node(
+                    NodeKind::Binary {
+                        op,
+                        left: a,
+                        right: b,
+                    },
+                    a_len + op.len() + b_len,
+                );
+                scratch.stack.push(idx);
             }
             // Binary reference operators: intersection, union, and range.
             0x0F..=0x11 => {
@@ -465,63 +906,124 @@ fn decompile_impl(rgce: &[u8], rgb_extra: &[u8], context: &Context<'_>) -> (Stri
                     0x11 => ":",
                     _ => "?",
                 };
-                let (Some(b), Some(mut a)) = (stack.pop(), stack.pop()) else {
-                    return (joined(&stack), used_relative_ref, work_bytes);
+                let (Some(b), Some(a)) = (scratch.stack.pop(), scratch.stack.pop()) else {
+                    return AstOutcome {
+                        status: AstStatus::Partial,
+                        used_relative_ref,
+                        work_bytes,
+                    };
                 };
-                let added = op.len().saturating_add(b.len());
+                let b_len = scratch.nodes[b as usize].byte_len;
+                let a_len = scratch.nodes[a as usize].byte_len;
+                let added = op.len().saturating_add(b_len);
                 if stack_bytes.saturating_add(op.len()) > MAX_FORMULA_DECOMPILE_BYTES
                     || work_bytes.saturating_add(added) > MAX_PTG_WORK_BYTES
                 {
-                    return (String::new(), used_relative_ref, work_bytes);
+                    return AstOutcome {
+                        status: AstStatus::BudgetExceeded,
+                        used_relative_ref,
+                        work_bytes,
+                    };
                 }
                 stack_bytes += op.len();
                 work_bytes += added;
-                a.push_str(op);
-                a.push_str(&b);
-                stack.push(a);
+                let idx = scratch.push_node(
+                    NodeKind::Binary {
+                        op,
+                        left: a,
+                        right: b,
+                    },
+                    a_len + op.len() + b_len,
+                );
+                scratch.stack.push(idx);
             }
             0x12 => {} // PtgUplus — no-op
             0x13 => {
-                if let Some(a) = stack.pop() {
-                    let old_len = a.len();
+                if let Some(a) = scratch.stack.pop() {
+                    let old_len = scratch.nodes[a as usize].byte_len;
                     stack_bytes = stack_bytes.saturating_sub(old_len);
-                    let mut item = String::with_capacity(old_len + 1);
-                    item.push('-');
-                    item.push_str(&a);
-                    if !push_item(&mut stack, &mut stack_bytes, &mut work_bytes, item) {
-                        return (String::new(), used_relative_ref, work_bytes);
+                    let new_len = old_len.saturating_add(1);
+                    if !push_checked(
+                        scratch,
+                        &mut stack_bytes,
+                        &mut work_bytes,
+                        NodeKind::Unary {
+                            prefix: "-",
+                            suffix: "",
+                            child: a,
+                        },
+                        new_len,
+                    ) {
+                        return AstOutcome {
+                            status: AstStatus::BudgetExceeded,
+                            used_relative_ref,
+                            work_bytes,
+                        };
                     }
                 }
             }
             0x14 => {
-                if let Some(mut a) = stack.pop() {
+                if let Some(a) = scratch.stack.pop() {
                     if stack_bytes.saturating_add(1) > MAX_FORMULA_DECOMPILE_BYTES
                         || work_bytes.saturating_add(1) > MAX_PTG_WORK_BYTES
                     {
-                        return (String::new(), used_relative_ref, work_bytes);
+                        return AstOutcome {
+                            status: AstStatus::BudgetExceeded,
+                            used_relative_ref,
+                            work_bytes,
+                        };
                     }
+                    let old_len = scratch.nodes[a as usize].byte_len;
                     stack_bytes += 1;
                     work_bytes += 1;
-                    a.push('%');
-                    stack.push(a);
+                    let idx = scratch.push_node(
+                        NodeKind::Unary {
+                            prefix: "",
+                            suffix: "%",
+                            child: a,
+                        },
+                        old_len + 1,
+                    );
+                    scratch.stack.push(idx);
                 }
             }
             0x15 => {
-                if let Some(a) = stack.pop() {
-                    let old_len = a.len();
+                if let Some(a) = scratch.stack.pop() {
+                    let old_len = scratch.nodes[a as usize].byte_len;
                     stack_bytes = stack_bytes.saturating_sub(old_len);
-                    let mut item = String::with_capacity(old_len + 2);
-                    item.push('(');
-                    item.push_str(&a);
-                    item.push(')');
-                    if !push_item(&mut stack, &mut stack_bytes, &mut work_bytes, item) {
-                        return (String::new(), used_relative_ref, work_bytes);
+                    let new_len = old_len.saturating_add(2);
+                    if !push_checked(
+                        scratch,
+                        &mut stack_bytes,
+                        &mut work_bytes,
+                        NodeKind::Unary {
+                            prefix: "(",
+                            suffix: ")",
+                            child: a,
+                        },
+                        new_len,
+                    ) {
+                        return AstOutcome {
+                            status: AstStatus::BudgetExceeded,
+                            used_relative_ref,
+                            work_bytes,
+                        };
                     }
                 }
             }
             0x16 => {
-                if !push_item(&mut stack, &mut stack_bytes, &mut work_bytes, String::new()) {
-                    return (String::new(), used_relative_ref, work_bytes);
+                if !push_checked(
+                    scratch,
+                    &mut stack_bytes,
+                    &mut work_bytes,
+                    NodeKind::Static(""),
+                    0,
+                ) {
+                    return AstOutcome {
+                        status: AstStatus::BudgetExceeded,
+                        used_relative_ref,
+                        work_bytes,
+                    };
                 }
             } // PtgMissArg
             0x17 => {
@@ -530,64 +1032,140 @@ fn decompile_impl(rgce: &[u8], rgb_extra: &[u8], context: &Context<'_>) -> (Stri
                 // bytes. Legacy bytes are preserved one-to-one here because
                 // the token context intentionally has no workbook decoder.
                 let cch = *rgce.get(i).unwrap_or(&0) as usize;
-                let (text, used) = if context.biff5 {
-                    let s = rgce
-                        .get(i + 1..i + 1 + cch)
-                        .map(|b| b.iter().map(|&c| c as char).collect())
-                        .unwrap_or_default();
-                    (s, 1 + cch)
+                let start = scratch.text_buf.len();
+                scratch.text_buf.push('"');
+                let used = if context.biff5 {
+                    if let Some(bytes) = rgce.get(i + 1..i + 1 + cch) {
+                        for &b in bytes {
+                            let ch = char::from(b);
+                            if ch == '"' {
+                                scratch.text_buf.push_str("\"\"");
+                            } else {
+                                scratch.text_buf.push(ch);
+                            }
+                        }
+                    }
+                    1 + cch
                 } else if rgce.get(i + 1).map_or(0, |g| g & 1) == 1 {
                     let bytes = cch * 2;
-                    let units: Vec<u16> = rgce
-                        .get(i + 2..i + 2 + bytes)
-                        .unwrap_or(&[])
-                        .as_chunks::<2>()
-                        .0
-                        .iter()
-                        .copied()
-                        .map(u16::from_le_bytes)
-                        .collect();
-                    (String::from_utf16_lossy(&units), 2 + bytes)
+                    scratch.utf16_buf.clear();
+                    scratch.utf16_buf.extend(
+                        rgce.get(i + 2..i + 2 + bytes)
+                            .unwrap_or(&[])
+                            .as_chunks::<2>()
+                            .0
+                            .iter()
+                            .copied()
+                            .map(u16::from_le_bytes),
+                    );
+                    for ch in char::decode_utf16(scratch.utf16_buf.iter().copied())
+                        .map(|r| r.unwrap_or(char::REPLACEMENT_CHARACTER))
+                    {
+                        if ch == '"' {
+                            scratch.text_buf.push_str("\"\"");
+                        } else {
+                            scratch.text_buf.push(ch);
+                        }
+                    }
+                    2 + bytes
                 } else {
-                    let s = rgce
-                        .get(i + 2..i + 2 + cch)
-                        .map(|b| b.iter().map(|&c| c as char).collect())
-                        .unwrap_or_default();
-                    (s, 2 + cch)
+                    if let Some(bytes) = rgce.get(i + 2..i + 2 + cch) {
+                        if bytes.is_ascii() && !bytes.contains(&b'"') {
+                            if let Ok(s) = std::str::from_utf8(bytes) {
+                                scratch.text_buf.push_str(s);
+                            }
+                        } else {
+                            for &b in bytes {
+                                let ch = char::from(b);
+                                if ch == '"' {
+                                    scratch.text_buf.push_str("\"\"");
+                                } else {
+                                    scratch.text_buf.push(ch);
+                                }
+                            }
+                        }
+                    }
+                    2 + cch
                 };
-                if !push_item(
-                    &mut stack,
+                scratch.text_buf.push('"');
+                let len = scratch.text_buf.len() - start;
+                if !push_checked(
+                    scratch,
                     &mut stack_bytes,
                     &mut work_bytes,
-                    format!("\"{}\"", text.replace('"', "\"\"")),
+                    NodeKind::Slice {
+                        start: start as u32,
+                        len: len as u32,
+                    },
+                    len,
                 ) {
-                    return (String::new(), used_relative_ref, work_bytes);
+                    return AstOutcome {
+                        status: AstStatus::BudgetExceeded,
+                        used_relative_ref,
+                        work_bytes,
+                    };
                 }
                 i += used;
             }
             0x1C => {
-                if !push_item(&mut stack, &mut stack_bytes, &mut work_bytes, "#ERR".into()) {
-                    return (String::new(), used_relative_ref, work_bytes);
+                if !push_checked(
+                    scratch,
+                    &mut stack_bytes,
+                    &mut work_bytes,
+                    NodeKind::Static("#ERR"),
+                    4,
+                ) {
+                    return AstOutcome {
+                        status: AstStatus::BudgetExceeded,
+                        used_relative_ref,
+                        work_bytes,
+                    };
                 }
                 i += 1;
             }
             0x1D => {
-                let b = rgce.get(i).copied().unwrap_or(0) != 0;
-                if !push_item(
-                    &mut stack,
+                let s = if rgce.get(i).copied().unwrap_or(0) != 0 {
+                    "TRUE"
+                } else {
+                    "FALSE"
+                };
+                if !push_checked(
+                    scratch,
                     &mut stack_bytes,
                     &mut work_bytes,
-                    if b { "TRUE" } else { "FALSE" }.into(),
+                    NodeKind::Static(s),
+                    s.len(),
                 ) {
-                    return (String::new(), used_relative_ref, work_bytes);
+                    return AstOutcome {
+                        status: AstStatus::BudgetExceeded,
+                        used_relative_ref,
+                        work_bytes,
+                    };
                 }
                 i += 1;
             }
             0x1E => {
-                let mut item = String::with_capacity(5);
-                push_u32(&mut item, u32::from(u16le(rgce, i).unwrap_or(0)));
-                if !push_item(&mut stack, &mut stack_bytes, &mut work_bytes, item) {
-                    return (String::new(), used_relative_ref, work_bytes);
+                let start = scratch.text_buf.len();
+                push_u32(
+                    &mut scratch.text_buf,
+                    u32::from(u16le(rgce, i).unwrap_or(0)),
+                );
+                let len = scratch.text_buf.len() - start;
+                if !push_checked(
+                    scratch,
+                    &mut stack_bytes,
+                    &mut work_bytes,
+                    NodeKind::Slice {
+                        start: start as u32,
+                        len: len as u32,
+                    },
+                    len,
+                ) {
+                    return AstOutcome {
+                        status: AstStatus::BudgetExceeded,
+                        used_relative_ref,
+                        work_bytes,
+                    };
                 }
                 i += 2;
             }
@@ -596,13 +1174,24 @@ fn decompile_impl(rgce: &[u8], rgb_extra: &[u8], context: &Context<'_>) -> (Stri
                     .get(i..i + 8)
                     .map(|b| f64::from_le_bytes(b.try_into().unwrap_or([0; 8])))
                     .unwrap_or(0.0);
-                if !push_item(
-                    &mut stack,
+                let start = scratch.text_buf.len();
+                crate::push_formatted_number(&mut scratch.text_buf, f);
+                let len = scratch.text_buf.len() - start;
+                if !push_checked(
+                    scratch,
                     &mut stack_bytes,
                     &mut work_bytes,
-                    crate::format_number(f),
+                    NodeKind::Slice {
+                        start: start as u32,
+                        len: len as u32,
+                    },
+                    len,
                 ) {
-                    return (String::new(), used_relative_ref, work_bytes);
+                    return AstOutcome {
+                        status: AstStatus::BudgetExceeded,
+                        used_relative_ref,
+                        work_bytes,
+                    };
                 }
                 i += 8;
             }
@@ -615,52 +1204,103 @@ fn decompile_impl(rgce: &[u8], rgb_extra: &[u8], context: &Context<'_>) -> (Stri
                         u32le(rgce, i),
                         u32le(rgb_extra, extra_i).and_then(|col| u16::try_from(col).ok()),
                     ) else {
-                        return (joined(&stack), used_relative_ref, work_bytes);
+                        return AstOutcome {
+                            status: AstStatus::Partial,
+                            used_relative_ref,
+                            work_bytes,
+                        };
                     };
                     extra_i += 4;
                     (row, col, 4)
                 } else {
                     let (Some(row), Some(col)) = (u16le(rgce, i), u16le(rgce, i + 2)) else {
-                        return (joined(&stack), used_relative_ref, work_bytes);
+                        return AstOutcome {
+                            status: AstStatus::Partial,
+                            used_relative_ref,
+                            work_bytes,
+                        };
                     };
                     (u32::from(row), col, 4)
                 };
                 i += used;
-                if !push_item(
-                    &mut stack,
+                let start = scratch.text_buf.len();
+                scratch.text_buf.push_str("_xlfn.RXLS_SHARED(");
+                push_ref_a1(
+                    &mut scratch.text_buf,
+                    row,
+                    col & 0x3FFF,
+                    &Context::new(true),
+                    false,
+                );
+                scratch.text_buf.push(')');
+                let len = scratch.text_buf.len() - start;
+                if !push_checked(
+                    scratch,
                     &mut stack_bytes,
                     &mut work_bytes,
-                    format!("_xlfn.RXLS_SHARED({})", absolute_a1(row, col)),
+                    NodeKind::Slice {
+                        start: start as u32,
+                        len: len as u32,
+                    },
+                    len,
                 ) {
-                    return (String::new(), used_relative_ref, work_bytes);
+                    return AstOutcome {
+                        status: AstStatus::BudgetExceeded,
+                        used_relative_ref,
+                        work_bytes,
+                    };
                 }
             }
             // PtgAttr control/display tokens. Most do not alter the RPN stack;
             // PtgAttrSum is the compact SUM(one-argument) encoding.
             0x19 => {
                 let (Some(flags), Some(value)) = (rgce.get(i).copied(), u16le(rgce, i + 1)) else {
-                    return (joined(&stack), used_relative_ref, work_bytes);
+                    return AstOutcome {
+                        status: AstStatus::Partial,
+                        used_relative_ref,
+                        work_bytes,
+                    };
                 };
                 i += 3;
                 if flags & 0x04 != 0 {
                     let offsets = usize::from(value).saturating_add(1);
                     let bytes = offsets.saturating_mul(2);
                     if rgce.get(i..i.saturating_add(bytes)).is_none() {
-                        return (joined(&stack), used_relative_ref, work_bytes);
+                        return AstOutcome {
+                            status: AstStatus::Partial,
+                            used_relative_ref,
+                            work_bytes,
+                        };
                     }
                     i += bytes;
                 }
                 if flags & 0x10 != 0 {
-                    let Some(arg) = stack.pop() else {
-                        return (joined(&stack), used_relative_ref, work_bytes);
+                    let Some(arg) = scratch.stack.pop() else {
+                        return AstOutcome {
+                            status: AstStatus::Partial,
+                            used_relative_ref,
+                            work_bytes,
+                        };
                     };
-                    stack_bytes = stack_bytes.saturating_sub(arg.len());
-                    let mut item = String::with_capacity(arg.len() + 5);
-                    item.push_str("SUM(");
-                    item.push_str(&arg);
-                    item.push(')');
-                    if !push_item(&mut stack, &mut stack_bytes, &mut work_bytes, item) {
-                        return (String::new(), used_relative_ref, work_bytes);
+                    let old_len = scratch.nodes[arg as usize].byte_len;
+                    stack_bytes = stack_bytes.saturating_sub(old_len);
+                    let new_len = old_len.saturating_add(5);
+                    if !push_checked(
+                        scratch,
+                        &mut stack_bytes,
+                        &mut work_bytes,
+                        NodeKind::Unary {
+                            prefix: "SUM(",
+                            suffix: ")",
+                            child: arg,
+                        },
+                        new_len,
+                    ) {
+                        return AstOutcome {
+                            status: AstStatus::BudgetExceeded,
+                            used_relative_ref,
+                            work_bytes,
+                        };
                     }
                 }
             }
@@ -669,43 +1309,104 @@ fn decompile_impl(rgce: &[u8], rgb_extra: &[u8], context: &Context<'_>) -> (Stri
             0x20 | 0x40 | 0x60 => {
                 let bytes = if context.biff12 { 14 } else { 7 };
                 if rgce.get(i..i + bytes).is_none() {
-                    return (joined(&stack), used_relative_ref, work_bytes);
+                    return AstOutcome {
+                        status: AstStatus::Partial,
+                        used_relative_ref,
+                        work_bytes,
+                    };
                 }
                 i += bytes;
-                let item = parse_array_constant(rgb_extra, &mut extra_i, context.biff12)
-                    .unwrap_or_else(|| "{#ARRAY!}".to_string());
-                if !push_item(&mut stack, &mut stack_bytes, &mut work_bytes, item) {
-                    return (String::new(), used_relative_ref, work_bytes);
+                let (kind, len) =
+                    match parse_array_constant(rgb_extra, &mut extra_i, context.biff12) {
+                        Some(item) => {
+                            let start = scratch.text_buf.len();
+                            scratch.text_buf.push_str(&item);
+                            let len = item.len();
+                            (
+                                NodeKind::Slice {
+                                    start: start as u32,
+                                    len: len as u32,
+                                },
+                                len,
+                            )
+                        }
+                        None => (NodeKind::Static("{#ARRAY!}"), 9),
+                    };
+                if !push_checked(scratch, &mut stack_bytes, &mut work_bytes, kind, len) {
+                    return AstOutcome {
+                        status: AstStatus::BudgetExceeded,
+                        used_relative_ref,
+                        work_bytes,
+                    };
                 }
             }
             // PtgName (class 0x23/0x43/0x63): defined-name index + reserved.
             0x23 | 0x43 | 0x63 => {
                 let Some(index) = u32le(rgce, i) else {
-                    return (joined(&stack), used_relative_ref, work_bytes);
+                    return AstOutcome {
+                        status: AstStatus::Partial,
+                        used_relative_ref,
+                        work_bytes,
+                    };
                 };
-                let name = index
+                let start = scratch.text_buf.len();
+                match index
                     .checked_sub(1)
-                    .and_then(|index| usize::try_from(index).ok())
-                    .and_then(|index| context.defined_names.get(index))
-                    .map(|name| bounded_name(name).to_string())
-                    .unwrap_or_else(|| format!("Name{index}"));
-                if !push_item(&mut stack, &mut stack_bytes, &mut work_bytes, name) {
-                    return (String::new(), used_relative_ref, work_bytes);
+                    .and_then(|idx| usize::try_from(idx).ok())
+                    .and_then(|idx| context.defined_names.get(idx))
+                {
+                    Some(name) => scratch.text_buf.push_str(bounded_name(name)),
+                    None => {
+                        scratch.text_buf.push_str("Name");
+                        push_u32(&mut scratch.text_buf, index);
+                    }
+                }
+                let len = scratch.text_buf.len() - start;
+                if !push_checked(
+                    scratch,
+                    &mut stack_bytes,
+                    &mut work_bytes,
+                    NodeKind::Slice {
+                        start: start as u32,
+                        len: len as u32,
+                    },
+                    len,
+                ) {
+                    return AstOutcome {
+                        status: AstStatus::BudgetExceeded,
+                        used_relative_ref,
+                        work_bytes,
+                    };
                 }
                 i += 4;
             }
             // PtgRef (class 0x24/0x44/0x64): a RgceLoc (row, packed col).
             0x24 | 0x44 | 0x64 => {
                 let Some((row, col, n)) = read_loc(rgce, i, context.biff12) else {
-                    return (joined(&stack), used_relative_ref, work_bytes);
+                    return AstOutcome {
+                        status: AstStatus::Partial,
+                        used_relative_ref,
+                        work_bytes,
+                    };
                 };
-                if !push_item(
-                    &mut stack,
+                let start = scratch.text_buf.len();
+                push_ref_a1(&mut scratch.text_buf, row, col, context, false);
+                let len = scratch.text_buf.len() - start;
+                if !push_checked(
+                    scratch,
                     &mut stack_bytes,
                     &mut work_bytes,
-                    ref_a1(row, col, context, false),
+                    NodeKind::Slice {
+                        start: start as u32,
+                        len: len as u32,
+                    },
+                    len,
                 ) {
-                    return (String::new(), used_relative_ref, work_bytes);
+                    return AstOutcome {
+                        status: AstStatus::BudgetExceeded,
+                        used_relative_ref,
+                        work_bytes,
+                    };
                 }
                 i += n;
             }
@@ -714,62 +1415,118 @@ fn decompile_impl(rgce: &[u8], rgb_extra: &[u8], context: &Context<'_>) -> (Stri
             0x2A | 0x4A | 0x6A => {
                 let bytes = if context.biff12 { 6 } else { 4 };
                 if rgce.get(i..i + bytes).is_none() {
-                    return (joined(&stack), used_relative_ref, work_bytes);
+                    return AstOutcome {
+                        status: AstStatus::Partial,
+                        used_relative_ref,
+                        work_bytes,
+                    };
                 }
                 i += bytes;
-                if !push_item(
-                    &mut stack,
+                if !push_checked(
+                    scratch,
                     &mut stack_bytes,
                     &mut work_bytes,
-                    "#REF!".into(),
+                    NodeKind::Static("#REF!"),
+                    5,
                 ) {
-                    return (String::new(), used_relative_ref, work_bytes);
+                    return AstOutcome {
+                        status: AstStatus::BudgetExceeded,
+                        used_relative_ref,
+                        work_bytes,
+                    };
                 }
             }
             0x2B | 0x4B | 0x6B => {
                 let bytes = if context.biff12 { 12 } else { 8 };
                 if rgce.get(i..i + bytes).is_none() {
-                    return (joined(&stack), used_relative_ref, work_bytes);
+                    return AstOutcome {
+                        status: AstStatus::Partial,
+                        used_relative_ref,
+                        work_bytes,
+                    };
                 }
                 i += bytes;
-                if !push_item(
-                    &mut stack,
+                if !push_checked(
+                    scratch,
                     &mut stack_bytes,
                     &mut work_bytes,
-                    "#REF!".into(),
+                    NodeKind::Static("#REF!"),
+                    5,
                 ) {
-                    return (String::new(), used_relative_ref, work_bytes);
+                    return AstOutcome {
+                        status: AstStatus::BudgetExceeded,
+                        used_relative_ref,
+                        work_bytes,
+                    };
                 }
             }
             // PtgRefN / PtgAreaN use the same packed relative coordinate
             // structures and are valid in shared/name formula definitions.
             0x2C | 0x4C | 0x6C => {
                 let Some((row, col, n)) = read_loc(rgce, i, context.biff12) else {
-                    return (joined(&stack), used_relative_ref, work_bytes);
+                    return AstOutcome {
+                        status: AstStatus::Partial,
+                        used_relative_ref,
+                        work_bytes,
+                    };
                 };
                 used_relative_ref = true;
-                if !push_item(
-                    &mut stack,
+                let start = scratch.text_buf.len();
+                push_ref_a1(&mut scratch.text_buf, row, col, context, true);
+                let len = scratch.text_buf.len() - start;
+                if !push_checked(
+                    scratch,
                     &mut stack_bytes,
                     &mut work_bytes,
-                    ref_a1(row, col, context, true),
+                    NodeKind::RelRef {
+                        start: start as u32,
+                        len: len as u32,
+                        row,
+                        col_packed: col,
+                    },
+                    len,
                 ) {
-                    return (String::new(), used_relative_ref, work_bytes);
+                    return AstOutcome {
+                        status: AstStatus::BudgetExceeded,
+                        used_relative_ref,
+                        work_bytes,
+                    };
                 }
                 i += n;
             }
             0x2D | 0x4D | 0x6D => {
                 let Some((r0, r1, c0, c1, n)) = read_area(rgce, i, context.biff12) else {
-                    return (joined(&stack), used_relative_ref, work_bytes);
+                    return AstOutcome {
+                        status: AstStatus::Partial,
+                        used_relative_ref,
+                        work_bytes,
+                    };
                 };
                 used_relative_ref = true;
-                if !push_item(
-                    &mut stack,
+                let start = scratch.text_buf.len();
+                push_ref_a1(&mut scratch.text_buf, r0, c0, context, true);
+                scratch.text_buf.push(':');
+                push_ref_a1(&mut scratch.text_buf, r1, c1, context, true);
+                let len = scratch.text_buf.len() - start;
+                if !push_checked(
+                    scratch,
                     &mut stack_bytes,
                     &mut work_bytes,
-                    area_a1(r0, c0, r1, c1, context, true),
+                    NodeKind::RelArea {
+                        start: start as u32,
+                        len: len as u32,
+                        r0,
+                        c0,
+                        r1,
+                        c1,
+                    },
+                    len,
                 ) {
-                    return (String::new(), used_relative_ref, work_bytes);
+                    return AstOutcome {
+                        status: AstStatus::BudgetExceeded,
+                        used_relative_ref,
+                        work_bytes,
+                    };
                 }
                 i += n;
             }
@@ -778,7 +1535,11 @@ fn decompile_impl(rgce: &[u8], rgb_extra: &[u8], context: &Context<'_>) -> (Stri
             // indices diagnostically when the source table is absent/damaged.
             0x39 | 0x59 | 0x79 => {
                 let (Some(ixti), Some(index)) = (u16le(rgce, i), u32le(rgce, i + 2)) else {
-                    return (joined(&stack), used_relative_ref, work_bytes);
+                    return AstOutcome {
+                        status: AstStatus::Partial,
+                        used_relative_ref,
+                        work_bytes,
+                    };
                 };
                 i += 6;
                 let resolved = context
@@ -790,26 +1551,64 @@ fn decompile_impl(rgce: &[u8], rgb_extra: &[u8], context: &Context<'_>) -> (Stri
                         names.get(index)
                     })
                     .filter(|name| !name.is_empty());
-                let item = match resolved {
-                    Some(name) => format!("[ixti:{ixti}]!{}", bounded_name(name)),
-                    None => format!("[ixti:{ixti}]!ExternalName{index}"),
-                };
-                if !push_item(&mut stack, &mut stack_bytes, &mut work_bytes, item) {
-                    return (String::new(), used_relative_ref, work_bytes);
+                let start = scratch.text_buf.len();
+                scratch.text_buf.push_str("[ixti:");
+                push_u32(&mut scratch.text_buf, u32::from(ixti));
+                scratch.text_buf.push_str("]!");
+                match resolved {
+                    Some(name) => scratch.text_buf.push_str(bounded_name(name)),
+                    None => {
+                        scratch.text_buf.push_str("ExternalName");
+                        push_u32(&mut scratch.text_buf, index);
+                    }
+                }
+                let len = scratch.text_buf.len() - start;
+                if !push_checked(
+                    scratch,
+                    &mut stack_bytes,
+                    &mut work_bytes,
+                    NodeKind::Slice {
+                        start: start as u32,
+                        len: len as u32,
+                    },
+                    len,
+                ) {
+                    return AstOutcome {
+                        status: AstStatus::BudgetExceeded,
+                        used_relative_ref,
+                        work_bytes,
+                    };
                 }
             }
             // PtgArea (class 0x25/0x45/0x65): a RgceArea (rowFirst/Last, colFirst/Last).
             0x25 | 0x45 | 0x65 => {
                 let Some((r0, r1, c0, c1, n)) = read_area(rgce, i, context.biff12) else {
-                    return (joined(&stack), used_relative_ref, work_bytes);
+                    return AstOutcome {
+                        status: AstStatus::Partial,
+                        used_relative_ref,
+                        work_bytes,
+                    };
                 };
-                if !push_item(
-                    &mut stack,
+                let start = scratch.text_buf.len();
+                push_ref_a1(&mut scratch.text_buf, r0, c0, context, false);
+                scratch.text_buf.push(':');
+                push_ref_a1(&mut scratch.text_buf, r1, c1, context, false);
+                let len = scratch.text_buf.len() - start;
+                if !push_checked(
+                    scratch,
                     &mut stack_bytes,
                     &mut work_bytes,
-                    area_a1(r0, c0, r1, c1, context, false),
+                    NodeKind::Slice {
+                        start: start as u32,
+                        len: len as u32,
+                    },
+                    len,
                 ) {
-                    return (String::new(), used_relative_ref, work_bytes);
+                    return AstOutcome {
+                        status: AstStatus::BudgetExceeded,
+                        used_relative_ref,
+                        work_bytes,
+                    };
                 }
                 i += n;
             }
@@ -818,137 +1617,352 @@ fn decompile_impl(rgce: &[u8], rgb_extra: &[u8], context: &Context<'_>) -> (Stri
             // surface yet, so expose the coordinate best-effort.
             0x1A | 0x3A | 0x5A | 0x7A => {
                 let Some(ixti) = u16le(rgce, i) else {
-                    return (joined(&stack), used_relative_ref, work_bytes);
+                    return AstOutcome {
+                        status: AstStatus::Partial,
+                        used_relative_ref,
+                        work_bytes,
+                    };
                 };
                 i += 2;
                 let Some((row, col, n)) = read_loc(rgce, i, context.biff12) else {
-                    return (joined(&stack), used_relative_ref, work_bytes);
+                    return AstOutcome {
+                        status: AstStatus::Partial,
+                        used_relative_ref,
+                        work_bytes,
+                    };
                 };
                 if context.name_formula {
                     used_relative_ref = true;
                 }
-                let mut item = String::with_capacity(24);
-                push_sheet_prefix(&mut item, ixti, context);
-                push_ref_a1(&mut item, row, col, context, context.name_formula);
-                if !push_item(&mut stack, &mut stack_bytes, &mut work_bytes, item) {
-                    return (String::new(), used_relative_ref, work_bytes);
+                let start = scratch.text_buf.len();
+                push_sheet_prefix(&mut scratch.text_buf, ixti, context);
+                push_ref_a1(
+                    &mut scratch.text_buf,
+                    row,
+                    col,
+                    context,
+                    context.name_formula,
+                );
+                let len = scratch.text_buf.len() - start;
+                if !push_checked(
+                    scratch,
+                    &mut stack_bytes,
+                    &mut work_bytes,
+                    NodeKind::Slice {
+                        start: start as u32,
+                        len: len as u32,
+                    },
+                    len,
+                ) {
+                    return AstOutcome {
+                        status: AstStatus::BudgetExceeded,
+                        used_relative_ref,
+                        work_bytes,
+                    };
                 }
                 i += n;
             }
             0x1B | 0x3B | 0x5B | 0x7B => {
                 let Some(ixti) = u16le(rgce, i) else {
-                    return (joined(&stack), used_relative_ref, work_bytes);
+                    return AstOutcome {
+                        status: AstStatus::Partial,
+                        used_relative_ref,
+                        work_bytes,
+                    };
                 };
                 i += 2;
                 let Some((r0, r1, c0, c1, n)) = read_area(rgce, i, context.biff12) else {
-                    return (joined(&stack), used_relative_ref, work_bytes);
+                    return AstOutcome {
+                        status: AstStatus::Partial,
+                        used_relative_ref,
+                        work_bytes,
+                    };
                 };
                 if context.name_formula {
                     used_relative_ref = true;
                 }
-                let mut item = String::with_capacity(32);
-                push_sheet_prefix(&mut item, ixti, context);
-                push_ref_a1(&mut item, r0, c0, context, context.name_formula);
-                item.push(':');
-                push_ref_a1(&mut item, r1, c1, context, context.name_formula);
-                if !push_item(&mut stack, &mut stack_bytes, &mut work_bytes, item) {
-                    return (String::new(), used_relative_ref, work_bytes);
+                let start = scratch.text_buf.len();
+                push_sheet_prefix(&mut scratch.text_buf, ixti, context);
+                push_ref_a1(&mut scratch.text_buf, r0, c0, context, context.name_formula);
+                scratch.text_buf.push(':');
+                push_ref_a1(&mut scratch.text_buf, r1, c1, context, context.name_formula);
+                let len = scratch.text_buf.len() - start;
+                if !push_checked(
+                    scratch,
+                    &mut stack_bytes,
+                    &mut work_bytes,
+                    NodeKind::Slice {
+                        start: start as u32,
+                        len: len as u32,
+                    },
+                    len,
+                ) {
+                    return AstOutcome {
+                        status: AstStatus::BudgetExceeded,
+                        used_relative_ref,
+                        work_bytes,
+                    };
                 }
                 i += n;
             }
             0x3C | 0x5C | 0x7C => {
                 let Some(ixti) = u16le(rgce, i) else {
-                    return (joined(&stack), used_relative_ref, work_bytes);
+                    return AstOutcome {
+                        status: AstStatus::Partial,
+                        used_relative_ref,
+                        work_bytes,
+                    };
                 };
                 let bytes = if context.biff12 { 6 } else { 4 };
                 if rgce.get(i + 2..i + 2 + bytes).is_none() {
-                    return (joined(&stack), used_relative_ref, work_bytes);
+                    return AstOutcome {
+                        status: AstStatus::Partial,
+                        used_relative_ref,
+                        work_bytes,
+                    };
                 }
                 i += 2 + bytes;
-                let mut item = String::with_capacity(20);
-                push_sheet_prefix(&mut item, ixti, context);
-                item.push_str("#REF!");
-                if !push_item(&mut stack, &mut stack_bytes, &mut work_bytes, item) {
-                    return (String::new(), used_relative_ref, work_bytes);
+                let start = scratch.text_buf.len();
+                push_sheet_prefix(&mut scratch.text_buf, ixti, context);
+                scratch.text_buf.push_str("#REF!");
+                let len = scratch.text_buf.len() - start;
+                if !push_checked(
+                    scratch,
+                    &mut stack_bytes,
+                    &mut work_bytes,
+                    NodeKind::Slice {
+                        start: start as u32,
+                        len: len as u32,
+                    },
+                    len,
+                ) {
+                    return AstOutcome {
+                        status: AstStatus::BudgetExceeded,
+                        used_relative_ref,
+                        work_bytes,
+                    };
                 }
             }
             0x3D | 0x5D | 0x7D => {
                 let Some(ixti) = u16le(rgce, i) else {
-                    return (joined(&stack), used_relative_ref, work_bytes);
+                    return AstOutcome {
+                        status: AstStatus::Partial,
+                        used_relative_ref,
+                        work_bytes,
+                    };
                 };
                 let bytes = if context.biff12 { 12 } else { 8 };
                 if rgce.get(i + 2..i + 2 + bytes).is_none() {
-                    return (joined(&stack), used_relative_ref, work_bytes);
+                    return AstOutcome {
+                        status: AstStatus::Partial,
+                        used_relative_ref,
+                        work_bytes,
+                    };
                 }
                 i += 2 + bytes;
-                let mut item = String::with_capacity(20);
-                push_sheet_prefix(&mut item, ixti, context);
-                item.push_str("#REF!");
-                if !push_item(&mut stack, &mut stack_bytes, &mut work_bytes, item) {
-                    return (String::new(), used_relative_ref, work_bytes);
+                let start = scratch.text_buf.len();
+                push_sheet_prefix(&mut scratch.text_buf, ixti, context);
+                scratch.text_buf.push_str("#REF!");
+                let len = scratch.text_buf.len() - start;
+                if !push_checked(
+                    scratch,
+                    &mut stack_bytes,
+                    &mut work_bytes,
+                    NodeKind::Slice {
+                        start: start as u32,
+                        len: len as u32,
+                    },
+                    len,
+                ) {
+                    return AstOutcome {
+                        status: AstStatus::BudgetExceeded,
+                        used_relative_ref,
+                        work_bytes,
+                    };
                 }
             }
             // PtgFunc (0x21/0x41/0x61): iftab:u16, fixed args.
             0x21 | 0x41 | 0x61 => {
                 let Some(id) = u16le(rgce, i) else {
-                    return (joined(&stack), used_relative_ref, work_bytes);
+                    return AstOutcome {
+                        status: AstStatus::Partial,
+                        used_relative_ref,
+                        work_bytes,
+                    };
                 };
                 i += 2;
                 let Some(function) = crate::ftab::function(id) else {
-                    return (joined(&stack), used_relative_ref, work_bytes);
+                    return AstOutcome {
+                        status: AstStatus::Partial,
+                        used_relative_ref,
+                        work_bytes,
+                    };
                 };
                 let Some(arity) = function.fixed_arity else {
-                    return (joined(&stack), used_relative_ref, work_bytes);
+                    return AstOutcome {
+                        status: AstStatus::Partial,
+                        used_relative_ref,
+                        work_bytes,
+                    };
                 };
-                if stack.len() < arity {
-                    return (joined(&stack), used_relative_ref, work_bytes);
+                if scratch.stack.len() < arity {
+                    return AstOutcome {
+                        status: AstStatus::Partial,
+                        used_relative_ref,
+                        work_bytes,
+                    };
                 }
-                let item = build_call(&mut stack, &mut stack_bytes, arity, function.name, None);
-                if !push_item(&mut stack, &mut stack_bytes, &mut work_bytes, item) {
-                    return (String::new(), used_relative_ref, work_bytes);
+                if !push_call_node(
+                    scratch,
+                    &mut stack_bytes,
+                    &mut work_bytes,
+                    arity,
+                    function.name,
+                    None,
+                ) {
+                    return AstOutcome {
+                        status: AstStatus::BudgetExceeded,
+                        used_relative_ref,
+                        work_bytes,
+                    };
                 }
             }
             // PtgFuncVar (0x22/0x42/0x62): cArgs:u8, iftab:u16.
             0x22 | 0x42 | 0x62 => {
                 let Some(cargs) = rgce.get(i).copied().map(usize::from) else {
-                    return (joined(&stack), used_relative_ref, work_bytes);
+                    return AstOutcome {
+                        status: AstStatus::Partial,
+                        used_relative_ref,
+                        work_bytes,
+                    };
                 };
                 let Some(raw_id) = u16le(rgce, i + 1) else {
-                    return (joined(&stack), used_relative_ref, work_bytes);
+                    return AstOutcome {
+                        status: AstStatus::Partial,
+                        used_relative_ref,
+                        work_bytes,
+                    };
                 };
                 i += 3;
                 if raw_id & 0x8000 != 0 {
-                    if stack.len() < cargs {
-                        return (joined(&stack), used_relative_ref, work_bytes);
+                    if scratch.stack.len() < cargs {
+                        return AstOutcome {
+                            status: AstStatus::Partial,
+                            used_relative_ref,
+                            work_bytes,
+                        };
                     }
-                    let item = build_call(
-                        &mut stack,
+                    if !push_call_node(
+                        scratch,
                         &mut stack_bytes,
+                        &mut work_bytes,
                         cargs,
                         "_xlfn.CETAB",
                         Some(u32::from(raw_id & 0x7FFF)),
-                    );
-                    if !push_item(&mut stack, &mut stack_bytes, &mut work_bytes, item) {
-                        return (String::new(), used_relative_ref, work_bytes);
+                    ) {
+                        return AstOutcome {
+                            status: AstStatus::BudgetExceeded,
+                            used_relative_ref,
+                            work_bytes,
+                        };
                     }
                     continue;
                 }
                 let id = raw_id;
                 let Some(function) = crate::ftab::function(id) else {
-                    return (joined(&stack), used_relative_ref, work_bytes);
+                    return AstOutcome {
+                        status: AstStatus::Partial,
+                        used_relative_ref,
+                        work_bytes,
+                    };
                 };
-                if stack.len() < cargs {
-                    return (joined(&stack), used_relative_ref, work_bytes);
+                if scratch.stack.len() < cargs {
+                    return AstOutcome {
+                        status: AstStatus::Partial,
+                        used_relative_ref,
+                        work_bytes,
+                    };
                 }
-                let item = build_call(&mut stack, &mut stack_bytes, cargs, function.name, None);
-                if !push_item(&mut stack, &mut stack_bytes, &mut work_bytes, item) {
-                    return (String::new(), used_relative_ref, work_bytes);
+                if !push_call_node(
+                    scratch,
+                    &mut stack_bytes,
+                    &mut work_bytes,
+                    cargs,
+                    function.name,
+                    None,
+                ) {
+                    return AstOutcome {
+                        status: AstStatus::BudgetExceeded,
+                        used_relative_ref,
+                        work_bytes,
+                    };
                 }
             }
-            _ => return (joined(&stack), used_relative_ref, work_bytes), // unknown Ptg — best-effort prefix
+            _ => {
+                return AstOutcome {
+                    status: AstStatus::Partial,
+                    used_relative_ref,
+                    work_bytes,
+                };
+            }
         }
     }
-    (completed(&stack), used_relative_ref, work_bytes)
+    AstOutcome {
+        status: AstStatus::Complete,
+        used_relative_ref,
+        work_bytes,
+    }
+}
+
+fn push_call_node(
+    scratch: &mut PtgScratch,
+    stack_bytes: &mut usize,
+    work_bytes: &mut usize,
+    arity: usize,
+    prefix: &'static str,
+    numeric_suffix: Option<u32>,
+) -> bool {
+    use crate::limits::{MAX_FORMULA_DECOMPILE_BYTES, MAX_PTG_WORK_BYTES};
+    const MAX_PTG_STACK_ITEMS: usize = 2_048;
+
+    let start = scratch.stack.len() - arity;
+    let args_start = scratch.arg_pool.len() as u32;
+    let mut popped_bytes = 0usize;
+    for &node_idx in &scratch.stack[start..] {
+        popped_bytes = popped_bytes.saturating_add(scratch.nodes[node_idx as usize].byte_len);
+        scratch.arg_pool.push(node_idx);
+    }
+    scratch.stack.truncate(start);
+    *stack_bytes = stack_bytes.saturating_sub(popped_bytes);
+
+    let commas = arity.saturating_sub(1);
+    let suffix_len = numeric_suffix.map_or(0, decimal_digits_len);
+    let new_len = prefix
+        .len()
+        .saturating_add(suffix_len)
+        .saturating_add(2)
+        .saturating_add(popped_bytes)
+        .saturating_add(commas);
+    let item_work = new_len.max(std::mem::size_of::<String>());
+    if scratch.stack.len() >= MAX_PTG_STACK_ITEMS
+        || stack_bytes.saturating_add(new_len) > MAX_FORMULA_DECOMPILE_BYTES
+        || work_bytes.saturating_add(item_work) > MAX_PTG_WORK_BYTES
+    {
+        return false;
+    }
+    *stack_bytes += new_len;
+    *work_bytes += item_work;
+    let idx = scratch.push_node(
+        NodeKind::Call {
+            prefix,
+            cetab_id: numeric_suffix,
+            args_start,
+            args_len: arity as u16,
+        },
+        new_len,
+    );
+    scratch.stack.push(idx);
+    true
 }
 
 fn parse_array_constant(extra: &[u8], offset: &mut usize, biff12: bool) -> Option<String> {
@@ -1090,49 +2104,6 @@ fn parse_ser_ar_biff12(extra: &[u8], offset: &mut usize) -> Option<String> {
         }
         _ => None,
     }
-}
-
-fn build_call(
-    stack: &mut Vec<String>,
-    stack_bytes: &mut usize,
-    arity: usize,
-    prefix: &str,
-    numeric_suffix: Option<u32>,
-) -> String {
-    let start = stack.len() - arity;
-    let args = &stack[start..];
-    let popped_bytes: usize = args.iter().map(String::len).sum();
-    *stack_bytes = stack_bytes.saturating_sub(popped_bytes);
-    let commas = arity.saturating_sub(1);
-    let suffix_cap = if numeric_suffix.is_some() { 5 } else { 0 };
-    let mut out = String::with_capacity(prefix.len() + suffix_cap + 2 + popped_bytes + commas);
-    out.push_str(prefix);
-    if let Some(num) = numeric_suffix {
-        push_u32(&mut out, num);
-    }
-    out.push('(');
-    for (idx, arg) in args.iter().enumerate() {
-        if idx > 0 {
-            out.push(',');
-        }
-        out.push_str(arg);
-    }
-    out.push(')');
-    stack.truncate(start);
-    out
-}
-
-fn joined(stack: &[String]) -> String {
-    let recovered = stack.last().cloned().unwrap_or_default();
-    if recovered.is_empty() {
-        "_xlfn.RXLS_PARTIAL()".to_string()
-    } else {
-        format!("_xlfn.RXLS_PARTIAL({recovered})")
-    }
-}
-
-fn completed(stack: &[String]) -> String {
-    stack.last().cloned().unwrap_or_default()
 }
 
 #[cfg(test)]
@@ -1391,5 +2362,49 @@ mod tests {
         let (formula, _, work) = decompile_parsed_with_meta(&oversized, &[], &Context::new(true));
         assert!(formula.is_empty());
         assert!(work >= crate::limits::MAX_PTG_RGCE_BYTES);
+    }
+
+    #[test]
+    fn compiled_shared_formula_matches_direct_decompile_across_followers() {
+        // Shared formula: SUM(A1:B2)+$C$1 (relative PtgAreaN + absolute PtgRef)
+        let mut rgce = Vec::new();
+        // PtgAreaN (0x2D): rowFirst=+0, rowLast=+1, colFirst=+0 (rel), colLast=+1 (rel)
+        rgce.push(0x2D);
+        rgce.extend_from_slice(&0u16.to_le_bytes());
+        rgce.extend_from_slice(&1u16.to_le_bytes());
+        rgce.extend_from_slice(&(0xC000u16).to_le_bytes());
+        rgce.extend_from_slice(&(0xC001u16).to_le_bytes());
+        // PtgAttrSum (0x19, flags=0x10, wAttr=0)
+        rgce.extend_from_slice(&[0x19, 0x10, 0x00, 0x00]);
+        // PtgRef (0x24): $C$1 (row=0, col=2, abs row/col)
+        rgce.push(0x24);
+        rgce.extend_from_slice(&0u16.to_le_bytes());
+        rgce.extend_from_slice(&2u16.to_le_bytes());
+        // PtgAdd (0x03)
+        rgce.push(0x03);
+
+        let mut scratch = PtgScratch::default();
+        let anchor_ctx = Context {
+            base_row: 0,
+            base_col: 0,
+            ..Context::new(false)
+        };
+        let (anchor_formula, used_rel, work_bytes, template) =
+            compile_shared_formula_scratch(&rgce, &[], &anchor_ctx, &mut scratch);
+        assert!(used_rel);
+        assert_eq!(anchor_formula, "SUM(A1:B2)+$C$1");
+        let template = template.expect("relative shared formula should compile to a template");
+        assert_eq!(template.work_bytes(), work_bytes);
+
+        for (row, col) in [(0u32, 0u16), (1, 0), (5, 3), (25, 10)] {
+            let ctx = Context {
+                base_row: row,
+                base_col: col,
+                ..Context::new(false)
+            };
+            let (expected, _, expected_work) = decompile_parsed_with_meta(&rgce, &[], &ctx);
+            assert_eq!(template.render(row, col), expected);
+            assert!(expected_work > 0);
+        }
     }
 }
