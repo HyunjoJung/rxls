@@ -26,8 +26,8 @@ RELEASE_VERSIONS = {
     "CARGO_FUZZ_VERSION": "0.13.2",
 }
 SEMVER_CHECKS_VERSION = "0.51.0"
-SEMVER_BASELINE_VERSION = "0.2.2"
-SEMVER_RELEASE_TYPE = "minor"
+SEMVER_BASELINE_VERSION = "0.3.0"
+SEMVER_RELEASE_TYPE = "patch"
 CORE_RELEASE_TAG_PATTERN = "v[0-9]*.[0-9]*.[0-9]*"
 # The shared handoff executes in both read-only and privileged jobs. Changes to
 # its commands, budgets, or authentication require an explicit policy review.

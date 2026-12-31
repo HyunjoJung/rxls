@@ -6,6 +6,37 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.3.1] - 2027-01-01
+
+This patch release covers the native Rust library and CLI, adding CLI worksheet
+name and A1 range CSV export, expanding legacy `.xls` (BIFF2–4) and Excel 2007
+Beta 2 `.xlsb` format compatibility, delivering two rounds of large-workbook
+parsing and `Workbook::text()` optimizations, and strengthening input-limit
+bounds. All 0.3.0 public APIs and the Rust 1.88 MSRV remain unchanged.
+
+### Added
+
+- CLI: added worksheet name (`--sheet`) and A1 range (`--range`) selection to
+  `rxls csv` export, preserving blank rows and fields while preflighting the
+  total output size before writing to stdout (#235, thanks to `@yungSNAT`;
+  closes #193).
+- Format compatibility: added Excel 2007 Beta 2 `.xlsb` (`BrtBundleSh` 12-byte
+  header) support across both the DOM (`Workbook`) and streaming
+  (`WorkbookReader`) readers, and added bounded BIFF2–4 `.xls` legacy workbook
+  support (#240).
+
+### Changed
+
+- Performance & memory: completed two rounds of large-workbook `.xls`, `.xlsx`,
+  and `.xlsm` parsing and `Workbook::text()` optimizations, including a flat
+  formula AST arena, compiled shared formulas, a bounded non-shared formula
+  cache, lazy custom number-format compilation, fast SST decoding, single-pass
+  `styles.xml` and worksheet attribute parsing, single-buffer text
+  serialization, and a compact `CellEntry` representation, together with
+  input-limit hardening (#240, #242).
+- Updated `cargo-semver-checks` in CI and release workflows to validate patch
+  release compatibility against `0.3.0`.
+
 ## [0.3.0] - 2026-12-29
 
 This minor release covers the native Rust library and CLI, adding
@@ -628,7 +659,8 @@ Apache POI, or runtime subprocess dependency.
   comments, metadata, charts, drawings, and editable package parts after the
   `quick-xml` migration.
 
-[Unreleased]: https://github.com/HyunjoJung/rxls/compare/v0.3.0...HEAD
+[Unreleased]: https://github.com/HyunjoJung/rxls/compare/v0.3.1...HEAD
+[0.3.1]: https://github.com/HyunjoJung/rxls/releases/tag/v0.3.1
 [0.3.0]: https://github.com/HyunjoJung/rxls/releases/tag/v0.3.0
 [0.2.2]: https://github.com/HyunjoJung/rxls/releases/tag/v0.2.2
 [0.2.1]: https://github.com/HyunjoJung/rxls/releases/tag/v0.2.1
