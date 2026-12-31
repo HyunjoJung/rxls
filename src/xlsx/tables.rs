@@ -7,16 +7,14 @@ use crate::model::{TableStyleApplication, TableStyleRegion};
 use crate::{CellStyle, StyleLoss, StyleLossKind, Table};
 
 use super::refs::parse_range;
-use super::relationships::{parse_ooxml_relationships, relationship_type_matches};
+use super::relationships::{relationship_type_matches, OoxmlRelationship};
 use super::style::{add_differential_loss, Styles};
 use super::theme::ThemeColors;
 use super::{attr, local, parse_bool_attr};
 
-/// Collect every internal table part target from worksheet relationships.
-pub(super) fn table_targets(xml: &str) -> Vec<String> {
-    let Some(relationships) = parse_ooxml_relationships(xml) else {
-        return Vec::new();
-    };
+/// Collect every internal table part target from already-parsed worksheet
+/// relationships.
+pub(super) fn table_targets_from_rels(relationships: &[OoxmlRelationship]) -> Vec<String> {
     let mut out = Vec::new();
     for relationship in relationships {
         if relationship
@@ -29,7 +27,7 @@ pub(super) fn table_targets(xml: &str) -> Vec<String> {
             if relationship.external {
                 return Vec::new();
             }
-            out.push(relationship.target);
+            out.push(relationship.target.clone());
         }
     }
     out

@@ -404,18 +404,18 @@ pub(crate) fn validate(wb: &Workbook) -> Result<(), WriteError> {
                 validate_xml_text("comment author", author)?;
             }
         }
-        for &(row, col) in sheet.blank_styles.keys() {
+        for &(row, col) in sheet.blank_cell_styles().keys() {
             if row > MAX_ROW || col > MAX_COL {
                 return Err(WriteError::CellOutOfGrid { row, col });
             }
         }
-        for style in sheet.blank_styles.values() {
+        for style in sheet.blank_cell_styles().values() {
             validate_style_xml_text(style)?;
         }
-        for style in sheet.row_formats.values() {
+        for style in sheet.row_styles().values() {
             validate_style_xml_text(style)?;
         }
-        for style in sheet.col_formats.values() {
+        for style in sheet.column_styles().values() {
             validate_style_xml_text(style)?;
         }
         if let Some(style) = &sheet.default_format {
@@ -437,7 +437,7 @@ pub(crate) fn validate(wb: &Workbook) -> Result<(), WriteError> {
                 });
             }
         }
-        for &(row, col) in sheet.blank_styles.keys() {
+        for &(row, col) in sheet.blank_cell_styles().keys() {
             if under_merged_range(&sheet.merges, row, col) {
                 return Err(WriteError::CellUnderMergedRange { row, col });
             }
@@ -653,12 +653,12 @@ fn estimated_output_size(wb: &Workbook) -> usize {
         bytes = bytes.saturating_add(16 << 10);
         bytes = add_escaped_string(bytes, &sheet.name);
         bytes = bytes.saturating_add(sheet.cells.len().saturating_mul(512));
-        bytes = bytes.saturating_add(sheet.blank_styles.len().saturating_mul(1 << 10));
+        bytes = bytes.saturating_add(sheet.blank_cell_styles().len().saturating_mul(1 << 10));
         bytes = bytes.saturating_add(
             sheet
-                .row_formats
+                .row_styles()
                 .len()
-                .saturating_add(sheet.col_formats.len())
+                .saturating_add(sheet.column_styles().len())
                 .saturating_mul(1 << 10),
         );
         bytes = bytes.saturating_add(sheet.merges.len().saturating_mul(128));
@@ -889,21 +889,21 @@ fn validate_sheet_layout(sheet: &Sheet) -> Result<(), WriteError> {
         validate_layout_row("row height", row)?;
         validate_layout_measure("row height", points)?;
     }
-    for (&col, &chars) in &sheet.col_widths {
+    for (&col, &chars) in sheet.column_widths() {
         validate_layout_col("column width", col)?;
         validate_layout_measure("column width", chars)?;
     }
-    for &row in sheet.row_formats.keys() {
+    for &row in sheet.row_styles().keys() {
         validate_layout_row("row format", row)?;
     }
-    for &col in sheet.col_formats.keys() {
+    for &col in sheet.column_styles().keys() {
         validate_layout_col("column format", col)?;
     }
     for (&row, &level) in &sheet.row_outline {
         validate_layout_row("row outline", row)?;
         validate_outline_level("row outline", level)?;
     }
-    for (&col, &level) in &sheet.col_outline {
+    for (&col, &level) in sheet.col_outline_levels() {
         validate_layout_col("column outline", col)?;
         validate_outline_level("column outline", level)?;
     }

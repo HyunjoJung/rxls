@@ -387,6 +387,7 @@ mod tests {
             value,
             text: crate::CellText::Explicit(String::new()),
             style_idx: None,
+            direct_overlay_idx: None,
             xlsx_font_size_pt: None,
             hyperlink: None,
         }

@@ -9,9 +9,75 @@
 //! [MS-OSHARED] number-format built-in codes.
 
 use std::collections::HashMap;
+use std::sync::OnceLock;
 
 #[path = "number_format.rs"]
 mod number_format;
+
+pub(crate) use number_format::CompiledNumberFormat;
+
+/// Pre-classified and pre-compiled custom number format entry.
+#[derive(Debug)]
+pub(crate) struct CompiledCustomFormat {
+    pub(crate) kind: Kind,
+    pub(crate) compiled: Option<CompiledNumberFormat>,
+}
+
+impl CompiledCustomFormat {
+    pub(crate) fn compile(code: &str) -> Self {
+        Self {
+            kind: classify_string(code),
+            compiled: CompiledNumberFormat::compile(code),
+        }
+    }
+
+    #[inline]
+    pub(crate) fn is_bare_general(&self) -> bool {
+        self.compiled
+            .as_ref()
+            .is_some_and(CompiledNumberFormat::is_bare_general)
+    }
+
+    pub(crate) fn render_number(&self, value: f64, is_1904: bool) -> String {
+        self.compiled
+            .as_ref()
+            .and_then(|compiled| compiled.render_number(value, is_1904))
+            .unwrap_or_else(|| crate::format_number(value))
+    }
+
+    pub(crate) fn render_text(&self, value: &str) -> Option<String> {
+        let compiled = self.compiled.as_ref()?;
+        if !compiled.has_text_section() {
+            return None;
+        }
+        Some(
+            compiled
+                .render_text(value)
+                .unwrap_or_else(|| value.to_string()),
+        )
+    }
+}
+
+fn compiled_builtin(numfmt_id: u16) -> Option<&'static CompiledNumberFormat> {
+    static BUILTINS: OnceLock<[Option<CompiledNumberFormat>; 50]> = OnceLock::new();
+    let table = BUILTINS.get_or_init(|| {
+        std::array::from_fn(|id| {
+            let id = id as u16;
+            if matches!(id, 0 | 49) {
+                return None;
+            }
+            let kind = classify_builtin(id);
+            if matches!(
+                kind,
+                Kind::Date | Kind::Time | Kind::DateTime | Kind::ElapsedTime
+            ) {
+                return None;
+            }
+            built_in_format_code(id).and_then(CompiledNumberFormat::compile)
+        })
+    });
+    table.get(usize::from(numfmt_id)).and_then(Option::as_ref)
+}
 
 /// What a numeric cell's format means for text rendering. Shared by the BIFF
 /// (`.xls`) and SpreadsheetML (`.xlsx`) paths — both use the same number-format
@@ -93,6 +159,11 @@ pub(crate) fn render_text_format(value: &str, format_code: &str) -> String {
 /// date/time strings. Percentage precision, grouping, fraction, and scientific
 /// built-ins use the complete format engine.
 pub(crate) fn render_indexed(value: f64, numfmt_id: u16, is_1904: bool) -> String {
+    if let Some(compiled) = compiled_builtin(numfmt_id) {
+        return compiled
+            .render_number(value, is_1904)
+            .unwrap_or_else(|| crate::format_number(value));
+    }
     let kind = classify_builtin(numfmt_id);
     if matches!(
         kind,
@@ -116,6 +187,8 @@ pub(crate) struct Formats {
     xf_ifmt: Vec<u16>,
     /// Custom format strings keyed by their format index (`FORMAT` records).
     custom: HashMap<u16, String>,
+    /// Pre-compiled custom format tables parallel to `custom`.
+    compiled_custom: HashMap<u16, CompiledCustomFormat>,
 }
 
 impl Formats {
@@ -141,9 +214,23 @@ impl Formats {
     pub(crate) fn push_format(&mut self, data: &[u8], decode: impl FnOnce() -> Option<String>) {
         if let Some(ifmt) = read_u16(data, 0) {
             if let Some(s) = decode() {
+                self.compiled_custom
+                    .insert(ifmt, CompiledCustomFormat::compile(&s));
                 self.custom.insert(ifmt, s);
             }
         }
+    }
+
+    /// Record an explicit `(ifmt, code)` pair (used by BIFF2/3/4 `FORMAT` records).
+    pub(crate) fn insert_custom_format(&mut self, ifmt: u16, code: String) {
+        self.compiled_custom
+            .insert(ifmt, CompiledCustomFormat::compile(&code));
+        self.custom.insert(ifmt, code);
+    }
+
+    /// Record an explicit `XF` format index directly (used by BIFF2/3/4 `XF` records).
+    pub(crate) fn push_xf_ifmt(&mut self, ifmt: u16) {
+        self.xf_ifmt.push(ifmt);
     }
 
     /// Resolve the effective format index for a cell's `ixfe`.
@@ -160,36 +247,82 @@ impl Formats {
             .or_else(|| built_in_format_code(ifmt).map(str::to_string))
     }
 
-    fn kind(&self, ixfe: u16) -> Kind {
-        let ifmt = self.ifmt_for(ixfe);
-        if let Some(s) = self.custom.get(&ifmt) {
-            classify_string(s)
-        } else {
-            classify_builtin(ifmt)
-        }
-    }
-
-    /// Whether the cell's format is a date/time (so the typed value should be a
-    /// date rather than a bare number).
-    pub(crate) fn is_datetime(&self, ixfe: u16) -> bool {
-        self.kind(ixfe).is_datetime()
-    }
-
-    /// Render a numeric cell value according to its format.
+    /// Render a numeric cell value according to its format (unit tests).
+    #[cfg(test)]
     pub(crate) fn render(&self, value: f64, ixfe: u16) -> String {
         let ifmt = self.ifmt_for(ixfe);
-        match self.custom.get(&ifmt) {
-            Some(code) => render_format(value, code, self.datemode_1904),
+        match self.compiled_custom.get(&ifmt) {
+            Some(compiled) => compiled.render_number(value, self.datemode_1904),
             None => render_indexed(value, ifmt, self.datemode_1904),
         }
     }
 
+    /// Classify and render a numeric cell value, returning `CellText::LazyNumber`
+    /// whenever the format matches unformatted General display semantics.
+    pub(crate) fn render_cell_number(
+        &self,
+        value: f64,
+        ixfe: u16,
+    ) -> (bool, crate::model::CellText) {
+        self.render_cell_number_by_ifmt(value, self.ifmt_for(ixfe))
+    }
+
+    /// Classify and render a numeric cell value using a direct format index `ifmt`.
+    pub(crate) fn render_cell_number_by_ifmt(
+        &self,
+        value: f64,
+        ifmt: u16,
+    ) -> (bool, crate::model::CellText) {
+        if let Some(compiled) = self.compiled_custom.get(&ifmt) {
+            if compiled.is_bare_general() && value.to_bits() != (-0.0_f64).to_bits() {
+                return (false, crate::model::CellText::LazyNumber);
+            }
+            let text = compiled.render_number(value, self.datemode_1904);
+            (
+                compiled.kind.is_datetime(),
+                crate::model::CellText::Explicit(text),
+            )
+        } else if matches!(ifmt, 0 | 49) {
+            (false, crate::model::CellText::LazyNumber)
+        } else {
+            let kind = classify_builtin(ifmt);
+            let text = render_indexed(value, ifmt, self.datemode_1904);
+            (kind.is_datetime(), crate::model::CellText::Explicit(text))
+        }
+    }
+
+    /// Apply an explicit fourth text section for a cell XF, borrowing the cell's
+    /// own string (`CellText::SameAsValue`) when no text section applies.
+    pub(crate) fn render_cell_text(&self, value: &str, ixfe: u16) -> crate::model::CellText {
+        self.render_cell_text_by_ifmt(value, self.ifmt_for(ixfe))
+    }
+
+    /// Apply an explicit fourth text section using a direct format index `ifmt`.
+    pub(crate) fn render_cell_text_by_ifmt(
+        &self,
+        value: &str,
+        ifmt: u16,
+    ) -> crate::model::CellText {
+        match self
+            .compiled_custom
+            .get(&ifmt)
+            .and_then(|c| c.render_text(value))
+        {
+            Some(rendered) => crate::model::CellText::Explicit(rendered),
+            None => crate::model::CellText::SameAsValue,
+        }
+    }
+
     /// Apply an explicit fourth text section for a cell XF.
+    #[cfg(test)]
     pub(crate) fn render_text(&self, value: &str, ixfe: u16) -> String {
         let ifmt = self.ifmt_for(ixfe);
-        self.custom
-            .get(&ifmt)
-            .map_or_else(|| value.to_string(), |code| render_text_format(value, code))
+        match self.compiled_custom.get(&ifmt) {
+            Some(compiled) => compiled
+                .render_text(value)
+                .unwrap_or_else(|| value.to_string()),
+            None => value.to_string(),
+        }
     }
 }
 

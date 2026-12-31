@@ -508,7 +508,7 @@ pub(super) fn worksheet_xml(
     for &(_, entry) in &entries {
         grid.insert((entry.row, entry.col), GridEntry::Value(entry));
     }
-    for (&(row, col), style) in &sheet.blank_styles {
+    for (&(row, col), style) in sheet.blank_cell_styles() {
         if row > MAX_ROW || col > MAX_COL || under_merge(&sheet.merges, row, col) {
             continue;
         }
@@ -627,7 +627,7 @@ pub(super) fn worksheet_xml(
     }
     // Column widths (skip out-of-grid columns).
     let mut widths: BTreeMap<u16, f32> = sheet
-        .col_widths
+        .column_widths()
         .iter()
         .filter(|(col, _)| **col <= MAX_COL)
         .map(|(c, w)| (*c, *w))
@@ -653,7 +653,11 @@ pub(super) fn worksheet_xml(
         .and_then(|style| styles.intern_with_budget(Some(style), false, budget))
         .filter(|xf| *xf != 0);
     let mut col_style_xfs: BTreeMap<u16, u32> = BTreeMap::new();
-    for (&col, style) in sheet.col_formats.iter().filter(|(col, _)| **col <= MAX_COL) {
+    for (&col, style) in sheet
+        .column_styles()
+        .iter()
+        .filter(|(col, _)| **col <= MAX_COL)
+    {
         let resolved = merged_style(default_style, Some(style), None, None, None);
         let Some(xf) = styles.intern_with_budget(resolved.as_ref(), false, budget) else {
             break;
@@ -664,8 +668,20 @@ pub(super) fn worksheet_xml(
     }
     // Columns needing a <col>: those with a width, outline level, or default style.
     let mut col_keys: BTreeSet<u16> = widths.keys().copied().collect();
-    col_keys.extend(sheet.col_outline.keys().copied().filter(|c| *c <= MAX_COL));
-    col_keys.extend(sheet.hidden_cols.iter().copied().filter(|c| *c <= MAX_COL));
+    col_keys.extend(
+        sheet
+            .col_outline_levels()
+            .keys()
+            .copied()
+            .filter(|c| *c <= MAX_COL),
+    );
+    col_keys.extend(
+        sheet
+            .hidden_columns()
+            .iter()
+            .copied()
+            .filter(|c| *c <= MAX_COL),
+    );
     col_keys.extend(col_style_xfs.keys().copied());
     if default_style_xf.is_some() || !col_keys.is_empty() {
         // ISO/IEC 29500-1 §18.3.1.13: <col width> includes padding, unlike
@@ -693,10 +709,10 @@ pub(super) fn worksheet_xml(
             } else {
                 format!(r#" width="{default_col_width}""#)
             };
-            if let Some(&lvl) = sheet.col_outline.get(&col) {
+            if let Some(&lvl) = sheet.col_outline_levels().get(&col) {
                 attributes.push_str(&format!(r#" outlineLevel="{lvl}""#));
             }
-            if sheet.hidden_cols.contains(&col) {
+            if sheet.hidden_columns().contains(&col) {
                 attributes.push_str(r#" hidden="1""#);
             }
             if let Some(xf) = col_style_xfs.get(&col).copied().or(default_style_xf) {
@@ -724,7 +740,7 @@ pub(super) fn worksheet_xml(
     let mut rows: BTreeSet<u32> = grid.keys().map(|(row, _)| *row).collect();
     rows.extend(sheet.row_heights.keys().copied().filter(|r| *r <= MAX_ROW));
     rows.extend(sheet.row_outline.keys().copied().filter(|r| *r <= MAX_ROW));
-    rows.extend(sheet.row_formats.keys().copied().filter(|r| *r <= MAX_ROW));
+    rows.extend(sheet.row_styles().keys().copied().filter(|r| *r <= MAX_ROW));
     rows.extend(sheet.hidden_rows.iter().copied().filter(|r| *r <= MAX_ROW));
     rows.extend(
         sheet
@@ -738,7 +754,7 @@ pub(super) fn worksheet_xml(
         if let Some(h) = sheet.row_heights.get(&row) {
             row_attrs.push_str(&format!(r#" ht="{h}" customHeight="1""#));
         }
-        let row_style_xf = if let Some(style) = sheet.row_formats.get(&row) {
+        let row_style_xf = if let Some(style) = sheet.row_styles().get(&row) {
             let resolved = merged_style(default_style, None, Some(style), None, None);
             match styles.intern_with_budget(resolved.as_ref(), false, budget) {
                 Some(xf) => Some(xf),
@@ -774,8 +790,8 @@ pub(super) fn worksheet_xml(
             .map(|(_, entry)| *entry)
             .collect();
         for entry in row_entries {
-            let col_style = sheet.col_formats.get(&entry.col());
-            let row_style = sheet.row_formats.get(&row);
+            let col_style = sheet.column_styles().get(&entry.col());
+            let row_style = sheet.row_styles().get(&row);
             let header_style = table_header_style(sheet, row, entry.col());
             let resolved_style = merged_style(
                 default_style,

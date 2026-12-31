@@ -859,3 +859,48 @@ fn xlsx_empty_and_valued_styled_cells_across_sheets_respect_style_budget() {
         "workbook budget must cap retained cells/styles across repeated sheets (cells={total_retained_cells}, styled={total_styled_cells})"
     );
 }
+
+#[cfg(feature = "xlsx")]
+#[test]
+fn xlsx_forged_compressed_size_header_does_not_oom_or_panic() {
+    // Build a tiny valid ZIP containing `xl/workbook.xml`, then forge both the
+    // local file header and central directory header to claim a 16 MiB
+    // compressed stream and 256 MiB uncompressed size inside a ~200 B archive.
+    let mut zip = build_zip(&[("xl/workbook.xml", b"<workbook/>")]);
+    let forged_comp = (16u32 << 20).to_le_bytes();
+    let forged_uncomp = (256u32 << 20).to_le_bytes();
+
+    // Local file header: signature PK\x03\x04 at 0, compressed size at 18..22,
+    // uncompressed size at 22..26, filename len at 26..28, extra len at 28..30.
+    assert_eq!(&zip[0..4], b"PK\x03\x04");
+    zip[18..22].copy_from_slice(&forged_comp);
+    zip[22..26].copy_from_slice(&forged_uncomp);
+
+    // Central directory header: signature PK\x01\x02, compressed size at +20..24,
+    // uncompressed size at +24..28.
+    let cd_pos = zip
+        .windows(4)
+        .position(|w| w == b"PK\x01\x02")
+        .expect("central directory header");
+    zip[cd_pos + 20..cd_pos + 24].copy_from_slice(&forged_comp);
+    zip[cd_pos + 24..cd_pos + 28].copy_from_slice(&forged_uncomp);
+
+    assert!(zip.len() < 1024, "forged archive should stay tiny");
+
+    // Case 1: valid deflate block with forged huge header sizes must not
+    // preallocate 256 MiB or panic.
+    let wb = Workbook::open(&zip).expect("valid deflated payload with forged sizes stays bounded");
+    assert!(wb.sheets.is_empty());
+
+    // Case 2: corrupt the deflate payload immediately after the local header
+    // so inflation fails after 0 bytes; must still fail cleanly without OOM.
+    let name_len = usize::from(u16::from_le_bytes([zip[26], zip[27]]));
+    let extra_len = usize::from(u16::from_le_bytes([zip[28], zip[29]]));
+    let data_offset = 30 + name_len + extra_len;
+    zip[data_offset] ^= 0xFF;
+    let err = Workbook::open(&zip).expect_err("corrupted forged entry must fail cleanly");
+    assert!(
+        matches!(err, rxls::Error::MissingWorkbook | rxls::Error::Zip(_)),
+        "unexpected error: {err:?}"
+    );
+}

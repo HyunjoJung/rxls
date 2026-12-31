@@ -24,11 +24,9 @@ pub(crate) enum CellText {
     Explicit(String),
     /// Display text matches `Cell::Text(s)`, `Cell::Error(s)`, `Cell::Bool(b)`
     /// (`"TRUE"` / `"FALSE"`), or a `Cell::Formula` wrapping one of those.
-    #[cfg_attr(not(feature = "xlsx"), allow(dead_code))]
     SameAsValue,
     /// Unformatted General numeric value formatted on demand via
     /// [`crate::format_number`].
-    #[cfg_attr(not(feature = "xlsx"), allow(dead_code))]
     LazyNumber,
 }
 
@@ -76,6 +74,15 @@ impl CellText {
         }
     }
 
+    /// Retained heap capacity of explicit display text (0 for borrowed/lazy).
+    #[inline]
+    pub(crate) fn explicit_capacity(&self) -> usize {
+        match self {
+            Self::Explicit(text) => text.capacity(),
+            Self::SameAsValue | Self::LazyNumber => 0,
+        }
+    }
+
     /// Materialize an owned display string for unit tests inspecting raw entries.
     #[cfg(test)]
     pub(crate) fn to_string_for(&self, value: &Cell) -> String {
@@ -98,6 +105,9 @@ pub(crate) struct CellEntry {
     pub(crate) text: CellText,
     /// Index into [`Sheet::cell_styles`] for this cell's explicit style.
     pub(crate) style_idx: Option<u32>,
+    /// Index into [`Sheet::direct_cell_overlay_table`] for this cell's sparse
+    /// direct-format overlay (populated by the `.xlsx` reader).
+    pub(crate) direct_overlay_idx: Option<u32>,
     /// Exact integral XLSX source font size for this cell's retained XF.
     ///
     /// This private provenance is absent for authored cells, other container
@@ -143,6 +153,7 @@ pub(super) struct DisplayCellIndexEntry {
 pub(crate) struct DisplayCellIndex {
     pub(super) cells: Vec<DisplayCellIndexEntry>,
     pub(super) read_hyperlinks: Vec<DisplayCellIndexEntry>,
+    pub(super) has_direct_overlay: bool,
 }
 
 impl DisplayCellIndex {
@@ -153,6 +164,12 @@ impl DisplayCellIndex {
     fn compact_last_by_coordinate(
         mut entries: Vec<DisplayCellIndexEntry>,
     ) -> Vec<DisplayCellIndexEntry> {
+        let strictly_sorted = entries
+            .windows(2)
+            .all(|pair| pair[0].coordinate < pair[1].coordinate);
+        if strictly_sorted {
+            return entries;
+        }
         entries.sort_unstable_by_key(|entry| (entry.coordinate, entry.source_index));
         let mut retained = 0_usize;
         for read in 0..entries.len() {
@@ -304,6 +321,198 @@ impl CellStyleIndex {
             Self::insert_bucket(&mut table.buckets, hash, idx);
         }
         Some(idx)
+    }
+}
+
+/// Compact column-range record populated by the `.xlsx` reader so wide
+/// `<col min="11" max="16384" .../>` spans do not expand into 16,384 eager
+/// `BTreeMap` insertions or `CellStyle` clones during `Workbook::open`.
+#[derive(Debug, Clone)]
+pub(crate) struct ColSpanRecord {
+    pub(crate) first: u16,
+    pub(crate) last: u16,
+    pub(crate) width: Option<f32>,
+    pub(crate) axis_measure: Option<ImportedAxisMeasure>,
+    pub(crate) style_idx: Option<u32>,
+    pub(crate) hidden: bool,
+    pub(crate) outline_level: Option<u8>,
+}
+
+#[derive(Debug, Clone, Default)]
+struct MaterializedColSpans {
+    widths: BTreeMap<u16, f32>,
+    measures: BTreeMap<u16, ImportedAxisMeasure>,
+    styles: BTreeMap<u16, CellStyle>,
+    hidden: BTreeSet<u16>,
+    outline: BTreeMap<u16, u8>,
+}
+
+/// Lazily materialized column-span sidecar backed by one `OnceLock` cache so
+/// public `&BTreeMap`/`&BTreeSet` accessors remain bit-for-bit identical while
+/// keeping WASM code size minimal.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct LazyColSpans {
+    pub(crate) spans: Vec<ColSpanRecord>,
+    pub(crate) styles: Vec<CellStyle>,
+    cache: OnceLock<Box<MaterializedColSpans>>,
+}
+
+impl LazyColSpans {
+    pub(crate) fn style_at(&self, col: u16) -> Option<&CellStyle> {
+        for span in self.spans.iter().rev() {
+            if col >= span.first && col <= span.last {
+                if let Some(idx) = span.style_idx {
+                    return self.styles.get(idx as usize);
+                }
+            }
+        }
+        None
+    }
+
+    fn materialize(&self, sheet: &Sheet) -> &MaterializedColSpans {
+        self.cache.get_or_init(|| {
+            let mut out = MaterializedColSpans {
+                widths: sheet.col_widths.clone(),
+                measures: sheet.imported_column_axis_measures.clone(),
+                styles: sheet.col_formats.clone(),
+                hidden: sheet.hidden_cols.clone(),
+                outline: sheet.col_outline.clone(),
+            };
+            for span in &self.spans {
+                if let Some(width) = span.width {
+                    for col in span.first..=span.last {
+                        out.widths.insert(col, width);
+                        match span.axis_measure {
+                            Some(measure) => {
+                                out.measures.insert(col, measure);
+                            }
+                            None => {
+                                out.measures.remove(&col);
+                            }
+                        }
+                    }
+                }
+                if let Some(style) = span.style_idx.and_then(|idx| self.styles.get(idx as usize)) {
+                    for col in span.first..=span.last {
+                        out.styles.insert(col, style.clone());
+                    }
+                }
+                if span.hidden {
+                    for col in span.first..=span.last {
+                        out.hidden.insert(col);
+                    }
+                }
+                if let Some(level) = span.outline_level {
+                    for col in span.first..=span.last {
+                        out.outline.insert(col, level);
+                    }
+                }
+            }
+            Box::new(out)
+        })
+    }
+}
+
+/// Interned per-row default styles populated by readers without cloning
+/// `CellStyle` per row into a `BTreeMap`.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct LazyRowStyles {
+    pub(crate) styles: Vec<CellStyle>,
+    pub(crate) entries: Vec<(u32, u32)>,
+    cache: OnceLock<BTreeMap<u32, CellStyle>>,
+}
+
+impl LazyRowStyles {
+    pub(crate) fn get(&self, row: u32) -> Option<&CellStyle> {
+        if let Some(map) = self.cache.get() {
+            return map.get(&row);
+        }
+        for &(r, idx) in self.entries.iter().rev() {
+            if r == row {
+                return self.styles.get(idx as usize);
+            }
+        }
+        None
+    }
+
+    pub(crate) fn materialize(&self, base: &BTreeMap<u32, CellStyle>) -> &BTreeMap<u32, CellStyle> {
+        self.cache.get_or_init(|| {
+            let mut out = base.clone();
+            for &(row, idx) in &self.entries {
+                if let Some(style) = self.styles.get(idx as usize) {
+                    out.insert(row, style.clone());
+                }
+            }
+            out
+        })
+    }
+}
+
+/// One contiguous horizontal run of format-only blank cells sharing an interned
+/// style index.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct BlankStyleRun {
+    pub(crate) row: u32,
+    pub(crate) first_col: u16,
+    pub(crate) last_col: u16,
+    pub(crate) style_idx: u32,
+}
+
+/// Interned format-only blank cell runs populated by the `.xls` reader without
+/// cloning `CellStyle` per `BLANK` / `MULBLANK` coordinate into a `BTreeMap`.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct LazyBlankStyles {
+    pub(crate) styles: Vec<CellStyle>,
+    pub(crate) runs: Vec<BlankStyleRun>,
+    cache: OnceLock<BTreeMap<(u32, u16), CellStyle>>,
+}
+
+impl LazyBlankStyles {
+    pub(crate) fn push_run(&mut self, row: u32, col: u16, style_idx: u32) {
+        if let Some(last) = self.runs.last_mut() {
+            if last.row == row
+                && last.style_idx == style_idx
+                && last.last_col.checked_add(1) == Some(col)
+            {
+                last.last_col = col;
+                return;
+            }
+        }
+        self.runs.push(BlankStyleRun {
+            row,
+            first_col: col,
+            last_col: col,
+            style_idx,
+        });
+    }
+
+    pub(crate) fn get(&self, row: u32, col: u16) -> Option<&CellStyle> {
+        if let Some(map) = self.cache.get() {
+            return map.get(&(row, col));
+        }
+        for run in self.runs.iter().rev() {
+            if run.row == row && col >= run.first_col && col <= run.last_col {
+                return self.styles.get(run.style_idx as usize);
+            }
+        }
+        None
+    }
+
+    pub(crate) fn materialize(
+        &self,
+        base: &BTreeMap<(u32, u16), CellStyle>,
+    ) -> &BTreeMap<(u32, u16), CellStyle> {
+        self.cache.get_or_init(|| {
+            let mut out = base.clone();
+            for run in &self.runs {
+                if let Some(style) = self.styles.get(run.style_idx as usize) {
+                    for col in run.first_col..=run.last_col {
+                        out.insert((run.row, col), style.clone());
+                    }
+                }
+            }
+            out
+        })
     }
 }
 
@@ -486,6 +695,14 @@ pub struct Sheet {
     /// cell XF's explicitly applied components from its resolved base style.
     /// These overlays are applied after table styles.
     pub(crate) direct_cell_formats: BTreeMap<(u32, u16), CellStyleOverlay>,
+    /// Interned direct-cell overlays referenced by [`CellEntry::direct_overlay_idx`].
+    pub(crate) direct_cell_overlay_table: Vec<CellStyleOverlay>,
+    /// Compact lazily-materialized column spans populated by the `.xlsx` reader.
+    pub(crate) lazy_col_spans: Option<Box<LazyColSpans>>,
+    /// Compact lazily-materialized interned row styles populated by readers.
+    pub(crate) lazy_row_styles: Option<Box<LazyRowStyles>>,
+    /// Compact lazily-materialized interned blank-cell style runs populated by readers.
+    pub(crate) lazy_blank_styles: Option<Box<LazyBlankStyles>>,
     /// Legacy cell comments / notes (authoring).
     pub(crate) comments: Vec<Comment>,
     /// Rich (mixed-format) string cells (authoring): coordinate → runs. Emitted as
@@ -567,12 +784,10 @@ struct RelevantDirectCellFormats<'a> {
 impl fmt::Debug for RelevantDirectCellFormats<'_> {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         let mut list = formatter.debug_list();
-        self.ranges.for_each_relevant_direct_cell_format(
-            &self.sheet.direct_cell_formats,
-            |row, col, overlay| {
+        self.ranges
+            .for_each_relevant_sheet_direct_cell_format(self.sheet, |row, col, overlay| {
                 list.entry(&(row, col, overlay));
-            },
-        );
+            });
         list.finish()
     }
 }
@@ -755,6 +970,93 @@ impl RenderStyleRangeIndex {
         stats
     }
 
+    fn visit_direct_entries<'a>(
+        &self,
+        entries: impl Iterator<Item = (u32, u16, &'a CellStyleOverlay)>,
+        mut visit: impl FnMut(u32, u16, &CellStyleOverlay),
+    ) -> RenderStyleTraversalStats {
+        let mut stats = RenderStyleTraversalStats::default();
+        let mut coverage = ColumnCoverageTree::new(self.column_boundaries.len());
+        let mut event_index = 0_usize;
+        for (row, col, overlay) in entries {
+            stats.direct_entries_visited = stats.direct_entries_visited.saturating_add(1);
+            while let Some(event) = self
+                .row_events
+                .get(event_index)
+                .filter(|event| event.row <= u64::from(row))
+            {
+                coverage.add(event.first_col_index, event.delta);
+                coverage.add(event.after_last_col_index, -event.delta);
+                event_index += 1;
+                stats.row_events_applied = stats.row_events_applied.saturating_add(1);
+            }
+            stats.membership_queries = stats.membership_queries.saturating_add(1);
+            let boundary_count = self
+                .column_boundaries
+                .partition_point(|boundary| *boundary <= u32::from(col));
+            if coverage.prefix_sum(boundary_count) > 0 {
+                stats.selected_entries = stats.selected_entries.saturating_add(1);
+                visit(row, col, overlay);
+            }
+        }
+        stats
+    }
+
+    pub(super) fn for_each_relevant_sheet_direct_cell_format(
+        &self,
+        sheet: &Sheet,
+        visit: impl FnMut(u32, u16, &CellStyleOverlay),
+    ) -> RenderStyleTraversalStats {
+        if sheet.direct_cell_overlay_table.is_empty() {
+            return self.for_each_relevant_direct_cell_format(&sheet.direct_cell_formats, visit);
+        }
+        if sheet.direct_cell_formats.is_empty() {
+            let iter = sheet
+                .display_cell_index()
+                .cells
+                .iter()
+                .filter_map(|indexed| {
+                    let entry = &sheet.cells[indexed.source_index];
+                    let overlay = entry
+                        .direct_overlay_idx
+                        .and_then(|idx| sheet.direct_cell_overlay_table.get(idx as usize))?;
+                    Some((entry.row, entry.col, overlay))
+                });
+            return self.visit_direct_entries(iter, visit);
+        }
+        let mut merged = BTreeMap::<(u32, u16), &CellStyleOverlay>::new();
+        for indexed in &sheet.display_cell_index().cells {
+            let entry = &sheet.cells[indexed.source_index];
+            if let Some(overlay) = entry
+                .direct_overlay_idx
+                .and_then(|idx| sheet.direct_cell_overlay_table.get(idx as usize))
+            {
+                merged.insert((entry.row, entry.col), overlay);
+            }
+        }
+        for (&coord, overlay) in &sheet.direct_cell_formats {
+            merged.insert(coord, overlay);
+        }
+        self.visit_direct_entries(
+            merged
+                .into_iter()
+                .map(|((row, col), overlay)| (row, col, overlay)),
+            visit,
+        )
+    }
+
+    pub(super) fn relevant_sheet_direct_cell_format_count(
+        &self,
+        sheet: &Sheet,
+    ) -> (u64, RenderStyleTraversalStats) {
+        let mut count = 0_u64;
+        let stats = self.for_each_relevant_sheet_direct_cell_format(sheet, |_, _, _| {
+            count = count.saturating_add(1);
+        });
+        (count, stats)
+    }
+
+    #[cfg(test)]
     pub(super) fn relevant_direct_cell_format_count(
         &self,
         formats: &BTreeMap<(u32, u16), CellStyleOverlay>,
@@ -832,6 +1134,10 @@ impl Default for Sheet {
             table_header_formats: BTreeMap::default(),
             table_region_formats: BTreeMap::default(),
             direct_cell_formats: BTreeMap::default(),
+            direct_cell_overlay_table: Vec::default(),
+            lazy_col_spans: None,
+            lazy_row_styles: None,
+            lazy_blank_styles: None,
             comments: Vec::default(),
             rich: BTreeMap::default(),
             hide_gridlines: bool::default(),
@@ -859,10 +1165,9 @@ impl Sheet {
     pub fn to_text(&self) -> String {
         // Last-write-wins per (row, col) — agree with `cell()`/`rows()` and Excel,
         // rather than emitting a re-written coordinate twice.
-        let mut out = String::new();
+        let mut out = String::with_capacity(self.cells.len().saturating_mul(4).min(1 << 22));
         let mut cur_row: Option<u32> = None;
-        for indexed in &self.display_cell_index().cells {
-            let entry = &self.cells[indexed.source_index];
+        let mut emit_entry = |entry: &CellEntry| {
             let borrowed = entry.text.borrowed(&entry.value);
             let lazy = if borrowed.is_none() {
                 CellText::lazy_number_value(&entry.value)
@@ -872,7 +1177,7 @@ impl Sheet {
             // Skip value-less cells (e.g. a formula with a blank cached result):
             // they carry identity for `cells()`/`rows()` but contribute no token.
             if borrowed.is_some_and(str::is_empty) || (borrowed.is_none() && lazy.is_none()) {
-                continue;
+                return;
             }
             let row = entry.row;
             match cur_row {
@@ -888,6 +1193,25 @@ impl Sheet {
                 out.push_str(text);
             } else if let Some(n) = lazy {
                 crate::push_formatted_number(&mut out, n);
+            }
+        };
+        if let Some(index) = self.display_cell_index.get() {
+            for indexed in &index.cells {
+                emit_entry(&self.cells[indexed.source_index]);
+            }
+            return out;
+        }
+        let strictly_sorted = self.cells.windows(2).all(|pair| {
+            DisplayCellIndex::packed_coordinate(pair[0].row, pair[0].col)
+                < DisplayCellIndex::packed_coordinate(pair[1].row, pair[1].col)
+        });
+        if strictly_sorted {
+            for entry in &self.cells {
+                emit_entry(entry);
+            }
+        } else {
+            for indexed in &self.display_cell_index().cells {
+                emit_entry(&self.cells[indexed.source_index]);
             }
         }
         out
@@ -1051,9 +1375,15 @@ impl Sheet {
                     source_index,
                 });
             }
+            let cells = DisplayCellIndex::compact_last_by_coordinate(cells);
+            let has_direct_overlay = !self.direct_cell_overlay_table.is_empty()
+                && cells
+                    .iter()
+                    .any(|entry| self.cells[entry.source_index].direct_overlay_idx.is_some());
             DisplayCellIndex {
-                cells: DisplayCellIndex::compact_last_by_coordinate(cells),
+                cells,
                 read_hyperlinks: DisplayCellIndex::compact_last_by_coordinate(read_hyperlinks),
+                has_direct_overlay,
             }
         })
     }
@@ -1181,7 +1511,112 @@ impl Sheet {
     pub fn cell_style(&self, row: u32, col: u16) -> Option<&CellStyle> {
         self.effective_cell_entry(row, col)
             .and_then(|entry| self.entry_style(entry))
-            .or_else(|| self.blank_styles.get(&(row, col)))
+            .or_else(|| self.blank_style_at(row, col))
+    }
+
+    pub(crate) fn direct_cell_overlay(&self, row: u32, col: u16) -> Option<&CellStyleOverlay> {
+        if let Some(overlay) = self.direct_cell_formats.get(&(row, col)) {
+            return Some(overlay);
+        }
+        if self.direct_cell_overlay_table.is_empty() {
+            return None;
+        }
+        let entry = self.effective_cell_entry(row, col)?;
+        let idx = entry.direct_overlay_idx?;
+        self.direct_cell_overlay_table.get(idx as usize)
+    }
+
+    fn has_direct_cell_overlays(&self) -> bool {
+        !self.direct_cell_formats.is_empty()
+            || (!self.direct_cell_overlay_table.is_empty()
+                && self.display_cell_index().has_direct_overlay)
+    }
+
+    fn row_style_at(&self, row: u32) -> Option<&CellStyle> {
+        self.row_formats.get(&row).or_else(|| {
+            self.lazy_row_styles
+                .as_deref()
+                .and_then(|lazy| lazy.get(row))
+        })
+    }
+
+    fn col_style_at(&self, col: u16) -> Option<&CellStyle> {
+        self.col_formats.get(&col).or_else(|| {
+            self.lazy_col_spans
+                .as_deref()
+                .and_then(|lazy| lazy.style_at(col))
+        })
+    }
+
+    fn blank_style_at(&self, row: u32, col: u16) -> Option<&CellStyle> {
+        self.blank_styles.get(&(row, col)).or_else(|| {
+            self.lazy_blank_styles
+                .as_deref()
+                .and_then(|lazy| lazy.get(row, col))
+        })
+    }
+
+    fn materialize_lazy_col_spans(&mut self) {
+        let Some(spans) = self.lazy_col_spans.take() else {
+            return;
+        };
+        for span in spans.spans {
+            if let Some(width) = span.width {
+                for col in span.first..=span.last {
+                    self.col_widths.insert(col, width);
+                    match span.axis_measure {
+                        Some(measure) => {
+                            self.imported_column_axis_measures.insert(col, measure);
+                        }
+                        None => {
+                            self.imported_column_axis_measures.remove(&col);
+                        }
+                    }
+                }
+            }
+            if span.hidden {
+                for col in span.first..=span.last {
+                    self.hidden_cols.insert(col);
+                }
+            }
+            if let Some(style) = span
+                .style_idx
+                .and_then(|idx| spans.styles.get(idx as usize))
+            {
+                for col in span.first..=span.last {
+                    self.col_formats.insert(col, style.clone());
+                }
+            }
+            if let Some(level) = span.outline_level {
+                for col in span.first..=span.last {
+                    self.col_outline.insert(col, level);
+                }
+            }
+        }
+    }
+
+    fn materialize_lazy_row_styles(&mut self) {
+        let Some(lazy) = self.lazy_row_styles.take() else {
+            return;
+        };
+        for (row, idx) in lazy.entries {
+            if let Some(style) = lazy.styles.get(idx as usize) {
+                self.row_formats.insert(row, style.clone());
+            }
+        }
+    }
+
+    fn materialize_lazy_blank_styles(&mut self) {
+        let Some(lazy) = self.lazy_blank_styles.take() else {
+            return;
+        };
+        for run in lazy.runs {
+            if let Some(style) = lazy.styles.get(run.style_idx as usize) {
+                for col in run.first_col..=run.last_col {
+                    self.blank_styles.insert((run.row, col), style.clone());
+                }
+            }
+        }
     }
 
     /// Report how completely source styles were retained for this worksheet.
@@ -1218,8 +1653,8 @@ impl Sheet {
         // table imports additionally retain sparse direct-cell XF overlays;
         // those can safely compose over table differential styles.
         if self.style_fidelity != StyleFidelity::Authored {
-            if !self.table_region_formats.is_empty() || !self.direct_cell_formats.is_empty() {
-                let direct = self.direct_cell_formats.get(&(row, col));
+            if !self.table_region_formats.is_empty() || self.has_direct_cell_overlays() {
+                let direct = self.direct_cell_overlay(row, col);
                 // Imported row/column XFs are fully resolved styles, so the
                 // highest-precedence inherited XF replaces the lower one.
                 // Table DXFs are sparse and therefore merge property-wise.
@@ -1227,9 +1662,8 @@ impl Sheet {
                 // replace their complete component (including false/None
                 // resets such as normal font, no border, or General format).
                 let mut resolved = self
-                    .row_formats
-                    .get(&row)
-                    .or_else(|| self.col_formats.get(&col))
+                    .row_style_at(row)
+                    .or_else(|| self.col_style_at(col))
                     .or(self.default_format.as_ref())
                     .cloned();
                 if let Some(table) = table_style.as_ref().or(legacy_table_header) {
@@ -1247,15 +1681,15 @@ impl Sheet {
                 .cell_style(row, col)
                 .or(table_style.as_ref())
                 .or(legacy_table_header)
-                .or_else(|| self.row_formats.get(&row))
-                .or_else(|| self.col_formats.get(&col))
+                .or_else(|| self.row_style_at(row))
+                .or_else(|| self.col_style_at(col))
                 .or(self.default_format.as_ref())
                 .cloned();
         }
         [
             self.default_format.as_ref(),
-            self.col_formats.get(&col),
-            self.row_formats.get(&row),
+            self.col_style_at(col),
+            self.row_style_at(row),
             table_style.as_ref().or(legacy_table_header),
             self.cell_style(row, col),
         ]
@@ -1276,17 +1710,26 @@ impl Sheet {
 
     /// Column-default styles keyed by zero-based column index.
     pub fn column_styles(&self) -> &BTreeMap<u16, CellStyle> {
-        &self.col_formats
+        match self.lazy_col_spans.as_deref() {
+            Some(spans) => &spans.materialize(self).styles,
+            None => &self.col_formats,
+        }
     }
 
     /// Row-default styles keyed by zero-based row index.
     pub fn row_styles(&self) -> &BTreeMap<u32, CellStyle> {
-        &self.row_formats
+        match self.lazy_row_styles.as_deref() {
+            Some(lazy) => lazy.materialize(&self.row_formats),
+            None => &self.row_formats,
+        }
     }
 
     /// Explicit styles for format-only blank cells.
     pub fn blank_cell_styles(&self) -> &BTreeMap<(u32, u16), CellStyle> {
-        &self.blank_styles
+        match self.lazy_blank_styles.as_deref() {
+            Some(lazy) => lazy.materialize(&self.blank_styles),
+            None => &self.blank_styles,
+        }
     }
 
     /// Table-header style overrides keyed by authored table name.
@@ -1323,8 +1766,7 @@ impl Sheet {
             .filter(|table| self.table_region_formats.contains_key(&table.name))
             .filter(|table| ranges.intersects(table.range))
             .count() as u64;
-        let (direct_entries, _) =
-            ranges.relevant_direct_cell_format_count(&self.direct_cell_formats);
+        let (direct_entries, _) = ranges.relevant_sheet_direct_cell_format_count(self);
         table_entries.saturating_add(direct_entries)
     }
 
@@ -1336,7 +1778,10 @@ impl Sheet {
 
     /// Explicit column widths in character units, keyed by 0-based column.
     pub fn column_widths(&self) -> &BTreeMap<u16, f32> {
-        &self.col_widths
+        match self.lazy_col_spans.as_deref() {
+            Some(spans) => &spans.materialize(self).widths,
+            None => &self.col_widths,
+        }
     }
 
     /// Return raw XLSB per-column widths in 1/256 standard-digit units.
@@ -1389,7 +1834,10 @@ impl Sheet {
     /// Return exact imported per-column source geometry for renderers.
     #[doc(hidden)]
     pub fn imported_column_axis_measures(&self) -> &BTreeMap<u16, ImportedAxisMeasure> {
-        &self.imported_column_axis_measures
+        match self.lazy_col_spans.as_deref() {
+            Some(spans) => &spans.materialize(self).measures,
+            None => &self.imported_column_axis_measures,
+        }
     }
 
     /// Return exact imported sheet-wide column geometry for renderers.
@@ -1518,7 +1966,7 @@ impl Sheet {
     pub fn verified_xlsx_cell_font_size_pt(&self, row: u32, col: u16) -> Option<u16> {
         let entry = self.effective_cell_entry(row, col)?;
         let points = entry.xlsx_font_size_pt?;
-        if let Some(overlay) = self.direct_cell_formats.get(&(row, col)) {
+        if let Some(overlay) = self.direct_cell_overlay(row, col) {
             if overlay.replace_font {
                 return Some(points);
             }
@@ -1548,13 +1996,11 @@ impl Sheet {
         // 14pt source from a fractional 13.5pt source rounded to 14pt, so do
         // not transfer the cell-XF evidence through any such font layer.
         let inherited_font = self
-            .row_formats
-            .get(&row)
+            .row_style_at(row)
             .and_then(|style| style.font.as_ref())
             .is_some()
             || self
-                .col_formats
-                .get(&col)
+                .col_style_at(col)
                 .and_then(|style| style.font.as_ref())
                 .is_some()
             || self.tables.iter().any(|table| {
@@ -1608,7 +2054,7 @@ impl Sheet {
             .copied()
             .flatten()?;
 
-        if self.direct_cell_formats.contains_key(&(row, col)) {
+        if self.direct_cell_overlay(row, col).is_some() {
             return None;
         }
 
@@ -1616,9 +2062,9 @@ impl Sheet {
         // an explicit retained cell style. Do not transfer its source evidence
         // through a mutable row, column, or table font layer.
         if entry.style_idx.is_none() {
-            let inherited_points = if self.row_formats.contains_key(&row) {
+            let inherited_points = if self.row_style_at(row).is_some() {
                 self.xlsb_row_font_sizes_pt.get(&row).copied()
-            } else if self.col_formats.contains_key(&col) {
+            } else if self.col_style_at(col).is_some() {
                 self.xlsb_col_font_sizes_pt.get(&col).copied()
             } else {
                 self.xlsb_normal_font_size_pt
@@ -1652,8 +2098,8 @@ impl Sheet {
 
         let retained_font = self
             .entry_style(entry)
-            .or_else(|| self.row_formats.get(&row))
-            .or_else(|| self.col_formats.get(&col))
+            .or_else(|| self.row_style_at(row))
+            .or_else(|| self.col_style_at(col))
             .or(self.default_format.as_ref())
             .and_then(|style| style.font.as_ref());
         (retained_font.and_then(|font| font.size_pt) == Some(points)).then_some(points)
@@ -1661,7 +2107,10 @@ impl Sheet {
 
     /// Explicitly hidden columns, as 0-based indexes.
     pub fn hidden_columns(&self) -> &BTreeSet<u16> {
-        &self.hidden_cols
+        match self.lazy_col_spans.as_deref() {
+            Some(spans) => &spans.materialize(self).hidden,
+            None => &self.hidden_cols,
+        }
     }
 
     /// Explicitly hidden rows, as 0-based indexes.
@@ -1706,7 +2155,10 @@ impl Sheet {
 
     /// Column outline levels keyed by 0-based column index.
     pub fn col_outline_levels(&self) -> &BTreeMap<u16, u8> {
-        &self.col_outline
+        match self.lazy_col_spans.as_deref() {
+            Some(spans) => &spans.materialize(self).outline,
+            None => &self.col_outline,
+        }
     }
 
     /// Rows marked as collapsed outline summary rows.
@@ -1927,6 +2379,12 @@ impl Sheet {
         for &(row, col) in self.blank_styles.keys() {
             include(row, col);
         }
+        if let Some(lazy) = self.lazy_blank_styles.as_deref() {
+            for run in &lazy.runs {
+                include(run.row, run.first_col);
+                include(run.row, run.last_col);
+            }
+        }
         for &(r0, c0, r1, c1) in self.merged_ranges() {
             include(r0, c0);
             include(r1, c1);
@@ -2121,7 +2579,11 @@ impl Sheet {
     }
     /// Write a format-only blank cell at `(row, col)` with an inline style.
     pub fn write_blank_styled(&mut self, row: u32, col: u16, style: &CellStyle) {
+        self.materialize_lazy_blank_styles();
         self.rich.remove(&(row, col));
+        if !self.direct_cell_formats.is_empty() {
+            self.direct_cell_formats.remove(&(row, col));
+        }
         self.invalidate_cell_caches();
         if self.xlsb_cell_font_sizes_pt.len() == self.cells.len() {
             let source_font_sizes = std::mem::take(&mut self.xlsb_cell_font_sizes_pt);
@@ -2196,6 +2658,7 @@ impl Sheet {
     }
     /// Group columns `first..=last` at outline `level` (authoring).
     pub fn group_cols(&mut self, first: u16, last: u16, level: u8) {
+        self.materialize_lazy_col_spans();
         for c in first..=last {
             self.col_outline.insert(c, level);
         }
@@ -2337,6 +2800,7 @@ impl Sheet {
     }
     /// Set a column width in character units.
     pub fn set_col_width(&mut self, col: u16, chars: f32) {
+        self.materialize_lazy_col_spans();
         self.col_widths.insert(col, chars);
         self.xlsb_col_widths_256.remove(&col);
         self.physical_col_widths.remove(&col);
@@ -2355,6 +2819,7 @@ impl Sheet {
     }
     /// Hide a column by 0-based index.
     pub fn hide_column(&mut self, col: u16) {
+        self.materialize_lazy_col_spans();
         self.hidden_cols.insert(col);
     }
     /// Hide a row by 0-based index.
@@ -2366,12 +2831,14 @@ impl Sheet {
     }
     /// Set the default format for cells in a row.
     pub fn set_row_format(&mut self, row: u32, format: &Format) {
+        self.materialize_lazy_row_styles();
         self.row_formats.insert(row, format.as_cell_style().clone());
         self.xlsb_row_font_sizes_pt.remove(&row);
         self.refresh_authored_display_texts();
     }
     /// Set the default format for cells in a column.
     pub fn set_col_format(&mut self, col: u16, format: &Format) {
+        self.materialize_lazy_col_spans();
         self.col_formats.insert(col, format.as_cell_style().clone());
         self.xlsb_col_font_sizes_pt.remove(&col);
         self.refresh_authored_display_texts();
@@ -2537,7 +3004,13 @@ impl Sheet {
         // A plain write supersedes any rich-string runs previously set here;
         // `write_rich` re-inserts after calling this, so its own runs survive.
         self.rich.remove(&(row, col));
+        if self.lazy_blank_styles.is_some() {
+            self.materialize_lazy_blank_styles();
+        }
         self.blank_styles.remove(&(row, col));
+        if !self.direct_cell_formats.is_empty() {
+            self.direct_cell_formats.remove(&(row, col));
+        }
         let num_fmt = self.effective_authored_num_fmt(row, col, style.as_ref());
         let text = CellText::Explicit(display_text_with_num_fmt(
             &value,
@@ -2552,6 +3025,7 @@ impl Sheet {
             value,
             text,
             style_idx,
+            direct_overlay_idx: None,
             xlsx_font_size_pt: None,
             hyperlink,
         });
@@ -2576,13 +3050,11 @@ impl Sheet {
                 })
             })
             .or_else(|| {
-                self.row_formats
-                    .get(&row)
+                self.row_style_at(row)
                     .and_then(|style| style.num_fmt.as_deref())
             })
             .or_else(|| {
-                self.col_formats
-                    .get(&col)
+                self.col_style_at(col)
                     .and_then(|style| style.num_fmt.as_deref())
             })
             .or_else(|| {

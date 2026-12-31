@@ -8,10 +8,10 @@ use super::chart::{
 };
 use super::relationships::{
     internal_relationship_target_by_id, parse_ooxml_relationships,
-    unique_internal_relationship_target, RelationshipTarget,
+    unique_internal_relationship_target_in, OoxmlRelationship, RelationshipTarget,
 };
 use super::{
-    attr, local, normalize_part_target, part_index, sheet_rels_path, text_of, ThemeColors,
+    attr, local, normalize_part_target, sheet_rels_path, text_of, ThemeColors, ZipPartLookup,
 };
 use crate::{
     Chart, DrawingAnchorBehavior, DrawingCrop, DrawingMetadata, DrawingObjectKind, Image, ImageFmt,
@@ -589,19 +589,21 @@ fn image_format(path: &str) -> Option<ImageFmt> {
 
 fn drawing_part_declared_size(
     zip: &mut zip::ZipArchive<std::io::Cursor<&[u8]>>,
+    parts: &ZipPartLookup,
     path: &str,
 ) -> Option<u64> {
-    let index = part_index(zip, path)?;
+    let index = parts.index(path)?;
     zip.by_index(index).ok().map(|file| file.size())
 }
 
 fn drawing_part_bytes(
     zip: &mut zip::ZipArchive<std::io::Cursor<&[u8]>>,
+    parts: &ZipPartLookup,
     path: &str,
     max: u64,
     inflate_budget: &mut crate::ziputil::ZipInflateBudget,
 ) -> crate::ziputil::PartRead {
-    let Some(index) = part_index(zip, path) else {
+    let Some(index) = parts.index(path) else {
         return crate::ziputil::PartRead::Missing;
     };
     inflate_budget.read_bytes_raw(zip, index, max)
@@ -625,10 +627,20 @@ pub(super) fn read_sheet_drawings(
 ) -> DrawingReadResult {
     let mut wb_budget = crate::limits::WorkbookBudget::new();
     let mut inflate_budget = crate::ziputil::ZipInflateBudget::default();
+    let parts = ZipPartLookup::build(zip);
+    let parsed_rels = sheet_rels_xml
+        .filter(|xml| !xml.trim().is_empty())
+        .map(parse_ooxml_relationships);
+    let rels_state = match parsed_rels {
+        None => None,
+        Some(Some(ref rels)) => Some(Ok(rels.as_slice())),
+        Some(None) => Some(Err(())),
+    };
     read_sheet_drawings_bounded(
         zip,
+        &parts,
         sheet_path,
-        sheet_rels_xml,
+        rels_state,
         theme,
         chart_budget,
         &mut wb_budget,
@@ -636,20 +648,24 @@ pub(super) fn read_sheet_drawings(
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn read_sheet_drawings_bounded(
     zip: &mut zip::ZipArchive<std::io::Cursor<&[u8]>>,
+    parts: &ZipPartLookup,
     sheet_path: &str,
-    sheet_rels_xml: Option<&str>,
+    sheet_rels: Option<std::result::Result<&[OoxmlRelationship], ()>>,
     theme: &ThemeColors,
     chart_budget: &mut ChartImportBudget,
     wb_budget: &mut crate::limits::WorkbookBudget,
     inflate_budget: &mut crate::ziputil::ZipInflateBudget,
 ) -> DrawingReadResult {
     const MAX_IMAGE_PART: u64 = 64 << 20;
-    let drawing_target = match sheet_rels_xml
-        .map(|xml| unique_internal_relationship_target(xml, "drawing"))
-        .unwrap_or(RelationshipTarget::Missing)
-    {
+    let drawing_target = match sheet_rels {
+        None => RelationshipTarget::Missing,
+        Some(Err(())) => RelationshipTarget::Invalid,
+        Some(Ok(rels)) => unique_internal_relationship_target_in(rels, "drawing"),
+    };
+    let drawing_target = match drawing_target {
         RelationshipTarget::Internal(target) => target,
         RelationshipTarget::Missing => {
             return (Vec::new(), Vec::new(), Vec::new(), Vec::new());
@@ -667,7 +683,9 @@ pub(super) fn read_sheet_drawings_bounded(
         }
     };
     let drawing_path = normalize_part_target(sheet_path, &drawing_target);
-    let Some(drawing_xml) = super::part_with_budget(zip, &drawing_path, inflate_budget) else {
+    let Some(drawing_xml) =
+        super::part_with_budget_indexed(zip, parts, &drawing_path, inflate_budget)
+    else {
         return (
             Vec::new(),
             Vec::new(),
@@ -680,9 +698,13 @@ pub(super) fn read_sheet_drawings_bounded(
     };
     let mut losses = Vec::new();
     let refs = parse_drawing_refs_bounded(&drawing_xml, &mut losses);
-    let drawing_rels =
-        super::part_with_budget(zip, &sheet_rels_path(&drawing_path), inflate_budget)
-            .and_then(|xml| parse_ooxml_relationships(&xml));
+    let drawing_rels = super::part_with_budget_indexed(
+        zip,
+        parts,
+        &sheet_rels_path(&drawing_path),
+        inflate_budget,
+    )
+    .and_then(|xml| parse_ooxml_relationships(&xml));
     let mut images = Vec::new();
     let mut charts = Vec::new();
     let mut metadata = Vec::new();
@@ -717,7 +739,8 @@ pub(super) fn read_sheet_drawings_bounded(
                 };
                 // Check declared part size against the remaining workbook-wide
                 // image budget before inflating any bytes.
-                let Some(declared_size) = drawing_part_declared_size(zip, &media_path) else {
+                let Some(declared_size) = drawing_part_declared_size(zip, parts, &media_path)
+                else {
                     retain_unrepresented_drawing(drawing.metadata, &mut metadata);
                     add_drawing_loss(&mut losses, StyleLossKind::DrawingMetadataPartial, 1);
                     continue;
@@ -728,19 +751,20 @@ pub(super) fn read_sheet_drawings_bounded(
                     add_drawing_loss(&mut losses, StyleLossKind::LimitExceeded, 1);
                     continue;
                 }
-                let data = match drawing_part_bytes(zip, &media_path, max_read, inflate_budget) {
-                    crate::ziputil::PartRead::Data(data) => data,
-                    crate::ziputil::PartRead::Missing => {
-                        retain_unrepresented_drawing(drawing.metadata, &mut metadata);
-                        add_drawing_loss(&mut losses, StyleLossKind::DrawingMetadataPartial, 1);
-                        continue;
-                    }
-                    crate::ziputil::PartRead::LimitExceeded => {
-                        retain_unrepresented_drawing(drawing.metadata, &mut metadata);
-                        add_drawing_loss(&mut losses, StyleLossKind::LimitExceeded, 1);
-                        continue;
-                    }
-                };
+                let data =
+                    match drawing_part_bytes(zip, parts, &media_path, max_read, inflate_budget) {
+                        crate::ziputil::PartRead::Data(data) => data,
+                        crate::ziputil::PartRead::Missing => {
+                            retain_unrepresented_drawing(drawing.metadata, &mut metadata);
+                            add_drawing_loss(&mut losses, StyleLossKind::DrawingMetadataPartial, 1);
+                            continue;
+                        }
+                        crate::ziputil::PartRead::LimitExceeded => {
+                            retain_unrepresented_drawing(drawing.metadata, &mut metadata);
+                            add_drawing_loss(&mut losses, StyleLossKind::LimitExceeded, 1);
+                            continue;
+                        }
+                    };
                 if !wb_budget.charge_image(data.len()) {
                     retain_unrepresented_drawing(drawing.metadata, &mut metadata);
                     add_drawing_loss(&mut losses, StyleLossKind::LimitExceeded, 1);
@@ -784,7 +808,8 @@ pub(super) fn read_sheet_drawings_bounded(
                     continue;
                 }
                 let chart_path = normalize_part_target(&drawing_path, &target);
-                let Some(declared_size) = drawing_part_declared_size(zip, &chart_path) else {
+                let Some(declared_size) = drawing_part_declared_size(zip, parts, &chart_path)
+                else {
                     retain_unrepresented_drawing(drawing.metadata, &mut metadata);
                     add_drawing_loss(&mut losses, StyleLossKind::DrawingMetadataPartial, 1);
                     continue;
@@ -806,6 +831,7 @@ pub(super) fn read_sheet_drawings_bounded(
                 }
                 let chart_bytes = match drawing_part_bytes(
                     zip,
+                    parts,
                     &chart_path,
                     MAX_XLSX_CHART_XML_BYTES,
                     inflate_budget,

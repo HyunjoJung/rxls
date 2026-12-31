@@ -2198,6 +2198,7 @@ fn late_formula_definition_growth_is_charged_and_atomic() {
             value,
             text: crate::model::CellText::Explicit("cached".to_string()),
             style_idx: None,
+            direct_overlay_idx: None,
             xlsx_font_size_pt: None,
             hyperlink: None,
         }
@@ -3752,4 +3753,221 @@ fn accepts_cfb_allocation_padding_after_balanced_stream() {
     let bytes = wrap_xls(&stream, "/Workbook");
     let wb = Workbook::open(&bytes).unwrap();
     assert!(wb.sheets.is_empty());
+}
+
+#[test]
+fn reads_biff2_worksheet_cells_and_cached_formulas() {
+    // BIFF2 BOF (0x0009): vers=0x0002, dt=0x0010 (worksheet)
+    let mut stream = rec(0x0009, &[0x02, 0x00, 0x10, 0x00]);
+    // FORMAT (0x001E) sequential: 0 = "General", 1 = "0%"
+    stream.extend_from_slice(&rec(0x001E, b"\x07General"));
+    stream.extend_from_slice(&rec(0x001E, b"\x020%"));
+    // INTEGER (0x0002) at (0, 0): rgbAttr=[0,0,0], w=42
+    let mut int_rec = Vec::new();
+    int_rec.extend_from_slice(&0u16.to_le_bytes());
+    int_rec.extend_from_slice(&0u16.to_le_bytes());
+    int_rec.extend_from_slice(&[0, 0, 0]);
+    int_rec.extend_from_slice(&42u16.to_le_bytes());
+    stream.extend_from_slice(&rec(0x0002, &int_rec));
+    // NUMBER (0x0003) at (0, 1): rgbAttr=[0,1,0] (format 1 = "0%"), val=0.25
+    let mut num_rec = Vec::new();
+    num_rec.extend_from_slice(&0u16.to_le_bytes());
+    num_rec.extend_from_slice(&1u16.to_le_bytes());
+    num_rec.extend_from_slice(&[0, 1, 0]);
+    num_rec.extend_from_slice(&0.25f64.to_le_bytes());
+    stream.extend_from_slice(&rec(0x0003, &num_rec));
+    // LABEL (0x0004) at (1, 0): 1-byte length + "Hello"
+    let mut lbl_rec = Vec::new();
+    lbl_rec.extend_from_slice(&1u16.to_le_bytes());
+    lbl_rec.extend_from_slice(&0u16.to_le_bytes());
+    lbl_rec.extend_from_slice(&[0, 0, 0]);
+    lbl_rec.push(5);
+    lbl_rec.extend_from_slice(b"Hello");
+    stream.extend_from_slice(&rec(0x0004, &lbl_rec));
+    // BOOLERR (0x0005) at (1, 1): bool TRUE, and (1, 2): error #DIV/0! (0x07)
+    stream.extend_from_slice(&rec(0x0005, &[1, 0, 1, 0, 0, 0, 0, 1, 0]));
+    stream.extend_from_slice(&rec(0x0005, &[1, 0, 2, 0, 0, 0, 0, 0x07, 1]));
+    // FORMULA (0x0006) at (2, 0): cached string marker followed by STRING (0x0007)
+    let mut fml_str = Vec::new();
+    fml_str.extend_from_slice(&2u16.to_le_bytes());
+    fml_str.extend_from_slice(&0u16.to_le_bytes());
+    fml_str.extend_from_slice(&[0, 0, 0]);
+    fml_str.extend_from_slice(&[0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xFF, 0xFF]);
+    fml_str.extend_from_slice(&[0, 0]); // fAlwaysCalc, cce=0
+    stream.extend_from_slice(&rec(0x0006, &fml_str));
+    stream.extend_from_slice(&rec(0x0007, b"\x05World"));
+    stream.extend_from_slice(&rec(EOF, &[]));
+
+    let wb = Workbook::open(&stream).expect("BIFF2 opens");
+    assert_eq!(wb.sheets.len(), 1);
+    let sheet = &wb.sheets[0];
+    assert_eq!(sheet.name, "Sheet 1");
+    assert_eq!(sheet.cell(0, 0), Some(&Cell::Number(42.0)));
+    assert_eq!(sheet.formatted(0, 1), Some("25%"));
+    assert_eq!(sheet.cell(1, 0), Some(&Cell::Text("Hello".to_string())));
+    assert_eq!(sheet.cell(1, 1), Some(&Cell::Bool(true)));
+    assert_eq!(sheet.cell(1, 2), Some(&Cell::Error("#DIV/0!".to_string())));
+    assert_eq!(sheet.cell(2, 0), Some(&Cell::Text("World".to_string())));
+}
+
+#[test]
+fn reads_biff3_and_biff4_worksheets_and_biff4w_workbook() {
+    // BIFF3 worksheet (0x0209) with CODEPAGE, FORMAT, XF, RK, LABEL, FORMULA+STRING
+    let mut biff3 = rec(0x0209, &[0x00, 0x00, 0x10, 0x00, 0xF2, 0x15]);
+    biff3.extend_from_slice(&rec(CODEPAGE, &0x8001u16.to_le_bytes()));
+    biff3.extend_from_slice(&rec(0x001E, b"\x07General"));
+    biff3.extend_from_slice(&rec(0x001E, b"\x040.00"));
+    // XF BIFF3 (0x0243): byte 1 = ifmt
+    biff3.extend_from_slice(&rec(0x0243, &[0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]));
+    biff3.extend_from_slice(&rec(0x0243, &[0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]));
+    // RK (0x027E) at (0, 0), ixfe=1, integer 123 -> rk = (123 << 2) | 0x02
+    let mut rk = Vec::new();
+    rk.extend_from_slice(&0u16.to_le_bytes());
+    rk.extend_from_slice(&0u16.to_le_bytes());
+    rk.extend_from_slice(&1u16.to_le_bytes());
+    rk.extend_from_slice(&((123u32 << 2) | 0x02).to_le_bytes());
+    biff3.extend_from_slice(&rec(0x027E, &rk));
+    // FORMULA BIFF3 (0x0206) at (0, 1), ixfe=0, cached numeric 9.5
+    let mut fml3 = Vec::new();
+    fml3.extend_from_slice(&0u16.to_le_bytes());
+    fml3.extend_from_slice(&1u16.to_le_bytes());
+    fml3.extend_from_slice(&0u16.to_le_bytes());
+    fml3.extend_from_slice(&9.5f64.to_le_bytes());
+    fml3.extend_from_slice(&[0, 0, 0, 0]); // grbit, cce=0
+    biff3.extend_from_slice(&rec(0x0206, &fml3));
+    biff3.extend_from_slice(&rec(EOF, &[]));
+
+    let wb3 = Workbook::open(&biff3).expect("BIFF3 opens");
+    assert_eq!(wb3.sheets.len(), 1);
+    assert_eq!(wb3.sheets[0].formatted(0, 0), Some("123.00"));
+    assert_eq!(wb3.sheets[0].cell(0, 1), Some(&Cell::Number(9.5)));
+
+    // BIFF4W multi-sheet workbook (0x0409 dt=0x0100) + 2 worksheets
+    let mut biff4w = rec(0x0409, &[0x00, 0x00, 0x00, 0x01, 0xD3, 0x10]);
+    biff4w.extend_from_slice(&rec(0x041E, b"\x00\x00\x07General"));
+    biff4w.extend_from_slice(&rec(0x0443, &[0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]));
+    // BOUNDSHEET BIFF4W (0x0085): 4 unused + type(0) + vis(0) + cch + name
+    let mut bs1 = vec![0, 0, 0, 0, 0, 0, 5];
+    bs1.extend_from_slice(b"Alpha");
+    let mut bs2 = vec![0, 0, 0, 0, 0, 0, 4];
+    bs2.extend_from_slice(b"Beta");
+    biff4w.extend_from_slice(&rec(0x0085, &bs1));
+    biff4w.extend_from_slice(&rec(0x0085, &bs2));
+    biff4w.extend_from_slice(&rec(EOF, &[]));
+    // Sheet 1 (Alpha)
+    biff4w.extend_from_slice(&rec(0x0409, &[0x00, 0x00, 0x10, 0x00, 0xD3, 0x10]));
+    let mut lbl1 = vec![0, 0, 0, 0, 0, 0, 3, 0];
+    lbl1.extend_from_slice(b"One");
+    biff4w.extend_from_slice(&rec(0x0204, &lbl1));
+    biff4w.extend_from_slice(&rec(EOF, &[]));
+    // Sheet 2 (Beta) with BIFF4 FORMULA + STRING (0x0207)
+    biff4w.extend_from_slice(&rec(0x0409, &[0x00, 0x00, 0x10, 0x00, 0xD3, 0x10]));
+    let mut fml4 = Vec::new();
+    fml4.extend_from_slice(&0u16.to_le_bytes());
+    fml4.extend_from_slice(&0u16.to_le_bytes());
+    fml4.extend_from_slice(&0u16.to_le_bytes());
+    fml4.extend_from_slice(&[0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xFF, 0xFF]);
+    fml4.extend_from_slice(&[0, 0, 0, 0]);
+    biff4w.extend_from_slice(&rec(0x0406, &fml4));
+    let mut str4 = vec![3, 0];
+    str4.extend_from_slice(b"Two");
+    biff4w.extend_from_slice(&rec(0x0207, &str4));
+    biff4w.extend_from_slice(&rec(EOF, &[]));
+
+    let wb4 = Workbook::open(&biff4w).expect("BIFF4W opens");
+    assert_eq!(wb4.sheets.len(), 2);
+    assert_eq!(wb4.sheets[0].name, "Alpha");
+    assert_eq!(
+        wb4.sheets[0].cell(0, 0),
+        Some(&Cell::Text("One".to_string()))
+    );
+    assert_eq!(wb4.sheets[1].name, "Beta");
+    assert_eq!(
+        wb4.sheets[1].cell(0, 0),
+        Some(&Cell::Text("Two".to_string()))
+    );
+}
+
+#[test]
+fn biff234_enforces_encryption_framing_and_budgets() {
+    // Encrypted BIFF4 (FILEPASS 0x002F) is rejected with Error::Encrypted
+    let mut enc = rec(0x0409, &[0x00, 0x00, 0x10, 0x00, 0xD3, 0x10]);
+    enc.extend_from_slice(&rec(FILEPASS, &[0x00, 0x00, 0x01, 0x02]));
+    enc.extend_from_slice(&rec(EOF, &[]));
+    assert!(matches!(Workbook::open(&enc), Err(Error::Encrypted)));
+
+    // Truncated record body is rejected with Error::Biff
+    let mut trunc = rec(0x0209, &[0x00, 0x00, 0x10, 0x00, 0xF2, 0x15]);
+    trunc.extend_from_slice(&0x0204u16.to_le_bytes());
+    trunc.extend_from_slice(&100u16.to_le_bytes());
+    trunc.extend_from_slice(&[0u8; 4]);
+    assert!(matches!(Workbook::open(&trunc), Err(Error::Biff(_))));
+
+    // Missing EOF is rejected with Error::Biff
+    let no_eof = rec(0x0409, &[0x00, 0x00, 0x10, 0x00, 0xD3, 0x10]);
+    assert!(matches!(Workbook::open(&no_eof), Err(Error::Biff(_))));
+
+    // Tight text budget truncates cleanly without panic
+    let mut big = rec(0x0409, &[0x00, 0x00, 0x10, 0x00, 0xD3, 0x10]);
+    for row in 0..20u16 {
+        let mut lbl = Vec::new();
+        lbl.extend_from_slice(&row.to_le_bytes());
+        lbl.extend_from_slice(&0u16.to_le_bytes());
+        lbl.extend_from_slice(&0u16.to_le_bytes());
+        lbl.extend_from_slice(&50u16.to_le_bytes());
+        lbl.extend_from_slice(&[b'A'; 50]);
+        big.extend_from_slice(&rec(0x0204, &lbl));
+    }
+    big.extend_from_slice(&rec(EOF, &[]));
+    let opts = crate::OpenOptions::default().max_retained_bytes(512);
+    let wb = Workbook::open_with_options(&big, &opts).expect("budgeted BIFF4 opens");
+    assert!(wb.text_truncated);
+    assert!(wb.sheets[0].cells.len() < 20);
+}
+
+#[test]
+fn biff4w_sheet_name_filter_skips_unselected_sheet_before_budget_charge() {
+    let mut biff4w = rec(0x0409, &[0x00, 0x00, 0x00, 0x01, 0xD3, 0x10]);
+    let mut bs1 = vec![0, 0, 0, 0, 0, 0, 5];
+    bs1.extend_from_slice(b"Heavy");
+    let mut bs2 = vec![0, 0, 0, 0, 0, 0, 4];
+    bs2.extend_from_slice(b"Keep");
+    biff4w.extend_from_slice(&rec(0x0085, &bs1));
+    biff4w.extend_from_slice(&rec(0x0085, &bs2));
+    biff4w.extend_from_slice(&rec(EOF, &[]));
+
+    // Sheet 1 ("Heavy"): enough text to easily exceed a 512-byte retained budget,
+    // plus a sheet-level PROTECT record that must not leak into workbook structure protection.
+    biff4w.extend_from_slice(&rec(0x0409, &[0x00, 0x00, 0x10, 0x00, 0xD3, 0x10]));
+    biff4w.extend_from_slice(&rec(0x0012, &1u16.to_le_bytes()));
+    for row in 0..30u16 {
+        let mut lbl = Vec::new();
+        lbl.extend_from_slice(&row.to_le_bytes());
+        lbl.extend_from_slice(&0u16.to_le_bytes());
+        lbl.extend_from_slice(&0u16.to_le_bytes());
+        lbl.extend_from_slice(&60u16.to_le_bytes());
+        lbl.extend_from_slice(&[b'X'; 60]);
+        biff4w.extend_from_slice(&rec(0x0204, &lbl));
+    }
+    biff4w.extend_from_slice(&rec(EOF, &[]));
+
+    // Sheet 2 ("Keep"): small selected sheet.
+    biff4w.extend_from_slice(&rec(0x0409, &[0x00, 0x00, 0x10, 0x00, 0xD3, 0x10]));
+    let mut keep_lbl = vec![0, 0, 0, 0, 0, 0, 9, 0];
+    keep_lbl.extend_from_slice(b"Preserved");
+    biff4w.extend_from_slice(&rec(0x0204, &keep_lbl));
+    biff4w.extend_from_slice(&rec(EOF, &[]));
+
+    let opts = crate::OpenOptions::new()
+        .max_retained_bytes(512)
+        .sheet_names(["Keep"]);
+    let wb = Workbook::open_with_options(&biff4w, &opts).expect("filtered BIFF4W opens");
+    assert!(!wb.text_truncated);
+    assert!(!wb.protect_structure);
+    assert_eq!(wb.sheets.len(), 1);
+    assert_eq!(wb.sheets[0].name, "Keep");
+    assert_eq!(
+        wb.sheets[0].cell(0, 0),
+        Some(&Cell::Text("Preserved".to_string()))
+    );
 }

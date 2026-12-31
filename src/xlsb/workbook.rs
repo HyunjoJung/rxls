@@ -63,18 +63,9 @@ pub(crate) fn parse_workbook_bounded(
     let mut r = RecReader::new(b);
     while let Some((rt, p)) = r.next() {
         if rt == BRT_BUNDLE_SH {
-            // hsState:u32, iTabID:u32, strRelID: XLNullableWideString, strName: XLWideString.
             if out.len() <= max_sheets {
-                let hs_state = u32le(p, 0).unwrap_or(0);
-                let Some((rid, used)) = nullable_wide(p, 8) else {
-                    continue;
-                };
-                if let Some((name, _)) = wide_string(p, 8 + used) {
-                    out.push((
-                        crate::limits::truncate_utf8(name, crate::limits::MAX_NAME_BYTES),
-                        rid,
-                        hs_state,
-                    ));
+                if let Some(sheet) = parse_bundle_sh(p) {
+                    out.push(sheet);
                 }
             }
         } else if rt == BRT_WB_PROP {
@@ -376,6 +367,42 @@ fn parse_brt_name_area(rgce: &[u8], offset: usize) -> Option<SheetRange> {
     let c0 = u16le(rgce, offset + 8)? & 0x3FFF;
     let c1 = u16le(rgce, offset + 10)? & 0x3FFF;
     Some((r0.min(r1), c0.min(c1), r0.max(r1), c0.max(c1)))
+}
+
+/// Parse a `BrtBundleSh` record ([MS-XLSB] 2.4.301).
+///
+/// Standard RTM workbooks encode `hsState: u32, iTabID: u32, strRelID:
+/// XLNullableWideString, strName: XLWideString` (8-byte prefix). Excel 2007
+/// Beta 2 workbooks (for example Apache POI's `Simple.xlsb`) carry an extra
+/// 4-byte field before `iTabID` (12-byte prefix). Prefer an exact-length RTM
+/// parse, then an exact-length Beta 2 parse with a valid `hsState` (`0..=2`)
+/// and non-empty name, then a prefix RTM parse for records with trailing bytes.
+fn parse_bundle_sh(p: &[u8]) -> Option<(String, String, u32)> {
+    let parse_at = |offset: usize, exact: bool| -> Option<(String, String, u32)> {
+        let hs_state = u32le(p, 0)?;
+        let (rid, used_rel) = nullable_wide(p, offset)?;
+        let name_off = offset.checked_add(used_rel)?;
+        let (name, used_name) = wide_string(p, name_off)?;
+        let end = name_off.checked_add(used_name)?;
+        if exact && end != p.len() {
+            return None;
+        }
+        Some((
+            crate::limits::truncate_utf8(name, crate::limits::MAX_NAME_BYTES),
+            rid,
+            hs_state,
+        ))
+    };
+
+    if let Some(parsed) = parse_at(8, true) {
+        return Some(parsed);
+    }
+    if let Some(parsed) = parse_at(12, true) {
+        if parsed.2 <= 2 && !parsed.0.is_empty() {
+            return Some(parsed);
+        }
+    }
+    parse_at(8, false)
 }
 
 /// An `XLNullableWideString`: `cch == 0xFFFFFFFF` means null (empty), else a

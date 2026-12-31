@@ -90,17 +90,21 @@ pub(super) fn build_cell(
             .ok()
             .and_then(|idx| shared.get(idx))
             .map(|shared| {
-                let text = match styles.custom_format(style_idx) {
-                    Some(code) => {
-                        CellText::Explicit(format::render_text_format(&shared.text, code))
-                    }
+                let text = match styles.compiled_custom_format(style_idx) {
+                    Some(compiled) => match compiled.render_text(&shared.text) {
+                        Some(rendered) => CellText::Explicit(rendered),
+                        None => CellText::SameAsValue,
+                    },
                     None => CellText::SameAsValue,
                 };
                 (Cell::Text(shared.text.clone()), text)
             }),
         CellType::FormulaString | CellType::InlineString if !value.is_empty() => {
-            let text = match styles.custom_format(style_idx) {
-                Some(code) => CellText::Explicit(format::render_text_format(value, code)),
+            let text = match styles.compiled_custom_format(style_idx) {
+                Some(compiled) => match compiled.render_text(value) {
+                    Some(rendered) => CellText::Explicit(rendered),
+                    None => CellText::SameAsValue,
+                },
                 None => CellText::SameAsValue,
             };
             Some((Cell::Text(value.to_string()), text))
@@ -127,11 +131,10 @@ pub(super) fn build_cell(
             } else {
                 serial
             };
-            let kind = styles.kind(style_idx);
-            let display = if let Some(code) = styles.custom_format(style_idx) {
-                format::render_format(serial, code, date1904)
-            } else if kind.is_datetime() {
-                format::render_value(serial, kind, date1904)
+            let display = if let Some(compiled) = styles.compiled_custom_format(style_idx) {
+                compiled.render_number(serial, date1904)
+            } else if styles.kind(style_idx).is_datetime() {
+                format::render_value(serial, styles.kind(style_idx), date1904)
             } else {
                 value.to_string()
             };
@@ -144,10 +147,12 @@ pub(super) fn build_cell(
         | CellType::IsoDate => None,
         // "" or "n" → number.
         CellType::Number => parse_xlsx_number(value).map(|f| {
-            if let Some(code) = styles.custom_format(style_idx) {
-                let kind = styles.kind(style_idx);
-                let display = format::render_format(f, code, date1904);
-                let cell = if kind.is_datetime() {
+            if let Some(compiled) = styles.compiled_custom_format(style_idx) {
+                if compiled.is_bare_general() && f.to_bits() != (-0.0_f64).to_bits() {
+                    return (Cell::Number(f), CellText::LazyNumber);
+                }
+                let display = compiled.render_number(f, date1904);
+                let cell = if compiled.kind.is_datetime() {
                     Cell::Date(f)
                 } else {
                     Cell::Number(f)
@@ -198,6 +203,7 @@ pub(super) fn build_cell(
         value,
         text,
         style_idx: None,
+        direct_overlay_idx: None,
         xlsx_font_size_pt: styles.xlsx_cell_font_size_pt(style_idx),
         hyperlink: None,
     })

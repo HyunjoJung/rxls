@@ -231,6 +231,7 @@ pub(crate) struct ZipInflateBudget {
     initial_limit: u64,
     remaining: u64,
     max_part: u64,
+    source_len: Option<u64>,
     failed_parts: Vec<usize>,
 }
 
@@ -240,6 +241,26 @@ impl Default for ZipInflateBudget {
     }
 }
 
+/// Hard ceiling on upfront buffer reservation when inflating a ZIP member.
+/// Protects against forged `compressed_size` / `uncompressed_size` headers
+/// triggering huge allocations before inflating a single byte.
+const MAX_INFLATE_PREALLOC_BYTES: u64 = 1 << 20;
+
+fn inflate_prealloc_hint(
+    compressed_size: u64,
+    uncompressed_size: u64,
+    cap: u64,
+    source_len: Option<u64>,
+) -> usize {
+    let bounded_compressed = source_len.map_or(compressed_size, |src| compressed_size.min(src));
+    let hint_u64 = bounded_compressed
+        .saturating_mul(16)
+        .min(uncompressed_size)
+        .min(cap)
+        .min(MAX_INFLATE_PREALLOC_BYTES);
+    usize::try_from(hint_u64).unwrap_or(0)
+}
+
 impl ZipInflateBudget {
     pub(crate) fn with_limit(max_inflated_bytes: u64) -> Self {
         Self {
@@ -247,7 +268,15 @@ impl ZipInflateBudget {
             initial_limit: max_inflated_bytes,
             remaining: max_inflated_bytes,
             max_part: part_inflate_limit(max_inflated_bytes),
+            source_len: None,
             failed_parts: Vec::new(),
+        }
+    }
+
+    pub(crate) fn with_limit_and_source_len(max_inflated_bytes: u64, source_len: u64) -> Self {
+        Self {
+            source_len: Some(source_len),
+            ..Self::with_limit(max_inflated_bytes)
         }
     }
 
@@ -322,7 +351,16 @@ impl ZipInflateBudget {
         if file.size() > cap {
             return PartRead::LimitExceeded;
         }
+        // Cap upfront buffer reservation so a tiny ZIP with a forged
+        // compressed_size / uncompressed_size header cannot trigger a huge
+        // pre-allocation before inflating a single byte, and use fallible
+        // `try_reserve` + `usize::try_from` for 32-bit/WASM safety.
+        let hint = inflate_prealloc_hint(file.compressed_size(), file.size(), cap, self.source_len);
         let mut out = Vec::new();
+        if hint > 0 && out.try_reserve(hint).is_err() {
+            self.mark_failed(idx);
+            return PartRead::LimitExceeded;
+        }
         let res = file.take(cap.saturating_add(1)).read_to_end(&mut out);
         // Always charge the bytes actually inflated, even if the read failed
         // midway (e.g. CRC mismatch, truncated deflate stream, or oversize).
@@ -446,25 +484,37 @@ pub(crate) fn validate_compression_with_limit<R: Read + Seek>(
     zip: &mut zip::ZipArchive<R>,
     max_inflated_bytes: u64,
 ) -> Result<()> {
-    validate_limits(
+    validate_limits_and_methods(
         zip,
         part_inflate_limit(max_inflated_bytes),
         max_inflated_bytes,
         MAX_ZIP_ENTRIES,
-    )?;
-    validate_methods(zip)
+        true,
+    )
 }
 
+#[cfg(test)]
 fn validate_limits<R: Read + Seek>(
     zip: &mut zip::ZipArchive<R>,
     max_part: u64,
     max_total: u64,
     max_entries: usize,
 ) -> Result<()> {
+    validate_limits_and_methods(zip, max_part, max_total, max_entries, false)
+}
+
+fn validate_limits_and_methods<R: Read + Seek>(
+    zip: &mut zip::ZipArchive<R>,
+    max_part: u64,
+    max_total: u64,
+    max_entries: usize,
+    check_methods: bool,
+) -> Result<()> {
     if zip.len() > max_entries {
         return Err(Error::Zip("ZIP package has too many entries"));
     }
     let mut total = 0u64;
+    let mut first_unsupported: Option<(String, u16)> = None;
     for index in 0..zip.len() {
         let file = zip
             .by_index_raw(index)
@@ -482,29 +532,18 @@ fn validate_limits<R: Read + Seek>(
         if total > max_total {
             return Err(Error::Zip("ZIP package is too large"));
         }
+        if check_methods && first_unsupported.is_none() && !name.ends_with('/') {
+            let method = file.compression();
+            if !matches!(
+                method,
+                zip::CompressionMethod::Stored | zip::CompressionMethod::Deflated
+            ) {
+                first_unsupported = Some((name.into_owned(), compression_method_id(method)));
+            }
+        }
     }
-    Ok(())
-}
-
-fn validate_methods<R: Read + Seek>(zip: &mut zip::ZipArchive<R>) -> Result<()> {
-    for index in 0..zip.len() {
-        let file = zip
-            .by_index_raw(index)
-            .map_err(|_| Error::Zip("invalid ZIP central-directory entry"))?;
-        let name = crate::zipname::entry_name(file.name_raw(), file.flags().as_u16());
-        if name.ends_with('/') {
-            continue;
-        }
-        let method = file.compression();
-        if !matches!(
-            method,
-            zip::CompressionMethod::Stored | zip::CompressionMethod::Deflated
-        ) {
-            return Err(Error::UnsupportedCompression {
-                part: name.into_owned(),
-                method: compression_method_id(method),
-            });
-        }
+    if let Some((part, method)) = first_unsupported {
+        return Err(Error::UnsupportedCompression { part, method });
     }
     Ok(())
 }
@@ -672,5 +711,24 @@ mod tests {
         }
         assert!(!budget.is_failed(7));
         assert_eq!(budget.used(), 5);
+    }
+
+    #[test]
+    fn inflate_prealloc_hint_bounds_forged_headers_and_overflow() {
+        // Tiny archive (~200 B) claiming 16 MiB compressed / 256 MiB uncompressed.
+        assert_eq!(
+            inflate_prealloc_hint(16 << 20, 256 << 20, 512 << 20, Some(200)),
+            200 * 16
+        );
+        // Even without a known archive size, preallocation is capped at 1 MiB.
+        assert_eq!(
+            inflate_prealloc_hint(u64::MAX, u64::MAX, u64::MAX, None),
+            MAX_INFLATE_PREALLOC_BYTES as usize
+        );
+        // Tight remaining budget still caps the hint.
+        assert_eq!(
+            inflate_prealloc_hint(16 << 20, 256 << 20, 4096, Some(10 << 20)),
+            4096
+        );
     }
 }

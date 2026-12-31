@@ -421,11 +421,17 @@ impl<R: Read + Seek> WorkbookReader<R> {
             &mut reader,
             crate::ziputil::MAX_ZIP_ENTRIES,
         )?;
+        let source_len = reader.seek(std::io::SeekFrom::End(0)).ok();
         let mut zip = zip::ZipArchive::new(reader)
             .map_err(|_| Error::Zip("not a valid spreadsheet ZIP container"))?;
         crate::ziputil::validate_compression_with_limit(&mut zip, options.inflated_bytes_limit())?;
-        let mut inflate_budget =
-            crate::ziputil::ZipInflateBudget::with_limit(options.inflated_bytes_limit());
+        let mut inflate_budget = match source_len {
+            Some(len) => crate::ziputil::ZipInflateBudget::with_limit_and_source_len(
+                options.inflated_bytes_limit(),
+                len,
+            ),
+            None => crate::ziputil::ZipInflateBudget::with_limit(options.inflated_bytes_limit()),
+        };
 
         #[cfg(feature = "xlsb")]
         if crate::xlsb::part_index(&mut zip, "xl/workbook.bin").is_some() {

@@ -237,8 +237,10 @@ pub(crate) fn open_with_options(bytes: &[u8], options: &crate::OpenOptions) -> R
     if has_encrypted_manifest(&mut zip) {
         return Err(Error::EncryptedOpenDocument);
     }
-    let mut inflate_budget =
-        crate::ziputil::ZipInflateBudget::with_limit(options.inflated_bytes_limit());
+    let mut inflate_budget = crate::ziputil::ZipInflateBudget::with_limit_and_source_len(
+        options.inflated_bytes_limit(),
+        bytes.len() as u64,
+    );
     let max_part = inflate_budget.max_part();
     let meta_cap = (16 << 20).min(max_part);
     let content = read_ods_xml_part(&mut zip, "content.xml", max_part, &mut inflate_budget)
@@ -2802,6 +2804,7 @@ fn finish_cell(
                 value: value.clone(),
                 text: CellText::Explicit(display),
                 style_idx,
+                direct_overlay_idx: None,
                 xlsx_font_size_pt: None,
                 hyperlink: None,
             });

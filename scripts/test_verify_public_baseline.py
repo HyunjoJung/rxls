@@ -61,14 +61,14 @@ class PublicBaselineTests(unittest.TestCase):
         baseline = module.load_baseline(BASELINE)
         corpus = """manifest_files: 916
 eligible_files: 916
-opened: 868
-failed: 48
-expected_rejections: 48
+opened: 870
+failed: 46
+expected_rejections: 46
 unexpected_failures: 0
 unexpected_accepts: 0
 skipped: 0
 by_ext: .ods files=16 opened=15 failed=1
-by_ext: .xls files=448 opened=422 failed=26
+by_ext: .xls files=448 opened=424 failed=24
 by_ext: .xlsb files=21 opened=19 failed=2
 by_ext: .xlsm files=18 opened=18 failed=0
 by_ext: .xlsx files=413 opened=394 failed=19
@@ -77,9 +77,9 @@ by_ext: .xlsx files=413 opened=394 failed=19
             "xls": (
                 "provenance: oracle_reader=xlrd oracle_version=2.0.2\n"
                 f"provenance: input_manifest_sha256={'a' * 64}\n"
-                "files: 448   rxls extracted: 422   xlrd-unreadable: 8   "
-                "comparable: 414\n"
-                "rxls vs xlrd: mean parity 100.000%   >=99%: 414/414\n"
+                "files: 448   rxls extracted: 424   xlrd-unreadable: 8   "
+                "comparable: 416\n"
+                "rxls vs xlrd: mean parity 100.000%   >=99%: 416/416\n"
             ),
             "ooxml": (
                 "provenance: oracle_reader=openpyxl oracle_version=3.1.5\n"
@@ -123,7 +123,7 @@ by_ext: .xlsx files=413 opened=394 failed=19
             baseline["corpus"],
         )
 
-        self.assertTrue(any("opened: expected 868, found 876" in error for error in errors))
+        self.assertTrue(any("opened: expected 870, found 876" in error for error in errors))
 
     def test_detects_stale_english_summary(self) -> None:
         module = _load()
@@ -150,7 +150,7 @@ by_ext: .xlsx files=413 opened=394 failed=19
     def test_detects_stale_validation_document(self) -> None:
         module = _load()
         baseline = module.load_baseline(BASELINE)
-        stale = module.validation_block(baseline).replace("opens\n868", "opens\n867")
+        stale = module.validation_block(baseline).replace("opens\n870", "opens\n869")
 
         self.assertEqual(
             module.verify_validation_document(stale, baseline),

@@ -4,12 +4,14 @@ use quick_xml::Reader;
 use crate::Comment;
 
 use super::refs::parse_ref;
-use super::relationships::{unique_internal_relationship_target, RelationshipTarget};
+use super::relationships::{
+    unique_internal_relationship_target_in, OoxmlRelationship, RelationshipTarget,
+};
 use super::{append_general_ref, attr, local, text_of};
 
-/// Find the comments part target in a worksheet relationship part.
-pub(super) fn comments_target(xml: &str) -> Option<String> {
-    match unique_internal_relationship_target(xml, "comments") {
+/// Find the comments part target in already-parsed worksheet relationships.
+pub(super) fn comments_target_from_rels(relationships: &[OoxmlRelationship]) -> Option<String> {
+    match unique_internal_relationship_target_in(relationships, "comments") {
         RelationshipTarget::Internal(target) => Some(target),
         RelationshipTarget::Missing | RelationshipTarget::Invalid => None,
     }

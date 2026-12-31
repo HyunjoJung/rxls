@@ -3531,7 +3531,11 @@ fn duplicate_cells_clear_stale_coordinate_sidecars() {
         parsed.cells.last().and_then(|cell| cell.xlsx_font_size_pt),
         Some(11)
     );
-    assert!(!parsed.direct_cell_formats.contains_key(&(0, 0)));
+    assert!(parsed
+        .cells
+        .last()
+        .and_then(|cell| cell.direct_overlay_idx)
+        .is_none());
     assert!(!parsed.rich.contains_key(&(0, 0)));
 }
 
@@ -3697,8 +3701,7 @@ fn empty_direct_xf_mask_still_prevents_full_style_fallback() {
     let workbook = Workbook::open(&zip.finish().unwrap().into_inner()).unwrap();
     let sheet = &workbook.sheets[0];
     assert!(sheet
-        .direct_cell_formats
-        .get(&(0, 0))
+        .direct_cell_overlay(0, 0)
         .is_some_and(overlay_is_empty));
     let font = sheet
         .resolved_cell_style(0, 0)
@@ -4856,4 +4859,43 @@ fn empty_styled_cells_do_not_intern_styles_and_tight_budget_drops_interned_style
     assert_eq!(tight_parsed.cells[0].style_idx, None);
     assert!(tight_parsed.cell_styles.is_empty());
     assert_eq!(tight_parsed.style_limit_losses, 1);
+}
+
+#[test]
+fn unclosed_value_tag_cannot_leak_into_later_worksheet_sections() {
+    let theme = ThemeColors::default();
+    let styles = Styles::default();
+
+    // 1) An unclosed `<v>` inside `<c r="A1"><v>123</c>` fails closed on the
+    //    mismatched end tag without panicking or leaking text into cell values.
+    let malformed = r#"<worksheet><sheetData><row r="1"><c r="A1"><v>123</c></row></sheetData>
+        <dataValidations><dataValidation sqref="B1" type="list"><formula1>"a,b"</formula1></dataValidation></dataValidations>
+        <headerFooter><oddHeader>ReportHeader</oddHeader></headerFooter>
+    </worksheet>"#;
+    let mut budget = crate::MAX_TEXT_BYTES;
+    let parsed_malformed = parse_sheet(malformed, &[], &styles, &theme, false, &mut budget);
+    assert!(parsed_malformed.cells.is_empty());
+    assert!(parsed_malformed.data_validations.is_empty());
+    assert!(parsed_malformed.page_setup.is_none());
+
+    // 2) A stray `<v>` outside any `<c>` cannot capture text or block subsequent
+    //    `<dataValidations>` and `<headerFooter>` elements.
+    let stray = r#"<worksheet><sheetData><row r="1"><c r="A1"><v>42</v></c></row></sheetData>
+        <v>ignored</v>
+        <dataValidations><dataValidation sqref="B1" type="list"><formula1>"a,b"</formula1></dataValidation></dataValidations>
+        <headerFooter><oddHeader>ReportHeader</oddHeader></headerFooter>
+    </worksheet>"#;
+    let mut budget = crate::MAX_TEXT_BYTES;
+    let parsed_stray = parse_sheet(stray, &[], &styles, &theme, false, &mut budget);
+    assert_eq!(parsed_stray.cells.len(), 1);
+    assert_eq!(parsed_stray.cells[0].value, Cell::Number(42.0));
+    assert_eq!(parsed_stray.data_validations.len(), 1);
+    assert_eq!(parsed_stray.data_validations[0].formula1, "\"a,b\"");
+    assert_eq!(
+        parsed_stray
+            .page_setup
+            .as_ref()
+            .and_then(|ps| ps.header.as_deref()),
+        Some("ReportHeader")
+    );
 }

@@ -6,23 +6,14 @@ pub(super) fn parse_window1_active_sheet(data: &[u8]) -> Option<usize> {
     u16le(data, 10).map(usize::from)
 }
 
-pub(super) fn parse_ole_doc_properties(bytes: &[u8]) -> DocProperties {
-    const MAX_PROP_STREAM_BYTES: u64 = 4 << 20;
+pub(super) fn parse_ole_doc_properties_from_streams(
+    summary_info: Option<&[u8]>,
+    doc_summary_info: Option<&[u8]>,
+) -> DocProperties {
     const SUMMARY_IDS: &[u32] = &[2, 3, 4, 5, 6, 8, 12, 13];
     const DOC_SUMMARY_IDS: &[u32] = &[15];
     let mut properties = DocProperties::default();
-    let streams = crate::ole::read_optional_streams(
-        bytes,
-        &[
-            &["/\u{0005}SummaryInformation", "\u{0005}SummaryInformation"],
-            &[
-                "/\u{0005}DocumentSummaryInformation",
-                "\u{0005}DocumentSummaryInformation",
-            ],
-        ],
-        MAX_PROP_STREAM_BYTES,
-    );
-    if let Some(Some(summary)) = streams.first() {
+    if let Some(summary) = summary_info {
         for (id, value) in property_strings(summary, SUMMARY_IDS) {
             match id {
                 2 => properties.title = Some(value),
@@ -37,7 +28,7 @@ pub(super) fn parse_ole_doc_properties(bytes: &[u8]) -> DocProperties {
             }
         }
     }
-    if let Some(Some(doc_summary)) = streams.get(1) {
+    if let Some(doc_summary) = doc_summary_info {
         for (id, value) in property_strings(doc_summary, DOC_SUMMARY_IDS) {
             if id == 15 {
                 properties.company = Some(value);
