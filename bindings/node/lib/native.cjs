@@ -10,8 +10,8 @@ function isLinuxGlibc() {
   if (typeof process.report?.getReport === "function") {
     try {
       const report = process.report.getReport();
-      if (report && report.header && report.header.glibcVersionRuntime) {
-        return true;
+      if (report && report.header) {
+        return Boolean(report.header.glibcVersionRuntime);
       }
     } catch {
       // Fall through to ELF interpreter fallback check.

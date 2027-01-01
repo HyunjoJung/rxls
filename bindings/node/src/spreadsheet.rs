@@ -6,7 +6,9 @@ use std::sync::{Arc, Mutex};
 use napi::bindgen_prelude::*;
 use napi_derive::napi;
 
-use crate::error::{paths_refer_to_same_file, read_only_reason_code, ErrorDetails};
+use crate::error::{
+    normalized_path, paths_refer_to_same_file, read_only_reason_code, ErrorDetails,
+};
 use crate::workbook::{js_input_to_cell, parse_col, JsCellInput, JsDocProperties, NativeWorkbook};
 
 /// Formula cached-value update record passed from JS.
@@ -44,6 +46,21 @@ impl SpreadsheetInner {
         match self.spreadsheet.edit_capability() {
             rxls::EditCapability::ReadWrite => Ok(()),
             rxls::EditCapability::ReadOnly(reason) => Err(ErrorDetails::read_only(reason)),
+        }
+    }
+
+    fn ensure_tx_access(&self, tx_id: Option<u64>) -> std::result::Result<(), ErrorDetails> {
+        match (&self.transaction_snapshot, tx_id) {
+            (None, None) => Ok(()),
+            (Some(snap), Some(id)) if snap.id == id => Ok(()),
+            (Some(_), None) => Err(ErrorDetails::invalid_argument(
+                "cannot mutate Spreadsheet directly while a transaction is active; use the transaction handle",
+                "edit",
+            )),
+            (_, Some(_)) => Err(ErrorDetails::invalid_argument(
+                "transaction handle has expired or is no longer active",
+                "edit",
+            )),
         }
     }
 
@@ -97,6 +114,19 @@ pub struct NativeSpreadsheet {
     inner: Arc<Mutex<SpreadsheetInner>>,
 }
 
+fn parse_opt_tx_id(raw: Option<f64>) -> std::result::Result<Option<u64>, ErrorDetails> {
+    let Some(val) = raw else {
+        return Ok(None);
+    };
+    if !val.is_finite() || val < 1.0 || val.fract() != 0.0 || val > 9_007_199_254_740_991.0 {
+        return Err(ErrorDetails::invalid_argument(
+            "invalid transaction token",
+            "edit",
+        ));
+    }
+    Ok(Some(val as u64))
+}
+
 impl NativeSpreadsheet {
     pub(crate) fn from_parts(
         spreadsheet: rxls::Spreadsheet,
@@ -116,14 +146,18 @@ impl NativeSpreadsheet {
         }
     }
 
-    fn run_edit<T, F>(&self, op: F) -> Result<T>
+    fn run_edit<T, F>(&self, tx_id: Option<f64>, op: F) -> Result<T>
     where
         F: FnOnce(&mut rxls::Spreadsheet) -> std::result::Result<T, ErrorDetails>,
     {
+        let parsed_tx = parse_opt_tx_id(tx_id).map_err(ErrorDetails::into_napi_err)?;
         let mut guard = self
             .inner
             .lock()
             .map_err(|_| ErrorDetails::internal_lock().into_napi_err())?;
+        guard
+            .ensure_tx_access(parsed_tx)
+            .map_err(ErrorDetails::into_napi_err)?;
         guard
             .ensure_editable()
             .map_err(ErrorDetails::into_napi_err)?;
@@ -320,6 +354,7 @@ impl NativeSpreadsheet {
         row: u32,
         col: u32,
         value: JsCellInput,
+        tx_id: Option<f64>,
     ) -> Result<()> {
         let col = parse_col(col, "edit").map_err(ErrorDetails::into_napi_err)?;
         if value.kind == "empty" {
@@ -332,7 +367,7 @@ impl NativeSpreadsheet {
             .into_napi_err());
         }
         let cell = js_input_to_cell(&value, "edit").map_err(ErrorDetails::into_napi_err)?;
-        self.run_edit(move |sp| {
+        self.run_edit(tx_id, move |sp| {
             sp.set_cell_value(&sheet_name, row, col, cell).map_err(|e| {
                 ErrorDetails::from_rxls_error(&e)
                     .with_sheet(sheet_name)
@@ -349,6 +384,7 @@ impl NativeSpreadsheet {
         start_row: u32,
         start_col: u32,
         values: Vec<Vec<JsCellInput>>,
+        tx_id: Option<f64>,
     ) -> Result<()> {
         let start_col = parse_col(start_col, "edit").map_err(ErrorDetails::into_napi_err)?;
         let mut grid: Vec<Vec<Option<rxls::Cell>>> = Vec::with_capacity(values.len());
@@ -365,7 +401,7 @@ impl NativeSpreadsheet {
             }
             grid.push(row_vec);
         }
-        self.run_edit(move |sp| {
+        self.run_edit(tx_id, move |sp| {
             sp.set_cell_range_values(&sheet_name, start_row, start_col, &grid)
                 .map_err(|e| {
                     ErrorDetails::from_rxls_error(&e)
@@ -384,6 +420,7 @@ impl NativeSpreadsheet {
         col: u32,
         formula: String,
         cached: Option<JsCellInput>,
+        tx_id: Option<f64>,
     ) -> Result<()> {
         let col = parse_col(col, "edit").map_err(ErrorDetails::into_napi_err)?;
         let cached_cell = match &cached {
@@ -392,7 +429,7 @@ impl NativeSpreadsheet {
             }
             _ => rxls::Cell::Text(String::new()),
         };
-        self.run_edit(move |sp| {
+        self.run_edit(tx_id, move |sp| {
             sp.set_cell_formula(&sheet_name, row, col, &formula, cached_cell)
                 .map_err(|e| {
                     ErrorDetails::from_rxls_error(&e)
@@ -404,14 +441,18 @@ impl NativeSpreadsheet {
 
     /// Refresh cached scalar values of existing formula cells atomically.
     #[napi]
-    pub fn set_formula_cached_values(&self, updates: Vec<JsFormulaCachedUpdate>) -> Result<()> {
+    pub fn set_formula_cached_values(
+        &self,
+        updates: Vec<JsFormulaCachedUpdate>,
+        tx_id: Option<f64>,
+    ) -> Result<()> {
         let mut owned: Vec<(String, u32, u16, rxls::Cell)> = Vec::with_capacity(updates.len());
         for u in updates {
             let col = parse_col(u.col, "edit").map_err(ErrorDetails::into_napi_err)?;
             let cell = js_input_to_cell(&u.value, "edit").map_err(ErrorDetails::into_napi_err)?;
             owned.push((u.sheet, u.row, col, cell));
         }
-        self.run_edit(move |sp| {
+        self.run_edit(tx_id, move |sp| {
             let refs: Vec<(&str, u32, u16, rxls::Cell)> = owned
                 .iter()
                 .map(|(s, r, c, v)| (s.as_str(), *r, *c, v.clone()))
@@ -423,9 +464,15 @@ impl NativeSpreadsheet {
 
     /// Clear one cell's value or formula while preserving its style metadata.
     #[napi]
-    pub fn clear_cell(&self, sheet_name: String, row: u32, col: u32) -> Result<()> {
+    pub fn clear_cell(
+        &self,
+        sheet_name: String,
+        row: u32,
+        col: u32,
+        tx_id: Option<f64>,
+    ) -> Result<()> {
         let col = parse_col(col, "edit").map_err(ErrorDetails::into_napi_err)?;
-        self.run_edit(move |sp| {
+        self.run_edit(tx_id, move |sp| {
             sp.clear_cell_value(&sheet_name, row, col).map_err(|e| {
                 ErrorDetails::from_rxls_error(&e)
                     .with_sheet(sheet_name)
@@ -443,10 +490,11 @@ impl NativeSpreadsheet {
         start_col: u32,
         end_row: u32,
         end_col: u32,
+        tx_id: Option<f64>,
     ) -> Result<()> {
         let c0 = parse_col(start_col, "edit").map_err(ErrorDetails::into_napi_err)?;
         let c1 = parse_col(end_col, "edit").map_err(ErrorDetails::into_napi_err)?;
-        self.run_edit(move |sp| {
+        self.run_edit(tx_id, move |sp| {
             sp.clear_range(&sheet_name, start_row, c0, end_row, c1)
                 .map_err(|e| ErrorDetails::from_rxls_error(&e).with_sheet(sheet_name))
         })
@@ -454,12 +502,17 @@ impl NativeSpreadsheet {
 
     /// Append a row of scalar values and return its 0-based row index.
     #[napi]
-    pub fn append_row(&self, sheet_name: String, values: Vec<JsCellInput>) -> Result<u32> {
+    pub fn append_row(
+        &self,
+        sheet_name: String,
+        values: Vec<JsCellInput>,
+        tx_id: Option<f64>,
+    ) -> Result<u32> {
         let mut cells = Vec::with_capacity(values.len());
         for v in values {
             cells.push(js_input_to_cell(&v, "edit").map_err(ErrorDetails::into_napi_err)?);
         }
-        self.run_edit(move |sp| {
+        self.run_edit(tx_id, move |sp| {
             sp.append_row(&sheet_name, cells)
                 .map_err(|e| ErrorDetails::from_rxls_error(&e).with_sheet(sheet_name))
         })
@@ -474,10 +527,11 @@ impl NativeSpreadsheet {
         first_col: u32,
         last_row: u32,
         last_col: u32,
+        tx_id: Option<f64>,
     ) -> Result<()> {
         let c0 = parse_col(first_col, "edit").map_err(ErrorDetails::into_napi_err)?;
         let c1 = parse_col(last_col, "edit").map_err(ErrorDetails::into_napi_err)?;
-        self.run_edit(move |sp| {
+        self.run_edit(tx_id, move |sp| {
             sp.merge_cells(&sheet_name, first_row, c0, last_row, c1)
                 .map_err(|e| ErrorDetails::from_rxls_error(&e).with_sheet(sheet_name))
         })
@@ -492,10 +546,11 @@ impl NativeSpreadsheet {
         first_col: u32,
         last_row: u32,
         last_col: u32,
+        tx_id: Option<f64>,
     ) -> Result<()> {
         let c0 = parse_col(first_col, "edit").map_err(ErrorDetails::into_napi_err)?;
         let c1 = parse_col(last_col, "edit").map_err(ErrorDetails::into_napi_err)?;
-        self.run_edit(move |sp| {
+        self.run_edit(tx_id, move |sp| {
             sp.unmerge_cells(&sheet_name, first_row, c0, last_row, c1)
                 .map_err(|e| ErrorDetails::from_rxls_error(&e).with_sheet(sheet_name))
         })
@@ -503,24 +558,37 @@ impl NativeSpreadsheet {
 
     /// Set a row's explicit height in points.
     #[napi]
-    pub fn set_row_height(&self, sheet_name: String, row: u32, points: f64) -> Result<()> {
-        if !points.is_finite() || points < 0.0 {
+    pub fn set_row_height(
+        &self,
+        sheet_name: String,
+        row: u32,
+        points: f64,
+        tx_id: Option<f64>,
+    ) -> Result<()> {
+        let points_f32 = points as f32;
+        if !points.is_finite() || points < 0.0 || !points_f32.is_finite() {
             return Err(ErrorDetails::invalid_argument(
-                "row height must be finite and >= 0",
+                "row height must be finite within f32 range and >= 0",
                 "edit",
             )
             .into_napi_err());
         }
-        self.run_edit(move |sp| {
-            sp.set_row_height(&sheet_name, row, points as f32)
+        self.run_edit(tx_id, move |sp| {
+            sp.set_row_height(&sheet_name, row, points_f32)
                 .map_err(|e| ErrorDetails::from_rxls_error(&e).with_sheet(sheet_name))
         })
     }
 
     /// Hide or unhide a row.
     #[napi]
-    pub fn set_row_hidden(&self, sheet_name: String, row: u32, hidden: bool) -> Result<()> {
-        self.run_edit(move |sp| {
+    pub fn set_row_hidden(
+        &self,
+        sheet_name: String,
+        row: u32,
+        hidden: bool,
+        tx_id: Option<f64>,
+    ) -> Result<()> {
+        self.run_edit(tx_id, move |sp| {
             sp.set_row_hidden(&sheet_name, row, hidden)
                 .map_err(|e| ErrorDetails::from_rxls_error(&e).with_sheet(sheet_name))
         })
@@ -528,26 +596,39 @@ impl NativeSpreadsheet {
 
     /// Set a column's explicit width in character units.
     #[napi]
-    pub fn set_column_width(&self, sheet_name: String, col: u32, width: f64) -> Result<()> {
+    pub fn set_column_width(
+        &self,
+        sheet_name: String,
+        col: u32,
+        width: f64,
+        tx_id: Option<f64>,
+    ) -> Result<()> {
         let col = parse_col(col, "edit").map_err(ErrorDetails::into_napi_err)?;
-        if !width.is_finite() || width < 0.0 {
+        let width_f32 = width as f32;
+        if !width.is_finite() || width < 0.0 || !width_f32.is_finite() {
             return Err(ErrorDetails::invalid_argument(
-                "column width must be finite and >= 0",
+                "column width must be finite within f32 range and >= 0",
                 "edit",
             )
             .into_napi_err());
         }
-        self.run_edit(move |sp| {
-            sp.set_column_width(&sheet_name, col, width as f32)
+        self.run_edit(tx_id, move |sp| {
+            sp.set_column_width(&sheet_name, col, width_f32)
                 .map_err(|e| ErrorDetails::from_rxls_error(&e).with_sheet(sheet_name))
         })
     }
 
     /// Hide or unhide a column.
     #[napi]
-    pub fn set_column_hidden(&self, sheet_name: String, col: u32, hidden: bool) -> Result<()> {
+    pub fn set_column_hidden(
+        &self,
+        sheet_name: String,
+        col: u32,
+        hidden: bool,
+        tx_id: Option<f64>,
+    ) -> Result<()> {
         let col = parse_col(col, "edit").map_err(ErrorDetails::into_napi_err)?;
-        self.run_edit(move |sp| {
+        self.run_edit(tx_id, move |sp| {
             sp.set_column_hidden(&sheet_name, col, hidden)
                 .map_err(|e| ErrorDetails::from_rxls_error(&e).with_sheet(sheet_name))
         })
@@ -555,9 +636,15 @@ impl NativeSpreadsheet {
 
     /// Freeze panes above `row` and left of `col`.
     #[napi]
-    pub fn set_freeze_panes(&self, sheet_name: String, row: u32, col: u32) -> Result<()> {
+    pub fn set_freeze_panes(
+        &self,
+        sheet_name: String,
+        row: u32,
+        col: u32,
+        tx_id: Option<f64>,
+    ) -> Result<()> {
         let col = parse_col(col, "edit").map_err(ErrorDetails::into_napi_err)?;
-        self.run_edit(move |sp| {
+        self.run_edit(tx_id, move |sp| {
             sp.set_freeze_panes(&sheet_name, row, col)
                 .map_err(|e| ErrorDetails::from_rxls_error(&e).with_sheet(sheet_name))
         })
@@ -565,8 +652,8 @@ impl NativeSpreadsheet {
 
     /// Clear frozen panes on a worksheet.
     #[napi]
-    pub fn clear_freeze_panes(&self, sheet_name: String) -> Result<()> {
-        self.run_edit(move |sp| {
+    pub fn clear_freeze_panes(&self, sheet_name: String, tx_id: Option<f64>) -> Result<()> {
+        self.run_edit(tx_id, move |sp| {
             sp.clear_freeze_panes(&sheet_name)
                 .map_err(|e| ErrorDetails::from_rxls_error(&e).with_sheet(sheet_name))
         })
@@ -574,8 +661,13 @@ impl NativeSpreadsheet {
 
     /// Rename a worksheet atomically.
     #[napi]
-    pub fn rename_sheet(&self, old_name: String, new_name: String) -> Result<()> {
-        self.run_edit(move |sp| {
+    pub fn rename_sheet(
+        &self,
+        old_name: String,
+        new_name: String,
+        tx_id: Option<f64>,
+    ) -> Result<()> {
+        self.run_edit(tx_id, move |sp| {
             sp.rename_sheet(&old_name, &new_name)
                 .map_err(|e| ErrorDetails::from_rxls_error(&e).with_sheet(old_name))
         })
@@ -583,8 +675,8 @@ impl NativeSpreadsheet {
 
     /// Append a new empty worksheet.
     #[napi]
-    pub fn add_sheet(&self, name: String) -> Result<()> {
-        self.run_edit(move |sp| {
+    pub fn add_sheet(&self, name: String, tx_id: Option<f64>) -> Result<()> {
+        self.run_edit(tx_id, move |sp| {
             sp.add_sheet(&name)
                 .map_err(|e| ErrorDetails::from_rxls_error(&e).with_sheet(name))
         })
@@ -592,8 +684,8 @@ impl NativeSpreadsheet {
 
     /// Delete a worksheet.
     #[napi]
-    pub fn delete_sheet(&self, name: String) -> Result<()> {
-        self.run_edit(move |sp| {
+    pub fn delete_sheet(&self, name: String, tx_id: Option<f64>) -> Result<()> {
+        self.run_edit(tx_id, move |sp| {
             sp.delete_sheet(&name)
                 .map_err(|e| ErrorDetails::from_rxls_error(&e).with_sheet(name))
         })
@@ -601,7 +693,12 @@ impl NativeSpreadsheet {
 
     /// Set worksheet visibility (`"visible"`, `"hidden"`, `"very_hidden"`).
     #[napi]
-    pub fn set_sheet_visibility(&self, sheet_name: String, visible: String) -> Result<()> {
+    pub fn set_sheet_visibility(
+        &self,
+        sheet_name: String,
+        visible: String,
+        tx_id: Option<f64>,
+    ) -> Result<()> {
         let vis = match visible.as_str() {
             "visible" => rxls::SheetVisible::Visible,
             "hidden" => rxls::SheetVisible::Hidden,
@@ -616,7 +713,7 @@ impl NativeSpreadsheet {
                 .into_napi_err());
             }
         };
-        self.run_edit(move |sp| {
+        self.run_edit(tx_id, move |sp| {
             sp.set_sheet_visibility(&sheet_name, vis)
                 .map_err(|e| ErrorDetails::from_rxls_error(&e).with_sheet(sheet_name))
         })
@@ -624,8 +721,8 @@ impl NativeSpreadsheet {
 
     /// Set the active worksheet by name.
     #[napi]
-    pub fn set_active_sheet(&self, sheet_name: String) -> Result<()> {
-        self.run_edit(move |sp| {
+    pub fn set_active_sheet(&self, sheet_name: String, tx_id: Option<f64>) -> Result<()> {
+        self.run_edit(tx_id, move |sp| {
             sp.set_active_sheet(&sheet_name)
                 .map_err(|e| ErrorDetails::from_rxls_error(&e).with_sheet(sheet_name))
         })
@@ -633,8 +730,13 @@ impl NativeSpreadsheet {
 
     /// Set or replace a workbook-global defined name.
     #[napi]
-    pub fn set_defined_name(&self, name: String, refers_to: String) -> Result<()> {
-        self.run_edit(move |sp| {
+    pub fn set_defined_name(
+        &self,
+        name: String,
+        refers_to: String,
+        tx_id: Option<f64>,
+    ) -> Result<()> {
+        self.run_edit(tx_id, move |sp| {
             sp.set_defined_name(&name, &refers_to)
                 .map_err(|e| ErrorDetails::from_rxls_error(&e))
         })
@@ -643,11 +745,19 @@ impl NativeSpreadsheet {
     /// Update workbook document properties with partial-patch semantics
     /// (omitted/`undefined` fields preserve their existing values).
     #[napi]
-    pub fn set_document_properties(&self, patch: JsDocProperties) -> Result<()> {
+    pub fn set_document_properties(
+        &self,
+        patch: JsDocProperties,
+        tx_id: Option<f64>,
+    ) -> Result<()> {
+        let parsed_tx = parse_opt_tx_id(tx_id).map_err(ErrorDetails::into_napi_err)?;
         let mut guard = self
             .inner
             .lock()
             .map_err(|_| ErrorDetails::internal_lock().into_napi_err())?;
+        guard
+            .ensure_tx_access(parsed_tx)
+            .map_err(ErrorDetails::into_napi_err)?;
         guard
             .ensure_editable()
             .map_err(ErrorDetails::into_napi_err)?;
@@ -816,7 +926,7 @@ impl NativeSpreadsheet {
     pub fn save_to_async(&self, path: String, overwrite: bool) -> AsyncTask<SpreadsheetSaveToTask> {
         AsyncTask::new(SpreadsheetSaveToTask {
             inner: Arc::clone(&self.inner),
-            dest: PathBuf::from(path),
+            dest: normalized_path(Path::new(&path)),
             overwrite,
         })
     }

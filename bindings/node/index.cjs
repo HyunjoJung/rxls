@@ -4,6 +4,7 @@ const { RxlsError, fromNativeError, wrapAsync, wrapSync } = require("./lib/error
 const { loadNative } = require("./lib/native.cjs");
 const {
   isPlainObject,
+  assertAllowedKeys,
   assertBytes,
   assertPath,
   assertNonNegSafeInt,
@@ -29,6 +30,51 @@ const DEFAULT_SYNC_MAX_INPUT_BYTES = native.defaultSyncMaxInputBytes();
 
 const FORMAT_SPEC = Symbol("rxls.format.spec");
 const NATIVE_HANDLE = Symbol("rxls.native.handle");
+const TX_TOKEN = Symbol("rxls.tx.token");
+const TX_STATE = Symbol("rxls.tx.state");
+
+const WORKBOOK_CSV_OPTION_KEYS = new Set([
+  "sheet",
+  "sheetName",
+  "range",
+  "delimiter",
+  "newline",
+  "bom",
+  "formulaPolicy",
+  "maxOutputBytes",
+]);
+
+const SHEET_CSV_OPTION_KEYS = new Set([
+  "range",
+  "delimiter",
+  "newline",
+  "bom",
+  "formulaPolicy",
+  "maxOutputBytes",
+]);
+
+const WORKBOOK_MARKUP_OPTION_KEYS = new Set([
+  "sheet",
+  "sheetName",
+  "maxOutputBytes",
+]);
+
+const SHEET_MARKUP_OPTION_KEYS = new Set(["maxOutputBytes"]);
+const SAVE_XLSX_OPTION_KEYS = new Set(["checked", "overwrite"]);
+const SAVE_TO_OPTION_KEYS = new Set(["overwrite"]);
+const READER_CELLS_OPTION_KEYS = new Set(["sheet", "sheetName", "limit"]);
+const READER_CELLS_LIMIT_ONLY_KEYS = new Set(["limit"]);
+
+function cleanFormatSpec(spec) {
+  /** @type {Record<string, unknown>} */
+  const clean = {};
+  for (const [key, value] of Object.entries(spec)) {
+    if (value !== undefined) {
+      clean[key] = value;
+    }
+  }
+  return clean;
+}
 
 /**
  * Immutable cell format specification for styled `.xlsx` authoring.
@@ -38,18 +84,35 @@ class Format {
    * @param {Record<string, unknown>} [options]
    */
   constructor(options) {
-    const spec = normalizeFormatOptions(options);
+    const spec = cleanFormatSpec(normalizeFormatOptions(options));
     wrapSync(() => native.validateFormatSpec(spec));
-    this[FORMAT_SPEC] = Object.freeze({ ...spec });
+    this[FORMAT_SPEC] = Object.freeze(spec);
+  }
+
+  /** @param {Record<string, unknown>} spec */
+  static _fromSpec(spec) {
+    const clean = cleanFormatSpec(spec);
+    wrapSync(() => native.validateFormatSpec(clean));
+    const next = Object.create(Format.prototype);
+    next[FORMAT_SPEC] = Object.freeze(clean);
+    return next;
   }
 
   /** @param {Record<string, unknown>} patch */
   _cloneWith(patch) {
-    const merged = { ...this[FORMAT_SPEC], ...patch };
-    wrapSync(() => native.validateFormatSpec(merged));
-    const next = Object.create(Format.prototype);
-    next[FORMAT_SPEC] = Object.freeze(merged);
-    return next;
+    const merged = { ...this[FORMAT_SPEC] };
+    for (const [k, v] of Object.entries(patch)) {
+      if (v === undefined) {
+        delete merged[k];
+      } else {
+        if (k === "colorHex") delete merged.colorRgb;
+        if (k === "colorRgb") delete merged.colorHex;
+        if (k === "fillHex") delete merged.fillRgb;
+        if (k === "fillRgb") delete merged.fillHex;
+        merged[k] = v;
+      }
+    }
+    return Format._fromSpec(merged);
   }
 
   withBold() {
@@ -122,7 +185,7 @@ class Format {
   merge(overlay) {
     const otherSpec = resolveFormatSpec(overlay);
     if (!otherSpec) {
-      return this._cloneWith({});
+      return Format._fromSpec(this[FORMAT_SPEC]);
     }
     const merged = { ...this[FORMAT_SPEC] };
     for (const [k, v] of Object.entries(otherSpec)) {
@@ -134,7 +197,7 @@ class Format {
         merged[k] = v;
       }
     }
-    return this._cloneWith(merged);
+    return Format._fromSpec(merged);
   }
 }
 
@@ -217,17 +280,16 @@ function buildCsvCallOptions(options, fixedSelector) {
     });
   }
   const opts = options || {};
+  assertAllowedKeys(
+    opts,
+    fixedSelector ? SHEET_CSV_OPTION_KEYS : WORKBOOK_CSV_OPTION_KEYS,
+    "CSV export options",
+    "output"
+  );
   const selector = fixedSelector || resolveSelectorFromOptions(opts);
   const out = { selector };
-  if (opts.range !== undefined && opts.cellRange !== undefined) {
-    throw new RxlsError("pass either range or cellRange, not both", {
-      kind: "invalid_argument",
-      location: "output",
-    });
-  }
-  const range = opts.range !== undefined ? opts.range : opts.cellRange;
-  if (range !== undefined) {
-    out.range = assertString(range, "range", "output");
+  if (opts.range !== undefined) {
+    out.range = assertString(opts.range, "range", "output");
   }
   if (opts.delimiter !== undefined) {
     out.delimiter = assertString(opts.delimiter, "delimiter", "output");
@@ -259,6 +321,12 @@ function buildMarkupCallOptions(options, fixedSelector) {
     });
   }
   const opts = options || {};
+  assertAllowedKeys(
+    opts,
+    fixedSelector ? SHEET_MARKUP_OPTION_KEYS : WORKBOOK_MARKUP_OPTION_KEYS,
+    "export options",
+    "output"
+  );
   const selector = fixedSelector || resolveSelectorFromOptions(opts);
   const out = { selector };
   if (opts.maxOutputBytes !== undefined) {
@@ -281,6 +349,7 @@ function parseSaveXlsxOptions(options) {
       location: "path",
     });
   }
+  assertAllowedKeys(options, SAVE_XLSX_OPTION_KEYS, "saveXlsx options", "path");
   const checked =
     options.checked !== undefined
       ? assertBool(options.checked, "checked", "path")
@@ -302,6 +371,7 @@ function parseSaveToOptions(options) {
       location: "path",
     });
   }
+  assertAllowedKeys(options, SAVE_TO_OPTION_KEYS, "saveTo options", "path");
   const overwrite =
     options.overwrite !== undefined
       ? assertBool(options.overwrite, "overwrite", "path")
@@ -829,34 +899,101 @@ class Workbook {
 class Spreadsheet {
   constructor(nativeHandle) {
     this[NATIVE_HANDLE] = nativeHandle;
+    this[TX_TOKEN] = undefined;
+    this[TX_STATE] = { activeTxId: null };
+  }
+
+  _createTransactionHandle(txId) {
+    const handle = Object.create(Spreadsheet.prototype);
+    handle[NATIVE_HANDLE] = this[NATIVE_HANDLE];
+    handle[TX_TOKEN] = txId;
+    handle[TX_STATE] = this[TX_STATE];
+    return handle;
+  }
+
+  _assertHandleUsable() {
+    const token = this[TX_TOKEN];
+    const state = this[TX_STATE];
+    if (token !== undefined && state.activeTxId !== token) {
+      throw new RxlsError(
+        "transaction handle has expired or is no longer active",
+        { kind: "invalid_argument", location: "edit" }
+      );
+    }
+  }
+
+  _assertCanMutate() {
+    const token = this[TX_TOKEN];
+    const state = this[TX_STATE];
+    if (token !== undefined) {
+      if (state.activeTxId !== token) {
+        throw new RxlsError(
+          "transaction handle has expired or is no longer active",
+          { kind: "invalid_argument", location: "edit" }
+        );
+      }
+      return;
+    }
+    if (state.activeTxId !== null) {
+      throw new RxlsError(
+        "cannot mutate Spreadsheet directly while a transaction is active; use the transaction handle",
+        { kind: "invalid_argument", location: "edit" }
+      );
+    }
+  }
+
+  _assertCanSave() {
+    const token = this[TX_TOKEN];
+    const state = this[TX_STATE];
+    if (token !== undefined) {
+      throw new RxlsError(
+        state.activeTxId === token
+          ? "cannot save while a transaction is active; commit the transaction first"
+          : "transaction handle has expired or is no longer active",
+        { kind: "invalid_argument", location: "edit" }
+      );
+    }
+    if (state.activeTxId !== null) {
+      throw new RxlsError(
+        "cannot save while a transaction is active; commit the transaction first",
+        { kind: "invalid_argument", location: "edit" }
+      );
+    }
   }
 
   get format() {
+    this._assertHandleUsable();
     return wrapSync(() => this[NATIVE_HANDLE].format);
   }
 
   get canEdit() {
+    this._assertHandleUsable();
     return wrapSync(() => this[NATIVE_HANDLE].canEdit);
   }
 
   get readOnlyReason() {
+    this._assertHandleUsable();
     return wrapSync(() => this[NATIVE_HANDLE].readOnlyReason ?? null);
   }
 
   editCapability() {
+    this._assertHandleUsable();
     return wrapSync(() => this[NATIVE_HANDLE].editCapability());
   }
 
   editedParts() {
+    this._assertHandleUsable();
     return wrapSync(() => this[NATIVE_HANDLE].editedParts());
   }
 
   workbook() {
+    this._assertHandleUsable();
     const wbHandle = wrapSync(() => this[NATIVE_HANDLE].workbook());
     return new Workbook(wbHandle);
   }
 
   setCell(sheetName, row, col, value) {
+    this._assertCanMutate();
     assertString(sheetName, "sheetName", "edit");
     const r = assertU32(row, "row", "edit");
     const c = assertCol(col, "col", "edit");
@@ -867,30 +1004,47 @@ class Spreadsheet {
       );
     }
     const input = normalizeCellScalar(value, { allowNull: false, location: "edit" });
-    wrapSync(() => this[NATIVE_HANDLE].setCell(sheetName, r, c, input));
+    wrapSync(() =>
+      this[NATIVE_HANDLE].setCell(sheetName, r, c, input, this[TX_TOKEN])
+    );
   }
 
   setCellDate(sheetName, row, col, serial) {
+    this._assertCanMutate();
     assertString(sheetName, "sheetName", "edit");
     const r = assertU32(row, "row", "edit");
     const c = assertCol(col, "col", "edit");
     const num = assertFiniteNumber(serial, "serial", "edit");
     wrapSync(() =>
-      this[NATIVE_HANDLE].setCell(sheetName, r, c, { kind: "date", number: num })
+      this[NATIVE_HANDLE].setCell(
+        sheetName,
+        r,
+        c,
+        { kind: "date", number: num },
+        this[TX_TOKEN]
+      )
     );
   }
 
   setCellError(sheetName, row, col, error) {
+    this._assertCanMutate();
     assertString(sheetName, "sheetName", "edit");
     const r = assertU32(row, "row", "edit");
     const c = assertCol(col, "col", "edit");
     assertString(error, "error", "edit");
     wrapSync(() =>
-      this[NATIVE_HANDLE].setCell(sheetName, r, c, { kind: "error", text: error })
+      this[NATIVE_HANDLE].setCell(
+        sheetName,
+        r,
+        c,
+        { kind: "error", text: error },
+        this[TX_TOKEN]
+      )
     );
   }
 
   setCellRange(sheetName, startRow, startCol, values) {
+    this._assertCanMutate();
     assertString(sheetName, "sheetName", "edit");
     const r = assertU32(startRow, "startRow", "edit");
     const c = assertCol(startCol, "startCol", "edit");
@@ -911,10 +1065,13 @@ class Spreadsheet {
         normalizeCellScalar(cellVal, { allowNull: true, location: "edit" })
       );
     });
-    wrapSync(() => this[NATIVE_HANDLE].setCellRange(sheetName, r, c, grid));
+    wrapSync(() =>
+      this[NATIVE_HANDLE].setCellRange(sheetName, r, c, grid, this[TX_TOKEN])
+    );
   }
 
   setFormula(sheetName, row, col, formula, cached) {
+    this._assertCanMutate();
     assertString(sheetName, "sheetName", "edit");
     const r = assertU32(row, "row", "edit");
     const c = assertCol(col, "col", "edit");
@@ -924,11 +1081,19 @@ class Spreadsheet {
         ? undefined
         : normalizeCellScalar(cached, { allowNull: false, location: "edit" });
     wrapSync(() =>
-      this[NATIVE_HANDLE].setFormula(sheetName, r, c, formula, cachedInput)
+      this[NATIVE_HANDLE].setFormula(
+        sheetName,
+        r,
+        c,
+        formula,
+        cachedInput,
+        this[TX_TOKEN]
+      )
     );
   }
 
   setFormulaCachedValues(updates) {
+    this._assertCanMutate();
     if (!Array.isArray(updates)) {
       throw new RxlsError(
         "updates must be an array of [sheetName, row, col, value] tuples",
@@ -948,26 +1113,35 @@ class Spreadsheet {
       const v = normalizeCellScalar(entry[3], { allowNull: false, location: "edit" });
       return { sheet: entry[0], row: r, col: c, value: v };
     });
-    wrapSync(() => this[NATIVE_HANDLE].setFormulaCachedValues(converted));
+    wrapSync(() =>
+      this[NATIVE_HANDLE].setFormulaCachedValues(converted, this[TX_TOKEN])
+    );
   }
 
   clearCell(sheetName, row, col) {
+    this._assertCanMutate();
     assertString(sheetName, "sheetName", "edit");
     const r = assertU32(row, "row", "edit");
     const c = assertCol(col, "col", "edit");
-    wrapSync(() => this[NATIVE_HANDLE].clearCell(sheetName, r, c));
+    wrapSync(() =>
+      this[NATIVE_HANDLE].clearCell(sheetName, r, c, this[TX_TOKEN])
+    );
   }
 
   clearRange(sheetName, startRow, startCol, endRow, endCol) {
+    this._assertCanMutate();
     assertString(sheetName, "sheetName", "edit");
     const r0 = assertU32(startRow, "startRow", "edit");
     const c0 = assertCol(startCol, "startCol", "edit");
     const r1 = assertU32(endRow, "endRow", "edit");
     const c1 = assertCol(endCol, "endCol", "edit");
-    wrapSync(() => this[NATIVE_HANDLE].clearRange(sheetName, r0, c0, r1, c1));
+    wrapSync(() =>
+      this[NATIVE_HANDLE].clearRange(sheetName, r0, c0, r1, c1, this[TX_TOKEN])
+    );
   }
 
   appendRow(sheetName, values) {
+    this._assertCanMutate();
     assertString(sheetName, "sheetName", "edit");
     if (!Array.isArray(values)) {
       throw new RxlsError("values must be an array of scalar cell values", {
@@ -978,113 +1152,172 @@ class Spreadsheet {
     const cells = values.map((v) =>
       normalizeCellScalar(v, { allowNull: false, location: "edit" })
     );
-    return wrapSync(() => this[NATIVE_HANDLE].appendRow(sheetName, cells));
+    return wrapSync(() =>
+      this[NATIVE_HANDLE].appendRow(sheetName, cells, this[TX_TOKEN])
+    );
   }
 
   mergeCells(sheetName, firstRow, firstCol, lastRow, lastCol) {
+    this._assertCanMutate();
     assertString(sheetName, "sheetName", "edit");
     const r0 = assertU32(firstRow, "firstRow", "edit");
     const c0 = assertCol(firstCol, "firstCol", "edit");
     const r1 = assertU32(lastRow, "lastRow", "edit");
     const c1 = assertCol(lastCol, "lastCol", "edit");
-    wrapSync(() => this[NATIVE_HANDLE].mergeCells(sheetName, r0, c0, r1, c1));
+    wrapSync(() =>
+      this[NATIVE_HANDLE].mergeCells(sheetName, r0, c0, r1, c1, this[TX_TOKEN])
+    );
   }
 
   unmergeCells(sheetName, firstRow, firstCol, lastRow, lastCol) {
+    this._assertCanMutate();
     assertString(sheetName, "sheetName", "edit");
     const r0 = assertU32(firstRow, "firstRow", "edit");
     const c0 = assertCol(firstCol, "firstCol", "edit");
     const r1 = assertU32(lastRow, "lastRow", "edit");
     const c1 = assertCol(lastCol, "lastCol", "edit");
-    wrapSync(() => this[NATIVE_HANDLE].unmergeCells(sheetName, r0, c0, r1, c1));
+    wrapSync(() =>
+      this[NATIVE_HANDLE].unmergeCells(
+        sheetName,
+        r0,
+        c0,
+        r1,
+        c1,
+        this[TX_TOKEN]
+      )
+    );
   }
 
   setRowHeight(sheetName, row, points) {
+    this._assertCanMutate();
     assertString(sheetName, "sheetName", "edit");
     const r = assertU32(row, "row", "edit");
     const pt = assertFiniteNumber(points, "points", "edit");
-    wrapSync(() => this[NATIVE_HANDLE].setRowHeight(sheetName, r, pt));
+    wrapSync(() =>
+      this[NATIVE_HANDLE].setRowHeight(sheetName, r, pt, this[TX_TOKEN])
+    );
   }
 
   setRowHidden(sheetName, row, hidden) {
+    this._assertCanMutate();
     assertString(sheetName, "sheetName", "edit");
     const r = assertU32(row, "row", "edit");
     const h = assertBool(hidden, "hidden", "edit");
-    wrapSync(() => this[NATIVE_HANDLE].setRowHidden(sheetName, r, h));
+    wrapSync(() =>
+      this[NATIVE_HANDLE].setRowHidden(sheetName, r, h, this[TX_TOKEN])
+    );
   }
 
   setColumnWidth(sheetName, col, width) {
+    this._assertCanMutate();
     assertString(sheetName, "sheetName", "edit");
     const c = assertCol(col, "col", "edit");
     const w = assertFiniteNumber(width, "width", "edit");
-    wrapSync(() => this[NATIVE_HANDLE].setColumnWidth(sheetName, c, w));
+    wrapSync(() =>
+      this[NATIVE_HANDLE].setColumnWidth(sheetName, c, w, this[TX_TOKEN])
+    );
   }
 
   setColumnHidden(sheetName, col, hidden) {
+    this._assertCanMutate();
     assertString(sheetName, "sheetName", "edit");
     const c = assertCol(col, "col", "edit");
     const h = assertBool(hidden, "hidden", "edit");
-    wrapSync(() => this[NATIVE_HANDLE].setColumnHidden(sheetName, c, h));
+    wrapSync(() =>
+      this[NATIVE_HANDLE].setColumnHidden(sheetName, c, h, this[TX_TOKEN])
+    );
   }
 
   setFreezePanes(sheetName, row, col) {
+    this._assertCanMutate();
     assertString(sheetName, "sheetName", "edit");
     const r = assertU32(row, "row", "edit");
     const c = assertCol(col, "col", "edit");
-    wrapSync(() => this[NATIVE_HANDLE].setFreezePanes(sheetName, r, c));
+    wrapSync(() =>
+      this[NATIVE_HANDLE].setFreezePanes(sheetName, r, c, this[TX_TOKEN])
+    );
   }
 
   clearFreezePanes(sheetName) {
+    this._assertCanMutate();
     assertString(sheetName, "sheetName", "edit");
-    wrapSync(() => this[NATIVE_HANDLE].clearFreezePanes(sheetName));
+    wrapSync(() =>
+      this[NATIVE_HANDLE].clearFreezePanes(sheetName, this[TX_TOKEN])
+    );
   }
 
   renameSheet(oldName, newName) {
+    this._assertCanMutate();
     assertString(oldName, "oldName", "edit");
     assertString(newName, "newName", "edit");
-    wrapSync(() => this[NATIVE_HANDLE].renameSheet(oldName, newName));
+    wrapSync(() =>
+      this[NATIVE_HANDLE].renameSheet(oldName, newName, this[TX_TOKEN])
+    );
   }
 
   addSheet(name) {
+    this._assertCanMutate();
     assertString(name, "name", "edit");
-    wrapSync(() => this[NATIVE_HANDLE].addSheet(name));
+    wrapSync(() => this[NATIVE_HANDLE].addSheet(name, this[TX_TOKEN]));
   }
 
   deleteSheet(name) {
+    this._assertCanMutate();
     assertString(name, "name", "edit");
-    wrapSync(() => this[NATIVE_HANDLE].deleteSheet(name));
+    wrapSync(() => this[NATIVE_HANDLE].deleteSheet(name, this[TX_TOKEN]));
   }
 
   setSheetVisibility(sheetName, visible) {
+    this._assertCanMutate();
     assertString(sheetName, "sheetName", "edit");
     assertString(visible, "visible", "edit");
-    wrapSync(() => this[NATIVE_HANDLE].setSheetVisibility(sheetName, visible));
+    wrapSync(() =>
+      this[NATIVE_HANDLE].setSheetVisibility(sheetName, visible, this[TX_TOKEN])
+    );
   }
 
   setActiveSheet(sheetName) {
+    this._assertCanMutate();
     assertString(sheetName, "sheetName", "edit");
-    wrapSync(() => this[NATIVE_HANDLE].setActiveSheet(sheetName));
+    wrapSync(() =>
+      this[NATIVE_HANDLE].setActiveSheet(sheetName, this[TX_TOKEN])
+    );
   }
 
   setDefinedName(name, refersTo) {
+    this._assertCanMutate();
     assertString(name, "name", "edit");
     assertString(refersTo, "refersTo", "edit");
-    wrapSync(() => this[NATIVE_HANDLE].setDefinedName(name, refersTo));
+    wrapSync(() =>
+      this[NATIVE_HANDLE].setDefinedName(name, refersTo, this[TX_TOKEN])
+    );
   }
 
   setDocumentProperties(patch) {
+    this._assertCanMutate();
     const normalized = normalizeDocPropertiesPatch(patch, "edit");
-    wrapSync(() => this[NATIVE_HANDLE].setDocumentProperties(normalized));
+    wrapSync(() =>
+      this[NATIVE_HANDLE].setDocumentProperties(normalized, this[TX_TOKEN])
+    );
   }
 
   /**
    * Execute an atomic edit transaction (supports both sync and async callbacks).
    *
    * Automatically rolls back if `fn` throws or returns a rejected Promise,
-   * rejects nested/concurrent transactions, and blocks `save()`/`saveTo()`
-   * while active.
+   * rejects nested/concurrent transactions, blocks external edits on the parent
+   * `Spreadsheet` while active, invalidates the `tx` handle upon settlement,
+   * and blocks `save()`/`saveTo()` while active.
    */
   async transaction(fn) {
+    if (this[TX_TOKEN] !== undefined) {
+      throw new RxlsError(
+        this[TX_STATE].activeTxId === this[TX_TOKEN]
+          ? "nested or concurrent transactions are not supported on the same Spreadsheet"
+          : "transaction handle has expired or is no longer active",
+        { kind: "invalid_argument", location: "edit" }
+      );
+    }
     if (typeof fn !== "function") {
       throw new RxlsError("transaction expects a callback function", {
         kind: "invalid_argument",
@@ -1092,11 +1325,14 @@ class Spreadsheet {
       });
     }
     const txId = wrapSync(() => this[NATIVE_HANDLE].beginTransaction());
+    this[TX_STATE].activeTxId = txId;
+    const txHandle = this._createTransactionHandle(txId);
     let settled = false;
     try {
-      const result = await fn(this);
+      const result = await fn(txHandle);
       await wrapAsync(() => this[NATIVE_HANDLE].commitTransactionAsync(txId));
       settled = true;
+      this[TX_STATE].activeTxId = null;
       return result;
     } catch (err) {
       if (!settled) {
@@ -1105,6 +1341,7 @@ class Spreadsheet {
         } catch {
           // Preserve original error.
         }
+        this[TX_STATE].activeTxId = null;
       }
       throw err;
     }
@@ -1117,6 +1354,14 @@ class Spreadsheet {
    * returns a Promise/thenable.
    */
   transactionSync(fn) {
+    if (this[TX_TOKEN] !== undefined) {
+      throw new RxlsError(
+        this[TX_STATE].activeTxId === this[TX_TOKEN]
+          ? "nested or concurrent transactions are not supported on the same Spreadsheet"
+          : "transaction handle has expired or is no longer active",
+        { kind: "invalid_argument", location: "edit" }
+      );
+    }
     if (typeof fn !== "function") {
       throw new RxlsError("transactionSync expects a callback function", {
         kind: "invalid_argument",
@@ -1124,10 +1369,16 @@ class Spreadsheet {
       });
     }
     const txId = wrapSync(() => this[NATIVE_HANDLE].beginTransaction());
+    this[TX_STATE].activeTxId = txId;
+    const txHandle = this._createTransactionHandle(txId);
     let settled = false;
     try {
-      const result = fn(this);
-      if (result !== null && (typeof result === "object" || typeof result === "function") && typeof result.then === "function") {
+      const result = fn(txHandle);
+      if (
+        result !== null &&
+        (typeof result === "object" || typeof result === "function") &&
+        typeof result.then === "function"
+      ) {
         throw new RxlsError(
           "transactionSync callback returned a Promise; use async spreadsheet.transaction() instead",
           { kind: "invalid_argument", location: "edit" }
@@ -1135,6 +1386,7 @@ class Spreadsheet {
       }
       wrapSync(() => this[NATIVE_HANDLE].commitTransactionSync(txId));
       settled = true;
+      this[TX_STATE].activeTxId = null;
       return result;
     } catch (err) {
       if (!settled) {
@@ -1143,21 +1395,29 @@ class Spreadsheet {
         } catch {
           // Preserve original error.
         }
+        this[TX_STATE].activeTxId = null;
       }
       throw err;
     }
   }
 
   save() {
-    return wrapAsync(() => this[NATIVE_HANDLE].saveAsync());
+    return wrapAsync(() => {
+      this._assertCanSave();
+      return this[NATIVE_HANDLE].saveAsync();
+    });
   }
 
   saveSync() {
-    return wrapSync(() => this[NATIVE_HANDLE].saveSync());
+    return wrapSync(() => {
+      this._assertCanSave();
+      return this[NATIVE_HANDLE].saveSync();
+    });
   }
 
   saveTo(filePath, options) {
     return wrapAsync(() => {
+      this._assertCanSave();
       const dest = assertPath(filePath, "saveTo");
       const { overwrite } = parseSaveToOptions(options);
       return this[NATIVE_HANDLE].saveToAsync(dest, overwrite);
@@ -1166,6 +1426,7 @@ class Spreadsheet {
 
   saveToSync(filePath, options) {
     return wrapSync(() => {
+      this._assertCanSave();
       const dest = assertPath(filePath, "saveToSync");
       const { overwrite } = parseSaveToOptions(options);
       return this[NATIVE_HANDLE].saveToSync(dest, overwrite);
@@ -1186,6 +1447,12 @@ function parseReadWorksheetCellsArgs(first, second) {
         { kind: "invalid_argument", location: "options" }
       );
     }
+    assertAllowedKeys(
+      first,
+      READER_CELLS_OPTION_KEYS,
+      "readWorksheetCells options",
+      "options"
+    );
     selector = resolveSelectorFromOptions(first);
     if (first.limit !== undefined) {
       limit = assertNonNegSafeInt(first.limit, "limit", "options");
@@ -1201,6 +1468,12 @@ function parseReadWorksheetCellsArgs(first, second) {
         location: "options",
       });
     }
+    assertAllowedKeys(
+      second,
+      READER_CELLS_LIMIT_ONLY_KEYS,
+      "readWorksheetCells options",
+      "options"
+    );
     if (second.limit !== undefined) {
       limit = assertNonNegSafeInt(second.limit, "limit", "options");
     }

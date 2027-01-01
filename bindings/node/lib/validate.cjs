@@ -1,5 +1,6 @@
 "use strict";
 
+const path = require("node:path");
 const { fileURLToPath } = require("node:url");
 const { RxlsError } = require("./errors.cjs");
 
@@ -66,6 +67,17 @@ function assertBytes(data, fnName) {
   return data;
 }
 
+function assertAllowedKeys(obj, allowedKeys, label, location) {
+  for (const key of Object.keys(obj)) {
+    if (!allowedKeys.has(key)) {
+      throw new RxlsError(`unknown ${label} field ${JSON.stringify(key)}`, {
+        kind: "invalid_argument",
+        location,
+      });
+    }
+  }
+}
+
 function assertPath(input, fnName) {
   if (input instanceof URL) {
     if (input.protocol !== "file:") {
@@ -74,7 +86,7 @@ function assertPath(input, fnName) {
         { kind: "invalid_argument", location: "path" }
       );
     }
-    return fileURLToPath(input);
+    return path.resolve(fileURLToPath(input));
   }
   if (typeof input !== "string" || input.length === 0) {
     throw new RxlsError(
@@ -82,7 +94,7 @@ function assertPath(input, fnName) {
       { kind: "invalid_argument", location: "path" }
     );
   }
-  return input;
+  return path.resolve(input);
 }
 
 function assertNonNegSafeInt(value, field, location) {
@@ -505,6 +517,7 @@ function normalizeDocPropertiesPatch(patch, location = "edit") {
 
 module.exports = {
   isPlainObject,
+  assertAllowedKeys,
   assertBytes,
   assertPath,
   assertNonNegSafeInt,

@@ -89,7 +89,7 @@ pub(crate) fn validate_editable_options(
     raw: Option<RawOpenOptions>,
 ) -> Result<EditableOptions, ErrorDetails> {
     let defaults = rxls::OpenOptions::default();
-    let Some(opts) = build_open_options(raw)? else {
+    let Some(raw) = raw else {
         return Ok(EditableOptions {
             max_inflated_bytes: defaults.inflated_bytes_limit(),
             max_sheets: defaults.sheet_limit(),
@@ -97,36 +97,44 @@ pub(crate) fn validate_editable_options(
             enforce_tighter_sheets: false,
         });
     };
-    if opts.codepage_override().is_some() {
+    if raw.codepage.is_some() {
         return Err(ErrorDetails::invalid_argument(
             "codepage override is not supported by openEditable; use open() for legacy BIFF5/7 reading",
             "options",
         ));
     }
-    if opts.selected_sheet_names().is_some() {
+    if raw.sheet_names.is_some() {
         return Err(ErrorDetails::invalid_argument(
             "sheetNames filtering is not supported by openEditable because package-preserving edits retain the full workbook",
             "options",
         ));
     }
-    if opts.retained_bytes_limit() != defaults.retained_bytes_limit() {
+    if raw.max_retained_bytes.is_some() {
         return Err(ErrorDetails::invalid_argument(
             "maxRetainedBytes is not supported by openEditable; use open() for bounded read-only DOM loading",
             "options",
         ));
     }
-    if opts.style_bytes_limit() != defaults.style_bytes_limit() {
+    if raw.max_style_bytes.is_some() {
         return Err(ErrorDetails::invalid_argument(
             "maxStyleBytes is not supported by openEditable",
             "options",
         ));
     }
-    if opts.image_bytes_limit() != defaults.image_bytes_limit() {
+    if raw.max_image_bytes.is_some() {
         return Err(ErrorDetails::invalid_argument(
             "maxImageBytes is not supported by openEditable",
             "options",
         ));
     }
+    let Some(opts) = build_open_options(Some(raw))? else {
+        return Ok(EditableOptions {
+            max_inflated_bytes: defaults.inflated_bytes_limit(),
+            max_sheets: defaults.sheet_limit(),
+            enforce_tighter_inflated: false,
+            enforce_tighter_sheets: false,
+        });
+    };
     if opts.inflated_bytes_limit() > defaults.inflated_bytes_limit() {
         return Err(ErrorDetails::invalid_argument(
             "openEditable cannot raise maxInflatedBytes above the default 512 MiB package limit",
@@ -166,13 +174,29 @@ mod tests {
 
     #[test]
     fn editable_options_fail_closed_on_unsupported_fields() {
-        let err = validate_editable_options(Some(RawOpenOptions {
-            max_retained_bytes: Some(128.0),
-            ..Default::default()
-        }))
-        .unwrap_err();
-        assert_eq!(err.kind, "invalid_argument");
-        assert_eq!(err.location, "options");
+        let defaults = rxls::OpenOptions::default();
+        for raw in [
+            RawOpenOptions {
+                max_retained_bytes: Some(128.0),
+                ..Default::default()
+            },
+            RawOpenOptions {
+                max_retained_bytes: Some(defaults.retained_bytes_limit() as f64),
+                ..Default::default()
+            },
+            RawOpenOptions {
+                max_style_bytes: Some(defaults.style_bytes_limit() as f64),
+                ..Default::default()
+            },
+            RawOpenOptions {
+                max_image_bytes: Some(defaults.image_bytes_limit() as f64),
+                ..Default::default()
+            },
+        ] {
+            let err = validate_editable_options(Some(raw)).unwrap_err();
+            assert_eq!(err.kind, "invalid_argument");
+            assert_eq!(err.location, "options");
+        }
 
         let tighter = validate_editable_options(Some(RawOpenOptions {
             max_inflated_bytes: Some(1024.0),

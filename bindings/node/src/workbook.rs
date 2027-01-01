@@ -6,7 +6,7 @@ use std::sync::{Arc, Mutex};
 use napi::bindgen_prelude::*;
 use napi_derive::napi;
 
-use crate::error::{atomic_write_file, ErrorDetails};
+use crate::error::{atomic_write_file, normalized_path, ErrorDetails};
 use crate::export::{
     build_csv_options, export_sheet_csv, export_sheet_html, export_sheet_markdown,
     resolve_sheet_index, resolve_worksheet, SheetSelector,
@@ -1176,7 +1176,7 @@ impl NativeWorkbook {
     ) -> AsyncTask<WorkbookSaveXlsxTask> {
         AsyncTask::new(WorkbookSaveXlsxTask {
             inner: Arc::clone(&self.inner),
-            dest: PathBuf::from(path),
+            dest: normalized_path(std::path::Path::new(&path)),
             checked,
             overwrite,
         })
@@ -1712,9 +1712,10 @@ impl NativeWorkbook {
     #[napi]
     pub fn sheet_set_column_width(&self, index: u32, col: u32, width: f64) -> Result<()> {
         let col = parse_col(col, "cell").map_err(ErrorDetails::into_napi_err)?;
-        if !width.is_finite() || width < 0.0 {
+        let width_f32 = width as f32;
+        if !width.is_finite() || width < 0.0 || !width_f32.is_finite() {
             return Err(ErrorDetails::invalid_argument(
-                "column width must be finite and >= 0",
+                "column width must be finite within f32 range and >= 0",
                 "cell",
             )
             .into_napi_err());
@@ -1736,7 +1737,7 @@ impl NativeWorkbook {
                 )
                 .into_napi_err()
             })?;
-        sheet.set_col_width(col, width as f32);
+        sheet.set_col_width(col, width_f32);
         guard.source_bytes = None;
         Ok(())
     }
@@ -1744,9 +1745,10 @@ impl NativeWorkbook {
     /// Set row height on the sheet at `index`.
     #[napi]
     pub fn sheet_set_row_height(&self, index: u32, row: u32, points: f64) -> Result<()> {
-        if !points.is_finite() || points < 0.0 {
+        let points_f32 = points as f32;
+        if !points.is_finite() || points < 0.0 || !points_f32.is_finite() {
             return Err(ErrorDetails::invalid_argument(
-                "row height must be finite and >= 0",
+                "row height must be finite within f32 range and >= 0",
                 "cell",
             )
             .into_napi_err());
@@ -1768,7 +1770,7 @@ impl NativeWorkbook {
                 )
                 .into_napi_err()
             })?;
-        sheet.set_row_height(row, points as f32);
+        sheet.set_row_height(row, points_f32);
         guard.source_bytes = None;
         Ok(())
     }

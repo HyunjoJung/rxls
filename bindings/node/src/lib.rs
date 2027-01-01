@@ -461,7 +461,7 @@ pub fn open_path_async(
         rxls::OpenOptions::inflated_bytes_limit,
     );
     Ok(AsyncTask::new(OpenPathTask {
-        path: PathBuf::from(path),
+        path: normalized_path(std::path::Path::new(&path)),
         options: opts,
         max_file_bytes,
     }))
@@ -562,7 +562,7 @@ pub fn open_editable_path_async(
     let editable_opts =
         validate_editable_options(options.map(Into::into)).map_err(ErrorDetails::into_napi_err)?;
     Ok(AsyncTask::new(OpenEditablePathTask {
-        path: PathBuf::from(path),
+        path: normalized_path(std::path::Path::new(&path)),
         editable_opts,
     }))
 }
@@ -646,7 +646,7 @@ pub fn open_reader_path_async(
         .map_err(ErrorDetails::into_napi_err)?
         .unwrap_or_default();
     Ok(AsyncTask::new(OpenReaderPathTask {
-        path: PathBuf::from(path),
+        path: normalized_path(std::path::Path::new(&path)),
         options: opts,
     }))
 }
