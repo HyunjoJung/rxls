@@ -16,8 +16,8 @@ bounds. All 0.3.0 public APIs and the Rust 1.88 MSRV remain unchanged.
 
 ### Added
 
-- CLI: added worksheet name (`--sheet`) and A1 range (`--range`) selection to
-  `rxls csv` export, preserving blank rows and fields while preflighting the
+- CLI: added worksheet name (`--sheet-name`) and A1 range (`--range`) selection
+  to `rxls csv` export, preserving blank rows and fields while preflighting the
   total output size before writing to stdout (#235, thanks to `@yungSNAT`;
   closes #193).
 - Format compatibility: added Excel 2007 Beta 2 `.xlsb` (`BrtBundleSh` 12-byte
