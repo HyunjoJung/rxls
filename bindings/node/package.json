@@ -1,0 +1,68 @@
+{
+  "name": "rxls",
+  "version": "0.1.0",
+  "description": "Native Rust spreadsheet toolkit for Node.js: read .xls/.xlsx/.xlsb/.ods, author styled .xlsx, and preserve-edit .xlsx/.xlsm without Excel or JVM.",
+  "author": {
+    "name": "Hyunjo Jung",
+    "url": "https://github.com/HyunjoJung"
+  },
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/HyunjoJung/rxls.git",
+    "directory": "bindings/node"
+  },
+  "homepage": "https://hyunjojung.github.io/rxls/",
+  "bugs": {
+    "url": "https://github.com/HyunjoJung/rxls/issues"
+  },
+  "keywords": [
+    "excel",
+    "spreadsheet",
+    "rust",
+    "napi",
+    "xls",
+    "xlsx",
+    "xlsm",
+    "xlsb",
+    "ods"
+  ],
+  "main": "./index.cjs",
+  "module": "./index.mjs",
+  "types": "./index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./index.d.ts",
+      "import": "./index.mjs",
+      "require": "./index.cjs",
+      "default": "./index.cjs"
+    }
+  },
+  "files": [
+    "index.cjs",
+    "index.mjs",
+    "index.d.ts",
+    "lib/",
+    "README.md",
+    "LICENSE",
+    "THIRD_PARTY_NOTICES.txt"
+  ],
+  "optionalDependencies": {
+    "@rxls/node-linux-x64-gnu": "0.1.0",
+    "@rxls/node-linux-arm64-gnu": "0.1.0",
+    "@rxls/node-darwin-x64": "0.1.0",
+    "@rxls/node-darwin-arm64": "0.1.0",
+    "@rxls/node-win32-x64-msvc": "0.1.0"
+  },
+  "scripts": {
+    "test": "node --test tests/*.test.cjs tests/*.test.mjs"
+  },
+  "sideEffects": false,
+  "engines": {
+    "node": ">=20"
+  },
+  "publishConfig": {
+    "access": "public",
+    "provenance": true
+  }
+}

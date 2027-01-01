@@ -1,0 +1,804 @@
+//! Structured error mapping, bounded file reading, and atomic save helpers.
+
+#![forbid(unsafe_code)]
+
+use std::fmt::Write as _;
+use std::path::{Path, PathBuf};
+
+/// Prefix marker used by the JavaScript wrapper to reconstruct typed `RxlsError` instances.
+pub(crate) const RXLS_ERR_PREFIX: &str = "__RXLS_ERR__:";
+
+/// Maximum input size in bytes accepted by synchronous `*Sync` entry points (32 MiB).
+pub(crate) const DEFAULT_SYNC_MAX_INPUT_BYTES: u64 = 32 * 1024 * 1024;
+
+/// Structured error details surfaced on JavaScript `RxlsError`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ErrorDetails {
+    pub(crate) kind: &'static str,
+    pub(crate) message: String,
+    pub(crate) location: &'static str,
+    pub(crate) cause: Option<String>,
+    pub(crate) sheet: Option<String>,
+    pub(crate) row: Option<u32>,
+    pub(crate) col: Option<u16>,
+}
+
+fn push_json_str(out: &mut String, value: &str) {
+    out.push('"');
+    for ch in value.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\u{08}' => out.push_str("\\b"),
+            '\u{0C}' => out.push_str("\\f"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => {
+                let _ = write!(out, "\\u{:04x}", c as u32);
+            }
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+}
+
+fn push_json_opt_str(out: &mut String, value: Option<&str>) {
+    match value {
+        Some(s) => push_json_str(out, s),
+        None => out.push_str("null"),
+    }
+}
+
+impl ErrorDetails {
+    /// Construct an `ErrorDetails` with no coordinate context.
+    pub(crate) fn simple(
+        kind: &'static str,
+        message: impl Into<String>,
+        location: &'static str,
+        cause: Option<String>,
+    ) -> Self {
+        Self {
+            kind,
+            message: message.into(),
+            location,
+            cause,
+            sheet: None,
+            row: None,
+            col: None,
+        }
+    }
+
+    /// Attach worksheet context.
+    pub(crate) fn with_sheet(mut self, sheet: impl Into<String>) -> Self {
+        self.sheet = Some(sheet.into());
+        self
+    }
+
+    /// Attach zero-based cell coordinates.
+    pub(crate) fn with_coord(mut self, row: u32, col: u16) -> Self {
+        self.row = Some(row);
+        self.col = Some(col);
+        self
+    }
+
+    /// Build a `RxlsError` for an invalid caller argument.
+    pub(crate) fn invalid_argument(message: impl Into<String>, location: &'static str) -> Self {
+        Self::simple("invalid_argument", message, location, None)
+    }
+
+    /// Build a `RxlsError` when an overwrite is refused for safety.
+    pub(crate) fn overwrite_refused(message: impl Into<String>) -> Self {
+        Self::simple("overwrite_refused", message, "path", None)
+    }
+
+    /// Build a `RxlsError` for filesystem I/O failures.
+    pub(crate) fn io_error(action: &str, err: &std::io::Error) -> Self {
+        Self::simple(
+            "io_error",
+            format!("{action}: {err}"),
+            "path",
+            Some(err.to_string()),
+        )
+    }
+
+    /// Build a `RxlsError` when a read-only spreadsheet rejects an edit or save.
+    pub(crate) fn read_only(reason: &rxls::EditReadOnlyReason) -> Self {
+        let (code, detail) = match reason {
+            rxls::EditReadOnlyReason::LegacyBiff => (
+                "legacy_biff",
+                "legacy .xls workbooks are read-only; only .xlsx/.xlsm support package-preserving edits",
+            ),
+            rxls::EditReadOnlyReason::BinaryPackage => (
+                "binary_package",
+                "binary .xlsb workbooks are read-only; only .xlsx/.xlsm support package-preserving edits",
+            ),
+            rxls::EditReadOnlyReason::OpenDocument => (
+                "open_document",
+                "OpenDocument .ods workbooks are read-only; only .xlsx/.xlsm support package-preserving edits",
+            ),
+            rxls::EditReadOnlyReason::PackageMetadataLoss => (
+                "package_metadata_loss",
+                "OOXML package cannot be edited losslessly because container metadata was incomplete or lossy",
+            ),
+        };
+        Self::simple("read_only", detail, "edit", Some(code.to_string()))
+    }
+
+    /// Build a `RxlsError` when an internal mutex is poisoned.
+    pub(crate) fn internal_lock() -> Self {
+        Self::simple(
+            "internal_error",
+            "internal workbook state lock was poisoned",
+            "workbook",
+            None,
+        )
+    }
+
+    /// Map a core `rxls::Error` to structured error details aligned with `rxls-wasm` and `rxls-py`.
+    pub(crate) fn from_rxls_error(err: &rxls::Error) -> Self {
+        use rxls::Error;
+
+        let (kind, location, cause) = match err {
+            Error::NotOle2 => ("not_ole2", "container", None),
+            Error::LegacyBiff => ("legacy_biff", "workbook", None),
+            Error::Cfb(cause) => ("cfb", "container", Some(cause.to_string())),
+            Error::InvalidCfb(cause) => ("invalid_cfb", "container", Some((*cause).into())),
+            Error::MissingWorkbook => ("missing_workbook", "workbook", None),
+            Error::Biff(cause) => ("biff", "workbook", Some((*cause).into())),
+            Error::Zip(cause) => ("zip", "container", Some((*cause).into())),
+            Error::UnsupportedCompression { part, method } => (
+                "unsupported_compression",
+                "container",
+                Some(format!("part {part} uses ZIP compression method {method}")),
+            ),
+            Error::Xml(cause) => ("xml", "xml", Some((*cause).into())),
+            Error::Encrypted => ("encrypted", "workbook", None),
+            Error::EncryptedPackage => ("encrypted_package", "container", None),
+            Error::EncryptedOpenDocument => ("encrypted_open_document", "container", None),
+            Error::NoText => ("no_text", "workbook", None),
+            Error::SheetOutOfRange => ("sheet_out_of_range", "sheet_index", None),
+            Error::ExportInvalidDelimiter { format, delimiter } => (
+                "invalid_export_delimiter",
+                "output",
+                Some(format!("{format} delimiter {delimiter:?}")),
+            ),
+            Error::ExportOutputTooLarge { format, limit } => (
+                "output_too_large",
+                "output",
+                Some(format!("{format} output limit is {limit} bytes")),
+            ),
+            Error::ExportWorkLimitExceeded { format, limit } => (
+                "work_limit_exceeded",
+                "output",
+                Some(format!("{format} work limit is {limit} operations")),
+            ),
+            #[allow(unreachable_patterns)]
+            _ => ("unknown", "workbook", None),
+        };
+        Self::simple(kind, err.to_string(), location, cause)
+    }
+
+    /// Map a `rxls::CsvExportError` to structured error details.
+    pub(crate) fn from_csv_error(err: &rxls::CsvExportError) -> Self {
+        match err {
+            rxls::CsvExportError::InvalidDelimiter(delimiter) => Self::simple(
+                "invalid_export_delimiter",
+                err.to_string(),
+                "output",
+                Some(format!("CSV delimiter {delimiter:?}")),
+            ),
+            rxls::CsvExportError::OutputTooLarge { limit } => Self::simple(
+                "output_too_large",
+                err.to_string(),
+                "output",
+                Some(format!("CSV output limit is {limit} bytes")),
+            ),
+            #[allow(unreachable_patterns)]
+            _ => Self::simple("export_error", err.to_string(), "output", None),
+        }
+    }
+
+    /// Map a `rxls::MarkupExportError` to structured error details.
+    pub(crate) fn from_markup_error(err: &rxls::MarkupExportError) -> Self {
+        match err {
+            rxls::MarkupExportError::OutputTooLarge { format, limit } => Self::simple(
+                "output_too_large",
+                err.to_string(),
+                "output",
+                Some(format!("{format:?} output limit is {limit} bytes")),
+            ),
+            rxls::MarkupExportError::WorkLimitExceeded { format, limit } => Self::simple(
+                "work_limit_exceeded",
+                err.to_string(),
+                "output",
+                Some(format!("{format:?} work limit is {limit} operations")),
+            ),
+            #[allow(unreachable_patterns)]
+            _ => Self::simple("export_error", err.to_string(), "output", None),
+        }
+    }
+
+    /// Map a `rxls::WriteError` to structured error details with coordinates/sheet when present.
+    pub(crate) fn from_write_error(err: &rxls::WriteError) -> Self {
+        use rxls::WriteError;
+
+        let message = err.to_string();
+        match err {
+            WriteError::CellOutOfGrid { row, col } => {
+                Self::simple("cell_out_of_grid", message, "write", None).with_coord(*row, *col)
+            }
+            WriteError::CellUnderMergedRange { row, col } => {
+                Self::simple("cell_under_merged_range", message, "write", None)
+                    .with_coord(*row, *col)
+            }
+            WriteError::NonFiniteNumber { row, col } => {
+                Self::simple("non_finite_number", message, "write", None).with_coord(*row, *col)
+            }
+            WriteError::InvalidFormulaCachedValue { row, col } => {
+                Self::simple("invalid_formula_cached_value", message, "write", None)
+                    .with_coord(*row, *col)
+            }
+            WriteError::InvalidHyperlinkTarget { row, col, target } => Self::simple(
+                "invalid_hyperlink_target",
+                message,
+                "write",
+                Some(target.clone()),
+            )
+            .with_coord(*row, *col),
+            WriteError::CellTextTooLong { row, col, length } => Self::simple(
+                "cell_text_too_long",
+                message,
+                "write",
+                Some(format!("{length} UTF-16 units")),
+            )
+            .with_coord(*row, *col),
+            WriteError::InvalidSheetName(name) => {
+                Self::simple("invalid_sheet_name", message, "write", None).with_sheet(name.clone())
+            }
+            WriteError::DuplicateSheetName(name) => {
+                Self::simple("duplicate_sheet_name", message, "write", None)
+                    .with_sheet(name.clone())
+            }
+            WriteError::UnknownDefinedNameSheet { name, sheet } => Self::simple(
+                "unknown_defined_name_sheet",
+                message,
+                "write",
+                Some(name.clone()),
+            )
+            .with_sheet(sheet.clone()),
+            WriteError::OutputTooLarge {
+                estimated_bytes,
+                limit,
+            } => Self::simple(
+                "output_too_large",
+                message,
+                "write",
+                Some(format!("{estimated_bytes} > {limit} bytes")),
+            ),
+            WriteError::TooManySheets => Self::simple("too_many_sheets", message, "write", None),
+            WriteError::ActiveSheetOutOfRange { .. } => {
+                Self::simple("sheet_out_of_range", message, "write", None)
+            }
+            WriteError::MergeOutOfGrid => Self::simple("merge_out_of_grid", message, "write", None),
+            _ => Self::simple("write_error", message, "write", None),
+        }
+    }
+
+    /// Encode this error as a tagged JSON payload for the JS `RxlsError` wrapper.
+    pub(crate) fn encode_payload(&self) -> String {
+        let mut out = String::with_capacity(128 + self.message.len());
+        out.push_str(RXLS_ERR_PREFIX);
+        out.push('{');
+        out.push_str("\"kind\":");
+        push_json_str(&mut out, self.kind);
+        out.push_str(",\"message\":");
+        push_json_str(&mut out, &self.message);
+        out.push_str(",\"location\":");
+        push_json_str(&mut out, self.location);
+        out.push_str(",\"cause\":");
+        push_json_opt_str(&mut out, self.cause.as_deref());
+        out.push_str(",\"sheet\":");
+        push_json_opt_str(&mut out, self.sheet.as_deref());
+        out.push_str(",\"row\":");
+        match self.row {
+            Some(r) => {
+                let _ = write!(out, "{r}");
+            }
+            None => out.push_str("null"),
+        }
+        out.push_str(",\"col\":");
+        match self.col {
+            Some(c) => {
+                let _ = write!(out, "{c}");
+            }
+            None => out.push_str("null"),
+        }
+        out.push('}');
+        out
+    }
+
+    /// Convert into a `napi::Error` carrying the structured JSON payload.
+    pub(crate) fn into_napi_err(self) -> napi::Error {
+        napi::Error::from_reason(self.encode_payload())
+    }
+}
+
+/// Enforce the synchronous input budget (32 MiB) and guide callers to the async API.
+pub(crate) fn check_sync_input_budget(
+    actual_bytes: u64,
+    async_hint: &str,
+) -> Result<(), ErrorDetails> {
+    if actual_bytes <= DEFAULT_SYNC_MAX_INPUT_BYTES {
+        return Ok(());
+    }
+    Err(ErrorDetails::simple(
+        "input_too_large",
+        format!(
+            "input is {actual_bytes} bytes; synchronous API accepts at most {DEFAULT_SYNC_MAX_INPUT_BYTES} bytes (32 MiB); use the async {async_hint} API for larger workbooks"
+        ),
+        "input",
+        Some(format!(
+            "sync input exceeds {DEFAULT_SYNC_MAX_INPUT_BYTES}-byte limit"
+        )),
+    ))
+}
+
+/// Read a regular file into memory up to `max_bytes` without blocking on FIFOs
+/// or unboundedly allocating on oversized files.
+pub(crate) fn read_bounded_file(path: &Path, max_bytes: u64) -> Result<Vec<u8>, ErrorDetails> {
+    use std::fs::File;
+    use std::io::Read;
+
+    let file =
+        File::open(path).map_err(|e| ErrorDetails::io_error("failed to read workbook file", &e))?;
+    let metadata = file
+        .metadata()
+        .map_err(|e| ErrorDetails::io_error("failed to inspect workbook file", &e))?;
+    if !metadata.is_file() {
+        return Err(ErrorDetails::invalid_argument(
+            "workbook path must refer to a regular file",
+            "path",
+        ));
+    }
+    if metadata.len() > max_bytes {
+        return Err(ErrorDetails::simple(
+            "input_too_large",
+            format!(
+                "input file is {} bytes; configured limit is {max_bytes} bytes",
+                metadata.len()
+            ),
+            "input",
+            Some(format!("input file exceeds {max_bytes}-byte limit")),
+        ));
+    }
+    let initial_cap = usize::try_from(metadata.len().min(1 << 20)).unwrap_or(0);
+    let mut bytes = Vec::with_capacity(initial_cap);
+    file.take(max_bytes.saturating_add(1))
+        .read_to_end(&mut bytes)
+        .map_err(|e| ErrorDetails::io_error("failed to read workbook file", &e))?;
+    if (bytes.len() as u64) > max_bytes {
+        return Err(ErrorDetails::simple(
+            "input_too_large",
+            format!("input file exceeds configured {max_bytes}-byte limit"),
+            "input",
+            Some(format!("input file exceeds {max_bytes}-byte limit")),
+        ));
+    }
+    Ok(bytes)
+}
+
+/// Open a regular file for streaming after validating that it is a regular file
+/// (and optionally checking a maximum file size for sync entry points).
+pub(crate) fn open_regular_file(
+    path: &Path,
+    sync_async_hint: Option<&str>,
+) -> Result<std::fs::File, ErrorDetails> {
+    use std::fs::File;
+
+    let file =
+        File::open(path).map_err(|e| ErrorDetails::io_error("failed to open workbook file", &e))?;
+    let metadata = file
+        .metadata()
+        .map_err(|e| ErrorDetails::io_error("failed to inspect workbook file", &e))?;
+    if !metadata.is_file() {
+        return Err(ErrorDetails::invalid_argument(
+            "workbook path must refer to a regular file",
+            "path",
+        ));
+    }
+    if let Some(hint) = sync_async_hint {
+        check_sync_input_budget(metadata.len(), hint)?;
+    }
+    Ok(file)
+}
+
+/// Pre-validate a ZIP container's central-directory declared uncompressed sizes
+/// against a tighter `max_inflated_bytes` budget without double-parsing.
+pub(crate) fn check_zip_declared_inflated_bytes(
+    bytes: &[u8],
+    max_inflated_bytes: u64,
+) -> Result<(), ErrorDetails> {
+    const EOCD_SIG: [u8; 4] = [0x50, 0x4B, 0x05, 0x06];
+    const CD_SIG: [u8; 4] = [0x50, 0x4B, 0x01, 0x02];
+    const MAX_SCAN_ENTRIES: usize = 65_536;
+
+    if !bytes.starts_with(b"PK") || bytes.len() < 22 {
+        return Ok(());
+    }
+    let search_start = bytes.len().saturating_sub(22 + 65_535);
+    let mut eocd_pos = None;
+    let mut pos = bytes.len() - 22;
+    loop {
+        if pos.checked_add(4).and_then(|end| bytes.get(pos..end)) == Some(&EOCD_SIG) {
+            let comment_len = u16::from_le_bytes([bytes[pos + 20], bytes[pos + 21]]) as usize;
+            if pos.checked_add(22).and_then(|v| v.checked_add(comment_len)) == Some(bytes.len()) {
+                eocd_pos = Some(pos);
+                break;
+            }
+        }
+        if pos == search_start {
+            break;
+        }
+        pos -= 1;
+    }
+    let Some(eocd) = eocd_pos else {
+        return Ok(());
+    };
+    let entry_count = u16::from_le_bytes([bytes[eocd + 10], bytes[eocd + 11]]) as usize;
+    let cd_offset = u32::from_le_bytes([
+        bytes[eocd + 16],
+        bytes[eocd + 17],
+        bytes[eocd + 18],
+        bytes[eocd + 19],
+    ]) as usize;
+
+    let mut cursor = cd_offset;
+    let mut total_uncompressed: u64 = 0;
+
+    for _ in 0..entry_count.min(MAX_SCAN_ENTRIES) {
+        if cursor.checked_add(4).and_then(|end| bytes.get(cursor..end)) != Some(&CD_SIG) {
+            break;
+        }
+        let Some(header_end) = cursor.checked_add(46) else {
+            break;
+        };
+        if header_end > bytes.len() {
+            break;
+        }
+        let uncompressed_size = u64::from(u32::from_le_bytes([
+            bytes[cursor + 24],
+            bytes[cursor + 25],
+            bytes[cursor + 26],
+            bytes[cursor + 27],
+        ]));
+        total_uncompressed = total_uncompressed.saturating_add(uncompressed_size);
+        if total_uncompressed > max_inflated_bytes {
+            return Err(ErrorDetails::simple(
+                "zip",
+                format!(
+                    "ZIP package declared inflated size exceeds configured {max_inflated_bytes}-byte limit"
+                ),
+                "container",
+                Some(format!(
+                    "declared inflated size exceeds {max_inflated_bytes} bytes"
+                )),
+            ));
+        }
+        let name_len = u16::from_le_bytes([bytes[cursor + 28], bytes[cursor + 29]]) as usize;
+        let extra_len = u16::from_le_bytes([bytes[cursor + 30], bytes[cursor + 31]]) as usize;
+        let comment_len = u16::from_le_bytes([bytes[cursor + 32], bytes[cursor + 33]]) as usize;
+        let Some(next) = header_end
+            .checked_add(name_len)
+            .and_then(|v| v.checked_add(extra_len))
+            .and_then(|v| v.checked_add(comment_len))
+        else {
+            break;
+        };
+        cursor = next;
+    }
+    Ok(())
+}
+
+/// Detect the workbook format from raw container bytes and an optional path hint.
+///
+/// Performs a bounded central-directory scan for ZIP containers so `.xlsx`,
+/// `.xlsm`, `.xlsb`, and `.ods` are distinguished deterministically without
+/// inflating any ZIP payloads.
+pub(crate) fn detect_format(bytes: &[u8], path_hint: Option<&Path>) -> &'static str {
+    const OLE2_MAGIC: &[u8] = &[0xD0, 0xCF, 0x11, 0xE0, 0xA1, 0xB1, 0x1A, 0xE1];
+    if bytes.starts_with(OLE2_MAGIC) {
+        return "xls";
+    }
+
+    if bytes.starts_with(b"PK") {
+        let probe = probe_zip_format(bytes);
+        if let Some(detected) = probe {
+            if detected == "xlsx"
+                && path_hint
+                    .and_then(Path::extension)
+                    .and_then(|ext| ext.to_str())
+                    .is_some_and(|ext| ext.eq_ignore_ascii_case("xlsm"))
+            {
+                return "xlsm";
+            }
+            return detected;
+        }
+        if let Some(ext) = path_hint
+            .and_then(Path::extension)
+            .and_then(|ext| ext.to_str())
+        {
+            if ext.eq_ignore_ascii_case("xlsx") {
+                return "xlsx";
+            }
+            if ext.eq_ignore_ascii_case("xlsm") {
+                return "xlsm";
+            }
+            if ext.eq_ignore_ascii_case("xlsb") {
+                return "xlsb";
+            }
+            if ext.eq_ignore_ascii_case("ods") {
+                return "ods";
+            }
+        }
+        return "zip-spreadsheet";
+    }
+
+    // Non-ZIP workbooks that succeeded `Workbook::open` are legacy BIFF `.xls`.
+    "xls"
+}
+
+fn probe_zip_format(bytes: &[u8]) -> Option<&'static str> {
+    const EOCD_SIG: [u8; 4] = [0x50, 0x4B, 0x05, 0x06];
+    const CD_SIG: [u8; 4] = [0x50, 0x4B, 0x01, 0x02];
+    const MAX_SCAN_ENTRIES: usize = 65_536;
+
+    if bytes.len() < 22 {
+        return None;
+    }
+    let search_start = bytes.len().saturating_sub(22 + 65_535);
+    let mut eocd_pos = None;
+    let mut pos = bytes.len() - 22;
+    loop {
+        if pos.checked_add(4).and_then(|end| bytes.get(pos..end)) == Some(&EOCD_SIG) {
+            let comment_len = u16::from_le_bytes([bytes[pos + 20], bytes[pos + 21]]) as usize;
+            if pos.checked_add(22).and_then(|v| v.checked_add(comment_len)) == Some(bytes.len()) {
+                eocd_pos = Some(pos);
+                break;
+            }
+        }
+        if pos == search_start {
+            break;
+        }
+        pos -= 1;
+    }
+    let eocd = eocd_pos?;
+    let entry_count = u16::from_le_bytes([bytes[eocd + 10], bytes[eocd + 11]]) as usize;
+    let cd_offset = u32::from_le_bytes([
+        bytes[eocd + 16],
+        bytes[eocd + 17],
+        bytes[eocd + 18],
+        bytes[eocd + 19],
+    ]) as usize;
+
+    let mut cursor = cd_offset;
+    let mut has_workbook_bin = false;
+    let mut has_workbook_xml = false;
+    let mut has_vba = false;
+    let mut has_content_xml = false;
+
+    for _ in 0..entry_count.min(MAX_SCAN_ENTRIES) {
+        if cursor.checked_add(4).and_then(|end| bytes.get(cursor..end)) != Some(&CD_SIG) {
+            break;
+        }
+        let Some(name_start) = cursor.checked_add(46) else {
+            break;
+        };
+        if name_start > bytes.len() {
+            break;
+        }
+        let name_len = u16::from_le_bytes([bytes[cursor + 28], bytes[cursor + 29]]) as usize;
+        let extra_len = u16::from_le_bytes([bytes[cursor + 30], bytes[cursor + 31]]) as usize;
+        let comment_len = u16::from_le_bytes([bytes[cursor + 32], bytes[cursor + 33]]) as usize;
+        let Some(name_end) = name_start.checked_add(name_len) else {
+            break;
+        };
+        let Some(name_bytes) = bytes.get(name_start..name_end) else {
+            break;
+        };
+        if let Ok(name) = std::str::from_utf8(name_bytes) {
+            let trimmed = name.trim_start_matches('/');
+            if trimmed.eq_ignore_ascii_case("xl/workbook.bin") {
+                has_workbook_bin = true;
+            } else if trimmed.eq_ignore_ascii_case("xl/workbook.xml") {
+                has_workbook_xml = true;
+            } else if trimmed.eq_ignore_ascii_case("xl/vbaproject.bin") {
+                has_vba = true;
+            } else if trimmed.eq_ignore_ascii_case("content.xml") {
+                has_content_xml = true;
+            }
+        }
+        let Some(next) = name_end
+            .checked_add(extra_len)
+            .and_then(|v| v.checked_add(comment_len))
+        else {
+            break;
+        };
+        cursor = next;
+    }
+
+    if has_workbook_bin {
+        Some("xlsb")
+    } else if has_content_xml && !has_workbook_xml {
+        Some("ods")
+    } else if has_vba {
+        Some("xlsm")
+    } else if has_workbook_xml {
+        Some("xlsx")
+    } else {
+        None
+    }
+}
+
+/// Convert `rxls::EditReadOnlyReason` to its stable snake_case string code.
+pub(crate) fn read_only_reason_code(reason: &rxls::EditReadOnlyReason) -> &'static str {
+    match reason {
+        rxls::EditReadOnlyReason::LegacyBiff => "legacy_biff",
+        rxls::EditReadOnlyReason::BinaryPackage => "binary_package",
+        rxls::EditReadOnlyReason::OpenDocument => "open_document",
+        rxls::EditReadOnlyReason::PackageMetadataLoss => "package_metadata_loss",
+    }
+}
+
+/// Atomically write bytes to `path` via a sibling temporary file.
+pub(crate) fn atomic_write_file(path: &Path, bytes: &[u8]) -> Result<(), ErrorDetails> {
+    use std::ffi::OsString;
+    use std::fs::{self, File, OpenOptions};
+    use std::io::Write;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+    let file_name = path.file_name().ok_or_else(|| {
+        ErrorDetails::invalid_argument("output path must include a file name", "path")
+    })?;
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+
+    let mut opened: Option<(PathBuf, File)> = None;
+    for _ in 0..128 {
+        let ordinal = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let mut temp_name = OsString::from(".");
+        temp_name.push(file_name);
+        temp_name.push(format!(".rxls-node-tmp-{}-{ordinal}", std::process::id()));
+        let temp_path = parent.join(temp_name);
+        match OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&temp_path)
+        {
+            Ok(file) => {
+                opened = Some((temp_path, file));
+                break;
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(err) => {
+                return Err(ErrorDetails::io_error(
+                    "failed to create temporary file",
+                    &err,
+                ))
+            }
+        }
+    }
+    let (temp_path, mut temp_file) = opened.ok_or_else(|| {
+        ErrorDetails::simple(
+            "io_error",
+            "could not allocate a unique temporary file for atomic save",
+            "path",
+            None,
+        )
+    })?;
+
+    if let Err(err) = temp_file
+        .write_all(bytes)
+        .and_then(|()| temp_file.sync_all())
+    {
+        drop(temp_file);
+        let _ = fs::remove_file(&temp_path);
+        return Err(ErrorDetails::io_error(
+            "failed to write temporary file",
+            &err,
+        ));
+    }
+    drop(temp_file);
+
+    if let Err(err) = fs::rename(&temp_path, path) {
+        let _ = fs::remove_file(&temp_path);
+        return Err(ErrorDetails::io_error(
+            "failed to atomically replace output file",
+            &err,
+        ));
+    }
+
+    #[cfg(unix)]
+    if let Ok(dir) = File::open(parent) {
+        let _ = dir.sync_all();
+    }
+
+    Ok(())
+}
+
+/// Normalize a path (resolving symlinks on existing files or parent directory)
+/// for reliable same-file comparison across platforms.
+pub(crate) fn normalized_path(path: &Path) -> PathBuf {
+    if let Ok(canonical) = std::fs::canonicalize(path) {
+        return canonical;
+    }
+    let absolute = if path.is_absolute() {
+        path.to_path_buf()
+    } else if let Ok(cwd) = std::env::current_dir() {
+        cwd.join(path)
+    } else {
+        path.to_path_buf()
+    };
+    if let (Some(parent), Some(name)) = (absolute.parent(), absolute.file_name()) {
+        if let Ok(canonical_parent) = std::fs::canonicalize(parent) {
+            return canonical_parent.join(name);
+        }
+    }
+    absolute
+}
+
+/// Compare two normalized paths for equality, respecting case-insensitivity on Windows.
+pub(crate) fn paths_refer_to_same_file(a: &Path, b: &Path) -> bool {
+    let na = normalized_path(a);
+    let nb = normalized_path(b);
+    #[cfg(windows)]
+    {
+        na.to_string_lossy()
+            .eq_ignore_ascii_case(&nb.to_string_lossy())
+    }
+    #[cfg(not(windows))]
+    {
+        na == nb
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn maps_core_errors_and_encodes_json_payload() {
+        let details = ErrorDetails::from_rxls_error(&rxls::Error::Biff("truncated \"record\"\n"))
+            .with_sheet("Sheet1")
+            .with_coord(4, 2);
+        assert_eq!(details.kind, "biff");
+        assert_eq!(details.location, "workbook");
+        let encoded = details.encode_payload();
+        assert!(encoded.starts_with(RXLS_ERR_PREFIX));
+        assert!(encoded.contains("\"kind\":\"biff\""));
+        assert!(encoded.contains("\"sheet\":\"Sheet1\""));
+        assert!(encoded.contains("\"row\":4"));
+        assert!(encoded.contains("\"col\":2"));
+    }
+
+    #[test]
+    fn sync_budget_rejects_oversized_input() {
+        assert!(check_sync_input_budget(DEFAULT_SYNC_MAX_INPUT_BYTES, "open()").is_ok());
+        let err = check_sync_input_budget(DEFAULT_SYNC_MAX_INPUT_BYTES + 1, "open()").unwrap_err();
+        assert_eq!(err.kind, "input_too_large");
+        assert_eq!(err.location, "input");
+        assert!(err.message.contains("open()"));
+    }
+
+    #[test]
+    fn detects_authored_xlsx_format() {
+        let mut wb = rxls::Workbook::new();
+        wb.add_sheet("S").write(0, 0, "hello");
+        let bytes = wb.to_xlsx();
+        assert_eq!(detect_format(&bytes, None), "xlsx");
+    }
+}
