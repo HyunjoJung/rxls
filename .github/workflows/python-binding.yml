@@ -203,7 +203,7 @@ jobs:
           CLEAN_PATH=""
           IFS=':' read -ra PARTS <<< "$PATH"
           for part in "${PARTS[@]}"; do
-            if [[ "$part" == *".cargo"* || "$part" == *".rustup"* ]]; then
+            if [[ "$part" == *".cargo"* || "$part" == *".rustup"* || -x "$part/cargo" || -x "$part/cargo.exe" || -x "$part/rustc" || -x "$part/rustc.exe" ]]; then
               continue
             fi
             CLEAN_PATH="${CLEAN_PATH:+$CLEAN_PATH:}$part"
