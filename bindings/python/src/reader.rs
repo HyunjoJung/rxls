@@ -6,7 +6,7 @@ use std::sync::{Arc, Mutex};
 
 use pyo3::exceptions::PyTypeError;
 use pyo3::prelude::*;
-use pyo3::types::PyDict;
+use pyo3::types::{PyBool, PyDict, PyInt};
 
 use crate::error::ErrorDetails;
 use crate::export::SheetSelector;
@@ -57,19 +57,28 @@ fn parse_reader_sheet_selector(
     let Some(obj) = sheet else {
         return Ok(SheetSelector::Index(0));
     };
+    if obj.is_instance_of::<PyBool>() {
+        return Err(PyTypeError::new_err(
+            "sheet must be an int index or str name, not bool",
+        ));
+    }
     if let Ok(name) = obj.extract::<String>() {
         return Ok(SheetSelector::Name(name));
     }
-    if let Ok(idx) = obj.extract::<isize>() {
-        let index = usize::try_from(idx).map_err(|_| {
-            ErrorDetails::simple(
-                "sheet_out_of_range",
-                format!("sheet index {idx} out of range"),
-                "sheet_index",
-                None,
-            )
-            .into_py_err(py)
-        })?;
+    if obj.is_instance_of::<PyInt>() {
+        let index = obj
+            .extract::<isize>()
+            .ok()
+            .and_then(|idx| usize::try_from(idx).ok())
+            .ok_or_else(|| {
+                ErrorDetails::simple(
+                    "sheet_out_of_range",
+                    "sheet index out of range",
+                    "sheet_index",
+                    None,
+                )
+                .into_py_err(py)
+            })?;
         return Ok(SheetSelector::Index(index));
     }
     Err(PyTypeError::new_err(
@@ -179,21 +188,24 @@ impl PyWorkbookReader {
                     .worksheet_cells(name)
                     .map_err(|e| ErrorDetails::from_rxls_error(&e).with_sheet(name.clone()))?,
             };
+            if limit == Some(0) {
+                return Ok(Vec::new());
+            }
             let mut out = Vec::new();
             while let Some(stream_cell) = cells_reader
                 .next_cell()
                 .map_err(|e| ErrorDetails::from_rxls_error(&e))?
             {
-                if let Some(max) = limit {
-                    if out.len() >= max {
-                        break;
-                    }
-                }
                 let row = stream_cell.row();
                 let col = stream_cell.col();
                 let display = stream_cell.format_display().into_owned();
                 let owned = stream_cell.into_cell();
                 out.push(PyCell::from_parts(row, col, &owned, display, date1904));
+                if let Some(max) = limit {
+                    if out.len() >= max {
+                        break;
+                    }
+                }
             }
             Ok(out)
         })

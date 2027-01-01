@@ -14,11 +14,6 @@ impl PyOpenOptions {
     pub(crate) fn as_rust(&self) -> &rxls::OpenOptions {
         &self.inner
     }
-
-    /// Return `true` when every option equals `rxls::OpenOptions::default()`.
-    pub(crate) fn is_default(&self) -> bool {
-        self.inner == rxls::OpenOptions::default()
-    }
 }
 
 #[pymethods]

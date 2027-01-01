@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 use pyo3::exceptions::{PyRuntimeError, PyTypeError};
 use pyo3::prelude::*;
 use pyo3::sync::PyOnceLock;
-use pyo3::types::{PyBool, PyByteArray, PyBytes, PyDict, PyMemoryView, PyType};
+use pyo3::types::{PyBool, PyByteArray, PyBytes, PyDict, PyInt, PyMemoryView, PyType};
 
 static RXLS_ERROR_TYPE: PyOnceLock<Py<PyType>> = PyOnceLock::new();
 
@@ -320,6 +320,20 @@ pub(crate) fn py_scalar_to_cell(obj: &Bound<'_, PyAny>) -> PyResult<rxls::Cell> 
         let value: bool = obj.extract()?;
         return Ok(rxls::Cell::Bool(value));
     }
+    if obj.is_instance_of::<PyInt>() {
+        let number = obj.extract::<f64>().map_err(|_| {
+            ErrorDetails::invalid_argument("numeric cell value must be finite", "cell")
+                .into_py_err(py)
+        })?;
+        if !number.is_finite() {
+            return Err(ErrorDetails::invalid_argument(
+                "numeric cell value must be finite",
+                "cell",
+            )
+            .into_py_err(py));
+        }
+        return Ok(rxls::Cell::Number(number));
+    }
     if let Ok(text) = obj.extract::<String>() {
         return Ok(rxls::Cell::Text(text));
     }
@@ -336,6 +350,140 @@ pub(crate) fn py_scalar_to_cell(obj: &Bound<'_, PyAny>) -> PyResult<rxls::Cell> 
     Err(PyTypeError::new_err(
         "expected str, int, float, or bool for cell value",
     ))
+}
+
+/// Read a regular file into memory up to `max_bytes` without blocking on FIFOs
+/// or unboundedly allocating on oversized files.
+pub(crate) fn read_bounded_file(path: &Path, max_bytes: u64) -> Result<Vec<u8>, ErrorDetails> {
+    use std::fs::File;
+    use std::io::Read;
+
+    let file =
+        File::open(path).map_err(|e| ErrorDetails::io_error("failed to read workbook file", &e))?;
+    let metadata = file
+        .metadata()
+        .map_err(|e| ErrorDetails::io_error("failed to inspect workbook file", &e))?;
+    if !metadata.is_file() {
+        return Err(ErrorDetails::invalid_argument(
+            "workbook path must refer to a regular file",
+            "path",
+        ));
+    }
+    if metadata.len() > max_bytes {
+        return Err(ErrorDetails::simple(
+            "input_too_large",
+            format!(
+                "input file is {} bytes; configured limit is {max_bytes} bytes",
+                metadata.len()
+            ),
+            "input",
+            Some(format!("input file exceeds {max_bytes}-byte limit")),
+        ));
+    }
+    let initial_cap = usize::try_from(metadata.len().min(1 << 20)).unwrap_or(0);
+    let mut bytes = Vec::with_capacity(initial_cap);
+    file.take(max_bytes.saturating_add(1))
+        .read_to_end(&mut bytes)
+        .map_err(|e| ErrorDetails::io_error("failed to read workbook file", &e))?;
+    if (bytes.len() as u64) > max_bytes {
+        return Err(ErrorDetails::simple(
+            "input_too_large",
+            format!("input file exceeds configured {max_bytes}-byte limit"),
+            "input",
+            Some(format!("input file exceeds {max_bytes}-byte limit")),
+        ));
+    }
+    Ok(bytes)
+}
+
+/// Pre-validate a ZIP container's central-directory declared uncompressed sizes
+/// against a tighter `max_inflated_bytes` budget without double-parsing.
+pub(crate) fn check_zip_declared_inflated_bytes(
+    bytes: &[u8],
+    max_inflated_bytes: u64,
+) -> Result<(), ErrorDetails> {
+    const EOCD_SIG: [u8; 4] = [0x50, 0x4B, 0x05, 0x06];
+    const CD_SIG: [u8; 4] = [0x50, 0x4B, 0x01, 0x02];
+    const MAX_SCAN_ENTRIES: usize = 65_536;
+
+    if !bytes.starts_with(b"PK") {
+        return Ok(());
+    }
+    if bytes.len() < 22 {
+        return Ok(());
+    }
+    let search_start = bytes.len().saturating_sub(22 + 65_535);
+    let mut eocd_pos = None;
+    let mut pos = bytes.len() - 22;
+    loop {
+        if pos.checked_add(4).and_then(|end| bytes.get(pos..end)) == Some(&EOCD_SIG) {
+            let comment_len = u16::from_le_bytes([bytes[pos + 20], bytes[pos + 21]]) as usize;
+            if pos.checked_add(22).and_then(|v| v.checked_add(comment_len)) == Some(bytes.len()) {
+                eocd_pos = Some(pos);
+                break;
+            }
+        }
+        if pos == search_start {
+            break;
+        }
+        pos -= 1;
+    }
+    let Some(eocd) = eocd_pos else {
+        return Ok(());
+    };
+    let entry_count = u16::from_le_bytes([bytes[eocd + 10], bytes[eocd + 11]]) as usize;
+    let cd_offset = u32::from_le_bytes([
+        bytes[eocd + 16],
+        bytes[eocd + 17],
+        bytes[eocd + 18],
+        bytes[eocd + 19],
+    ]) as usize;
+
+    let mut cursor = cd_offset;
+    let mut total_uncompressed: u64 = 0;
+
+    for _ in 0..entry_count.min(MAX_SCAN_ENTRIES) {
+        if cursor.checked_add(4).and_then(|end| bytes.get(cursor..end)) != Some(&CD_SIG) {
+            break;
+        }
+        let Some(header_end) = cursor.checked_add(46) else {
+            break;
+        };
+        if header_end > bytes.len() {
+            break;
+        }
+        let uncompressed_size = u64::from(u32::from_le_bytes([
+            bytes[cursor + 24],
+            bytes[cursor + 25],
+            bytes[cursor + 26],
+            bytes[cursor + 27],
+        ]));
+        total_uncompressed = total_uncompressed.saturating_add(uncompressed_size);
+        if total_uncompressed > max_inflated_bytes {
+            return Err(ErrorDetails::simple(
+                "zip",
+                format!(
+                    "ZIP package declared inflated size exceeds configured {max_inflated_bytes}-byte limit"
+                ),
+                "container",
+                Some(format!(
+                    "declared inflated size exceeds {max_inflated_bytes} bytes"
+                )),
+            ));
+        }
+        let name_len = u16::from_le_bytes([bytes[cursor + 28], bytes[cursor + 29]]) as usize;
+        let extra_len = u16::from_le_bytes([bytes[cursor + 30], bytes[cursor + 31]]) as usize;
+        let comment_len = u16::from_le_bytes([bytes[cursor + 32], bytes[cursor + 33]]) as usize;
+        let Some(next) = header_end
+            .checked_add(name_len)
+            .and_then(|v| v.checked_add(extra_len))
+            .and_then(|v| v.checked_add(comment_len))
+        else {
+            break;
+        };
+        cursor = next;
+    }
+    Ok(())
 }
 
 /// Detect the workbook format from raw container bytes and an optional path hint.
@@ -428,16 +576,18 @@ fn probe_zip_format(bytes: &[u8]) -> Option<&'static str> {
     let mut has_content_xml = false;
 
     for _ in 0..entry_count.min(MAX_SCAN_ENTRIES) {
-        if bytes.get(cursor..cursor + 4) != Some(&CD_SIG) {
+        if cursor.checked_add(4).and_then(|end| bytes.get(cursor..end)) != Some(&CD_SIG) {
             break;
         }
-        if cursor + 46 > bytes.len() {
+        let Some(name_start) = cursor.checked_add(46) else {
+            break;
+        };
+        if name_start > bytes.len() {
             break;
         }
         let name_len = u16::from_le_bytes([bytes[cursor + 28], bytes[cursor + 29]]) as usize;
         let extra_len = u16::from_le_bytes([bytes[cursor + 30], bytes[cursor + 31]]) as usize;
         let comment_len = u16::from_le_bytes([bytes[cursor + 32], bytes[cursor + 33]]) as usize;
-        let name_start = cursor + 46;
         let Some(name_end) = name_start.checked_add(name_len) else {
             break;
         };

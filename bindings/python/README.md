@@ -114,6 +114,15 @@ sp.save_to("template-updated.xlsm")
 Read-only formats (`.xls`, `.xlsb`, `.ods`) open with `sp.can_edit == False`
 and reject edits or saves with `rxls.RxlsError(kind="read_only")`.
 
+`open_editable()` and `open_editable_path()` accept `OpenOptions` only when
+restricting `max_inflated_bytes` or `max_sheets` below the defaults; DOM-only
+options (`max_retained_bytes`, `max_style_bytes`, `max_image_bytes`,
+`codepage`, `sheet_names`) fail closed with `RxlsError(kind="invalid_argument")`.
+`Spreadsheet.set_document_properties(...)` preserves omitted (`None`) fields,
+matching `Workbook.set_properties(...)`. Each `Spreadsheet.transaction()`
+context manager is single-use, rejects `save()`/`save_to()` while active, and
+rolls back automatically if abandoned or exited with an exception.
+
 ## Error contract
 
 All parsing, export, authoring, editing, and I/O failures raise

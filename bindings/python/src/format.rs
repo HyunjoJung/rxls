@@ -21,16 +21,18 @@ pub(crate) fn parse_py_color(obj: &Bound<'_, PyAny>) -> PyResult<rxls::Color> {
 }
 
 pub(crate) fn parse_hex_color(raw: &str) -> Result<rxls::Color, ErrorDetails> {
-    let trimmed = raw.trim().trim_start_matches('#');
-    let hex = match trimmed.len() {
-        6 => trimmed,
-        8 => &trimmed[2..],
-        _ => {
-            return Err(ErrorDetails::invalid_argument(
-                format!("invalid hex color {raw:?}; expected '#RRGGBB' or '#AARRGGBB'"),
-                "format",
-            ));
-        }
+    let trimmed = raw.trim();
+    let trimmed = trimmed.strip_prefix('#').unwrap_or(trimmed);
+    if !matches!(trimmed.len(), 6 | 8) || !trimmed.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(ErrorDetails::invalid_argument(
+            format!("invalid hex color {raw:?}; expected '#RRGGBB' or '#AARRGGBB'"),
+            "format",
+        ));
+    }
+    let hex = if trimmed.len() == 8 {
+        &trimmed[2..]
+    } else {
+        trimmed
     };
     let parsed = u32::from_str_radix(hex, 16).map_err(|_| {
         ErrorDetails::invalid_argument(format!("invalid hex color {raw:?}"), "format")
@@ -336,6 +338,15 @@ mod tests {
             parse_hex_color("#FF112233").unwrap(),
             rxls::Color::rgb(0x11, 0x22, 0x33)
         );
-        assert!(parse_hex_color("bad").is_err());
+        for bad in [
+            "bad",
+            "🔥abcd",
+            "가a나b",
+            "####FF0000",
+            "#+00001",
+            "#-00001",
+        ] {
+            assert!(parse_hex_color(bad).is_err(), "expected error for {bad:?}");
+        }
     }
 }

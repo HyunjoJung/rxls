@@ -11,11 +11,17 @@ use crate::error::{
 };
 use crate::workbook::PyWorkbook;
 
+struct TransactionSnapshot {
+    spreadsheet: rxls::Spreadsheet,
+    properties: rxls::DocProperties,
+}
+
 struct SpreadsheetInner {
     spreadsheet: rxls::Spreadsheet,
+    properties: rxls::DocProperties,
     format: String,
     source_path: Option<PathBuf>,
-    transaction_snapshot: Option<rxls::Spreadsheet>,
+    transaction_snapshot: Option<TransactionSnapshot>,
 }
 
 impl SpreadsheetInner {
@@ -40,7 +46,7 @@ fn check_save_destination(
             )));
         }
     }
-    if !overwrite && dest.exists() {
+    if !overwrite && dest.symlink_metadata().is_ok() {
         return Err(ErrorDetails::overwrite_refused(format!(
             "output path {} already exists; pass overwrite=True to replace a non-source file",
             dest.display()
@@ -64,9 +70,11 @@ impl PySpreadsheet {
         format: impl Into<String>,
         source_path: Option<PathBuf>,
     ) -> Self {
+        let properties = spreadsheet.workbook().properties.clone();
         Self {
             inner: Arc::new(Mutex::new(SpreadsheetInner {
                 spreadsheet,
+                properties,
                 format: format.into(),
                 source_path,
                 transaction_snapshot: None,
@@ -278,6 +286,7 @@ impl PySpreadsheet {
     }
 
     /// Set a formula expression and its cached scalar value on one cell.
+    #[pyo3(signature = (sheet_name, row, col, formula, cached = None))]
     fn set_formula(
         &self,
         py: Python<'_>,
@@ -285,12 +294,11 @@ impl PySpreadsheet {
         row: u32,
         col: u16,
         formula: String,
-        cached: &Bound<'_, PyAny>,
+        cached: Option<&Bound<'_, PyAny>>,
     ) -> PyResult<()> {
-        let cached_cell = if cached.is_none() {
-            rxls::Cell::Text(String::new())
-        } else {
-            py_scalar_to_cell(cached)?
+        let cached_cell = match cached {
+            Some(val) if !val.is_none() => py_scalar_to_cell(val)?,
+            _ => rxls::Cell::Text(String::new()),
         };
         self.run_edit(py, move |sp| {
             sp.set_cell_formula(&sheet_name, row, col, &formula, cached_cell)
@@ -555,6 +563,9 @@ impl PySpreadsheet {
     }
 
     /// Update workbook document properties in `docProps/core.xml` (and `docProps/app.xml`).
+    ///
+    /// Fields passed as `None` preserve their existing values, matching
+    /// `Workbook.set_properties()`.
     #[pyo3(signature = (
         *,
         title = None,
@@ -579,26 +590,51 @@ impl PySpreadsheet {
         company: Option<String>,
         created: Option<String>,
     ) -> PyResult<()> {
-        let mut props = rxls::DocProperties::new();
-        props.title = title;
-        props.subject = subject;
-        props.creator = creator;
-        props.keywords = keywords;
-        props.description = description;
-        props.last_modified_by = last_modified_by;
-        props.company = company;
-        props.created = created;
-        self.run_edit(py, move |sp| {
-            sp.set_document_properties(props)
-                .map_err(|e| ErrorDetails::from_rxls_error(&e))
+        let inner = Arc::clone(&self.inner);
+        py.detach(move || {
+            let mut guard = inner.lock().map_err(|_| ErrorDetails::internal_lock())?;
+            guard.ensure_editable()?;
+            let mut merged = guard.properties.clone();
+            if title.is_some() {
+                merged.title = title;
+            }
+            if subject.is_some() {
+                merged.subject = subject;
+            }
+            if creator.is_some() {
+                merged.creator = creator;
+            }
+            if keywords.is_some() {
+                merged.keywords = keywords;
+            }
+            if description.is_some() {
+                merged.description = description;
+            }
+            if last_modified_by.is_some() {
+                merged.last_modified_by = last_modified_by;
+            }
+            if company.is_some() {
+                merged.company = company;
+            }
+            if created.is_some() {
+                merged.created = created;
+            }
+            guard
+                .spreadsheet
+                .set_document_properties(merged.clone())
+                .map_err(|e| ErrorDetails::from_rxls_error(&e))?;
+            guard.properties = merged;
+            Ok(())
         })
+        .map_err(|e: ErrorDetails| e.into_py_err(py))
     }
 
-    /// Return a context manager that commits edits atomically or rolls back on exception.
+    /// Return a single-use context manager that commits edits atomically or rolls back on exception.
     fn transaction(&self) -> PySpreadsheetTransaction {
         PySpreadsheetTransaction {
             inner: Arc::clone(&self.inner),
             active: false,
+            consumed: false,
         }
     }
 
@@ -608,6 +644,12 @@ impl PySpreadsheet {
         let bytes = py
             .detach(move || {
                 let guard = inner.lock().map_err(|_| ErrorDetails::internal_lock())?;
+                if guard.transaction_snapshot.is_some() {
+                    return Err(ErrorDetails::invalid_argument(
+                        "cannot save while a transaction is active; commit the transaction first",
+                        "edit",
+                    ));
+                }
                 if let rxls::EditCapability::ReadOnly(reason) = guard.spreadsheet.edit_capability()
                 {
                     if matches!(
@@ -631,14 +673,20 @@ impl PySpreadsheet {
     /// Atomically persist the retained OOXML package to an explicit output path.
     ///
     /// Always refuses to overwrite the original input file opened by
-    /// `open_editable_path`. Refuses to overwrite any other existing file unless
-    /// `overwrite=True` is passed explicitly.
+    /// `open_editable_path`. Refuses to overwrite any other existing file or
+    /// symlink unless `overwrite=True` is passed explicitly.
     #[pyo3(signature = (path, *, overwrite = false))]
     fn save_to(&self, py: Python<'_>, path: &Bound<'_, PyAny>, overwrite: bool) -> PyResult<()> {
         let dest = extract_path(path)?;
         let inner = Arc::clone(&self.inner);
         py.detach(move || {
             let guard = inner.lock().map_err(|_| ErrorDetails::internal_lock())?;
+            if guard.transaction_snapshot.is_some() {
+                return Err(ErrorDetails::invalid_argument(
+                    "cannot save while a transaction is active; commit the transaction first",
+                    "edit",
+                ));
+            }
             if let rxls::EditCapability::ReadOnly(reason) = guard.spreadsheet.edit_capability() {
                 if matches!(
                     reason,
@@ -665,16 +713,39 @@ impl PySpreadsheet {
     }
 }
 
-/// Context manager implementing atomic commit/rollback over `Spreadsheet` edits.
+/// Single-use context manager implementing atomic commit/rollback over `Spreadsheet` edits.
 #[pyclass(name = "SpreadsheetTransaction", module = "rxls")]
 pub(crate) struct PySpreadsheetTransaction {
     inner: Arc<Mutex<SpreadsheetInner>>,
     active: bool,
+    consumed: bool,
+}
+
+impl Drop for PySpreadsheetTransaction {
+    fn drop(&mut self) {
+        if !self.active {
+            return;
+        }
+        self.active = false;
+        if let Ok(mut guard) = self.inner.lock() {
+            if let Some(prev) = guard.transaction_snapshot.take() {
+                guard.spreadsheet = prev.spreadsheet;
+                guard.properties = prev.properties;
+            }
+        }
+    }
 }
 
 #[pymethods]
 impl PySpreadsheetTransaction {
     fn __enter__(&mut self, py: Python<'_>) -> PyResult<PySpreadsheet> {
+        if self.consumed {
+            return Err(ErrorDetails::invalid_argument(
+                "SpreadsheetTransaction cannot be entered more than once; call sp.transaction() again",
+                "edit",
+            )
+            .into_py_err(py));
+        }
         let inner = Arc::clone(&self.inner);
         py.detach(move || {
             let mut guard = inner.lock().map_err(|_| ErrorDetails::internal_lock())?;
@@ -685,10 +756,14 @@ impl PySpreadsheetTransaction {
                     "edit",
                 ));
             }
-            guard.transaction_snapshot = Some(guard.spreadsheet.clone());
+            guard.transaction_snapshot = Some(TransactionSnapshot {
+                spreadsheet: guard.spreadsheet.clone(),
+                properties: guard.properties.clone(),
+            });
             Ok(())
         })
         .map_err(|e| e.into_py_err(py))?;
+        self.consumed = true;
         self.active = true;
         Ok(PySpreadsheet {
             inner: Arc::clone(&self.inner),
@@ -713,13 +788,15 @@ impl PySpreadsheetTransaction {
             let snapshot = guard.transaction_snapshot.take();
             if has_exception {
                 if let Some(prev) = snapshot {
-                    guard.spreadsheet = prev;
+                    guard.spreadsheet = prev.spreadsheet;
+                    guard.properties = prev.properties;
                 }
                 return Ok(());
             }
             if let Err(err) = guard.spreadsheet.save() {
                 if let Some(prev) = snapshot {
-                    guard.spreadsheet = prev;
+                    guard.spreadsheet = prev.spreadsheet;
+                    guard.properties = prev.properties;
                 }
                 return Err(ErrorDetails::from_rxls_error(&err));
             }

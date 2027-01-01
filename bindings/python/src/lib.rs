@@ -32,7 +32,10 @@ use std::io::Cursor;
 
 use pyo3::prelude::*;
 
-use crate::error::{detect_format, extract_bytes_like, extract_path, ErrorDetails};
+use crate::error::{
+    check_zip_declared_inflated_bytes, detect_format, extract_bytes_like, extract_path,
+    normalized_path, read_bounded_file, ErrorDetails,
+};
 use crate::format::PyFormat;
 use crate::options::PyOpenOptions;
 use crate::reader::{PyWorkbookReader, ReaderSource};
@@ -68,6 +71,75 @@ fn open(
     Ok(PyWorkbook::from_parts(wb, fmt, Some(retained)))
 }
 
+struct EditableOptions {
+    max_inflated_bytes: u64,
+    max_sheets: usize,
+    enforce_tighter_inflated: bool,
+    enforce_tighter_sheets: bool,
+}
+
+fn validate_editable_options(
+    options: Option<&PyOpenOptions>,
+) -> Result<EditableOptions, ErrorDetails> {
+    let defaults = rxls::OpenOptions::default();
+    let Some(opts) = options.map(PyOpenOptions::as_rust) else {
+        return Ok(EditableOptions {
+            max_inflated_bytes: defaults.inflated_bytes_limit(),
+            max_sheets: defaults.sheet_limit(),
+            enforce_tighter_inflated: false,
+            enforce_tighter_sheets: false,
+        });
+    };
+    if opts.codepage_override().is_some() {
+        return Err(ErrorDetails::invalid_argument(
+            "codepage override is not supported by open_editable; use open() for legacy BIFF5/7 reading",
+            "options",
+        ));
+    }
+    if opts.selected_sheet_names().is_some() {
+        return Err(ErrorDetails::invalid_argument(
+            "sheet_names filtering is not supported by open_editable because package-preserving edits retain the full workbook",
+            "options",
+        ));
+    }
+    if opts.retained_bytes_limit() != defaults.retained_bytes_limit() {
+        return Err(ErrorDetails::invalid_argument(
+            "max_retained_bytes is not supported by open_editable; use open() for bounded read-only DOM loading",
+            "options",
+        ));
+    }
+    if opts.style_bytes_limit() != defaults.style_bytes_limit() {
+        return Err(ErrorDetails::invalid_argument(
+            "max_style_bytes is not supported by open_editable",
+            "options",
+        ));
+    }
+    if opts.image_bytes_limit() != defaults.image_bytes_limit() {
+        return Err(ErrorDetails::invalid_argument(
+            "max_image_bytes is not supported by open_editable",
+            "options",
+        ));
+    }
+    if opts.inflated_bytes_limit() > defaults.inflated_bytes_limit() {
+        return Err(ErrorDetails::invalid_argument(
+            "open_editable cannot raise max_inflated_bytes above the default 512 MiB package limit",
+            "options",
+        ));
+    }
+    if opts.sheet_limit() > defaults.sheet_limit() {
+        return Err(ErrorDetails::invalid_argument(
+            "open_editable cannot raise max_sheets above the default 4096 limit",
+            "options",
+        ));
+    }
+    Ok(EditableOptions {
+        max_inflated_bytes: opts.inflated_bytes_limit(),
+        max_sheets: opts.sheet_limit(),
+        enforce_tighter_inflated: opts.inflated_bytes_limit() < defaults.inflated_bytes_limit(),
+        enforce_tighter_sheets: opts.sheet_limit() < defaults.sheet_limit(),
+    })
+}
+
 /// Open a spreadsheet from a filesystem path (`str` or `os.PathLike`).
 #[pyfunction]
 #[pyo3(signature = (path, *, options = None))]
@@ -78,10 +150,13 @@ fn open_path(
 ) -> PyResult<PyWorkbook> {
     let file_path = extract_path(path)?;
     let opts = options.map(|o| o.as_rust().clone());
+    let max_bytes = opts.as_ref().map_or_else(
+        || rxls::OpenOptions::default().inflated_bytes_limit(),
+        rxls::OpenOptions::inflated_bytes_limit,
+    );
     let (wb, fmt, retained) = py
         .detach(move || {
-            let bytes = std::fs::read(&file_path)
-                .map_err(|e| ErrorDetails::io_error("failed to read workbook file", &e))?;
+            let bytes = read_bounded_file(&file_path, max_bytes)?;
             let workbook = match &opts {
                 Some(o) => rxls::Workbook::open_with_options(&bytes, o),
                 None => rxls::Workbook::open(&bytes),
@@ -121,6 +196,10 @@ fn extract_text(
 }
 
 /// Open a spreadsheet for package-preserving `.xlsx`/`.xlsm` editing from bytes.
+///
+/// Only tighter `max_inflated_bytes` and `max_sheets` limits in `OpenOptions`
+/// are accepted for editable sessions; options that cannot be enforced by
+/// `Spreadsheet` fail closed with `RxlsError(kind="invalid_argument")`.
 #[pyfunction]
 #[pyo3(signature = (data, *, options = None))]
 fn open_editable(
@@ -128,27 +207,44 @@ fn open_editable(
     data: &Bound<'_, PyAny>,
     options: Option<&PyOpenOptions>,
 ) -> PyResult<PySpreadsheet> {
+    let editable_opts = validate_editable_options(options).map_err(|e| e.into_py_err(py))?;
     let bytes = extract_bytes_like(data)?;
-    let non_default_opts = options
-        .filter(|o| !o.is_default())
-        .map(|o| o.as_rust().clone());
-    if let Some(opts) = &non_default_opts {
-        if opts.selected_sheet_names().is_some() {
-            return Err(ErrorDetails::invalid_argument(
-                "sheet_names filtering is not supported for package-preserving edits",
-                "options",
-            )
-            .into_py_err(py));
-        }
-    }
     let (sp, fmt) = py
         .detach(move || {
-            if let Some(opts) = &non_default_opts {
-                let _ = rxls::Workbook::open_with_options(&bytes, opts)
-                    .map_err(|e| ErrorDetails::from_rxls_error(&e))?;
+            if editable_opts.enforce_tighter_inflated {
+                if (bytes.len() as u64) > editable_opts.max_inflated_bytes {
+                    return Err(ErrorDetails::simple(
+                        "input_too_large",
+                        format!(
+                            "input is {} bytes; configured limit is {} bytes",
+                            bytes.len(),
+                            editable_opts.max_inflated_bytes
+                        ),
+                        "input",
+                        Some(format!(
+                            "input exceeds {}-byte limit",
+                            editable_opts.max_inflated_bytes
+                        )),
+                    ));
+                }
+                check_zip_declared_inflated_bytes(&bytes, editable_opts.max_inflated_bytes)?;
             }
             let spreadsheet =
                 rxls::Spreadsheet::open(&bytes).map_err(|e| ErrorDetails::from_rxls_error(&e))?;
+            if editable_opts.enforce_tighter_sheets
+                && spreadsheet.workbook().sheets.len() > editable_opts.max_sheets
+            {
+                return Err(ErrorDetails::simple(
+                    "zip",
+                    format!(
+                        "workbook contains {} sheets; configured max_sheets limit is {}",
+                        spreadsheet.workbook().sheets.len(),
+                        editable_opts.max_sheets
+                    ),
+                    "workbook",
+                    None,
+                ));
+            }
             let fmt = detect_format(&bytes, None).to_string();
             Ok((spreadsheet, fmt))
         })
@@ -158,8 +254,9 @@ fn open_editable(
 
 /// Open a spreadsheet for package-preserving `.xlsx`/`.xlsm` editing from a file path.
 ///
-/// The original path is recorded so `Spreadsheet.save_to()` always refuses to
-/// overwrite the source input file.
+/// The canonical absolute source path is captured at open time so
+/// `Spreadsheet.save_to()` always refuses to overwrite the original input file,
+/// even if the process working directory changes later.
 #[pyfunction]
 #[pyo3(signature = (path, *, options = None))]
 fn open_editable_path(
@@ -167,34 +264,36 @@ fn open_editable_path(
     path: &Bound<'_, PyAny>,
     options: Option<&PyOpenOptions>,
 ) -> PyResult<PySpreadsheet> {
+    let editable_opts = validate_editable_options(options).map_err(|e| e.into_py_err(py))?;
     let file_path = extract_path(path)?;
-    let non_default_opts = options
-        .filter(|o| !o.is_default())
-        .map(|o| o.as_rust().clone());
-    if let Some(opts) = &non_default_opts {
-        if opts.selected_sheet_names().is_some() {
-            return Err(ErrorDetails::invalid_argument(
-                "sheet_names filtering is not supported for package-preserving edits",
-                "options",
-            )
-            .into_py_err(py));
-        }
-    }
-    let (sp, fmt, src) = py
+    let (sp, fmt, canonical_src) = py
         .detach(move || {
-            let bytes = std::fs::read(&file_path)
-                .map_err(|e| ErrorDetails::io_error("failed to read workbook file", &e))?;
-            if let Some(opts) = &non_default_opts {
-                let _ = rxls::Workbook::open_with_options(&bytes, opts)
-                    .map_err(|e| ErrorDetails::from_rxls_error(&e))?;
+            let bytes = read_bounded_file(&file_path, editable_opts.max_inflated_bytes)?;
+            let canonical_src = normalized_path(&file_path);
+            if editable_opts.enforce_tighter_inflated {
+                check_zip_declared_inflated_bytes(&bytes, editable_opts.max_inflated_bytes)?;
             }
             let spreadsheet =
                 rxls::Spreadsheet::open(&bytes).map_err(|e| ErrorDetails::from_rxls_error(&e))?;
-            let fmt = detect_format(&bytes, Some(&file_path)).to_string();
-            Ok((spreadsheet, fmt, file_path))
+            if editable_opts.enforce_tighter_sheets
+                && spreadsheet.workbook().sheets.len() > editable_opts.max_sheets
+            {
+                return Err(ErrorDetails::simple(
+                    "zip",
+                    format!(
+                        "workbook contains {} sheets; configured max_sheets limit is {}",
+                        spreadsheet.workbook().sheets.len(),
+                        editable_opts.max_sheets
+                    ),
+                    "workbook",
+                    None,
+                ));
+            }
+            let fmt = detect_format(&bytes, Some(&canonical_src)).to_string();
+            Ok((spreadsheet, fmt, canonical_src))
         })
         .map_err(|e: ErrorDetails| e.into_py_err(py))?;
-    Ok(PySpreadsheet::from_parts(sp, fmt, Some(src)))
+    Ok(PySpreadsheet::from_parts(sp, fmt, Some(canonical_src)))
 }
 
 /// Create a new empty `Workbook` for `.xlsx` authoring.

@@ -26,6 +26,7 @@ pyo3 = { version = "0.30.1", features = ["abi3-py39"] }
 rxls = { version = "0.3.1", path = "../..", default-features = false, features = ["full"] }
 
 [lints.rust]
+unsafe_code = "forbid"
 missing_docs = "deny"
 rust_2018_idioms = { level = "warn", priority = -1 }
 
