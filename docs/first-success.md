@@ -66,6 +66,25 @@ WASM/runtime and Vite commands before using `npm --prefix viewer run dev`. Start
 with a focused UI reproduction or existing Node/browser test; check whether another person owns
 the issue before editing its files.
 
+## Python: inspect and edit from a built wheel
+
+The separately versioned Python bindings (`bindings/python`, PyPI package
+`rxls-py`, import module `rxls`) target Python 3.9+ (`abi3-py39`) and build with
+Rust 1.88+ and `maturin`:
+
+```sh
+python3 -m venv target/py-smoke
+target/py-smoke/bin/python -m pip install maturin
+target/py-smoke/bin/maturin build --manifest-path bindings/python/Cargo.toml --release --locked --out target/wheels
+target/py-smoke/bin/python -m pip install target/wheels/rxls_py-*.whl
+target/py-smoke/bin/python -c 'import rxls; wb = rxls.open_path("target/first-success.xlsx"); print(wb.format, wb.sheet_names(), wb.sheet("Data").cell(1, 0).value)'
+```
+
+Expected stdout prints `xlsx ['Data'] 84.0`. See the
+[Python bindings guide](../bindings/python/README.md) for `OpenOptions`,
+`WorkbookReader` streaming, styled `.xlsx` authoring, and lossless `.xlsx`/`.xlsm`
+editing with `Spreadsheet.transaction()`.
+
 ## MCP: open a local session
 
 The source-only MCP adapter requires Rust 1.88, independently of the core:

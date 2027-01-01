@@ -6,6 +6,19 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Added
+
+- Python bindings (`bindings/python`, PyPI package `rxls-py`, `import rxls`):
+  added a standalone PyO3 + maturin (`abi3-py39`, Python 3.9+) binding crate
+  exposing five-format reading (`.xls` including CP949, `.xlsx`, `.xlsm`,
+  `.xlsb`, `.ods`), `OpenOptions` budgets, lazy `WorkbookReader` streaming,
+  bounded CSV/HTML/Markdown export (including `sheet_name` and A1 `cell_range`),
+  styled `.xlsx` authoring, and lossless `.xlsx`/`.xlsm` editing with atomic
+  `Spreadsheet.transaction()` rollbacks, source-overwrite guards, GIL release,
+  structured `RxlsError` exceptions, PEP 561 `.pyi` stubs, native Rust parity
+  tests, and dedicated CI/Trusted Publishing workflows (#245). The core `rxls`
+  crate and CLI remain unchanged and free of Python/PyO3 dependencies.
+
 ## [0.3.1] - 2027-01-01
 
 This patch release covers the native Rust library and CLI, adding CLI worksheet

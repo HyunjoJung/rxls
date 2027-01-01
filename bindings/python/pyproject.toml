@@ -1,0 +1,53 @@
+[build-system]
+requires = ["maturin>=1.8,<2.0"]
+build-backend = "maturin"
+
+[project]
+name = "rxls-py"
+version = "0.1.0"
+description = "Native Rust spreadsheet toolkit for Python: read .xls/.xlsx/.xlsb/.ods, author .xlsx, and preserve-edit .xlsx/.xlsm without Excel or JVM."
+readme = "README.md"
+license = "MIT"
+license-files = ["LICENSE", "THIRD_PARTY_NOTICES.txt"]
+requires-python = ">=3.9"
+authors = [{ name = "Hyunjo Jung", email = "j96263732@gmail.com" }]
+keywords = [
+  "excel",
+  "ods",
+  "rust",
+  "spreadsheet",
+  "xls",
+  "xlsb",
+  "xlsm",
+  "xlsx",
+]
+classifiers = [
+  "Development Status :: 4 - Beta",
+  "Intended Audience :: Developers",
+  "Operating System :: MacOS",
+  "Operating System :: Microsoft :: Windows",
+  "Operating System :: POSIX :: Linux",
+  "Programming Language :: Python :: 3",
+  "Programming Language :: Python :: 3.9",
+  "Programming Language :: Python :: 3.10",
+  "Programming Language :: Python :: 3.11",
+  "Programming Language :: Python :: 3.12",
+  "Programming Language :: Python :: 3.13",
+  "Programming Language :: Python :: Implementation :: CPython",
+  "Programming Language :: Rust",
+  "Topic :: Office/Business :: Financial :: Spreadsheet",
+  "Typing :: Typed",
+]
+
+[project.urls]
+Homepage = "https://hyunjojung.github.io/rxls/"
+Repository = "https://github.com/HyunjoJung/rxls"
+Documentation = "https://github.com/HyunjoJung/rxls/tree/main/bindings/python"
+Issues = "https://github.com/HyunjoJung/rxls/issues"
+Changelog = "https://github.com/HyunjoJung/rxls/blob/main/CHANGELOG.md"
+
+[tool.maturin]
+python-source = "python"
+module-name = "rxls._rxls"
+features = ["extension-module"]
+strip = true

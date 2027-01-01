@@ -1,0 +1,235 @@
+name: Python bindings
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - ".github/workflows/python-binding.yml"
+      - "bindings/python/**"
+      - "src/**"
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - "scripts/render_supply_chain.py"
+      - "tests/fixtures/**"
+      - "bindings/wasm/tests/fixtures/macro-enabled.xlsm.b64"
+      - "LICENSE"
+  pull_request:
+    paths:
+      - ".github/workflows/python-binding.yml"
+      - "bindings/python/**"
+      - "src/**"
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - "scripts/render_supply_chain.py"
+      - "tests/fixtures/**"
+      - "bindings/wasm/tests/fixtures/macro-enabled.xlsm.b64"
+      - "LICENSE"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: python-binding-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  MATURIN_VERSION: "1.17.3"
+  ZIGLANG_VERSION: "0.17.1"
+  PYTEST_VERSION: "9.2.0"
+  PYTHON_MSRV: "1.88.0"
+  RUSTFLAGS: "-D warnings"
+
+jobs:
+  source-check:
+    name: Source, MSRV 1.88, notices, deny, and core isolation
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+      - name: Verify exact source revision
+        shell: bash
+        env:
+          EXPECTED_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+        run: test "$(git rev-parse HEAD)" = "$EXPECTED_SHA"
+      - uses: dtolnay/rust-toolchain@fa04a1451ff1842e2626ccb99004d0195b455a88 # master (2026-07-15)
+        with:
+          toolchain: ${{ env.PYTHON_MSRV }}
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: bindings/python -> target
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.11"
+      - name: Audit Python binding advisories, licenses, and sources
+        uses: EmbarkStudios/cargo-deny-action@bb119f768ea239e765aeaef5769558d4f21213aa # v2.1.5
+        with:
+          rust-version: "1.88.0"
+          manifest-path: ./bindings/python/Cargo.toml
+          command: check
+          arguments: --locked --all-features --config bindings/python/deny.toml
+      - name: Verify third-party notices and core crate isolation
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 scripts/render_supply_chain.py notice --profile python --check bindings/python/THIRD_PARTY_NOTICES.txt
+          python3 scripts/check_release_identity.py --allow-unreleased
+          python3 scripts/check_workflow_policy.py
+          python3 -c 'import pathlib, tomllib; lock = tomllib.loads(pathlib.Path("Cargo.lock").read_text(encoding="utf-8")); assert not any(p["name"].startswith("pyo3") for p in lock["package"]), "pyo3 leaked into root Cargo.lock"'
+          cargo package --list --locked | grep -v '^bindings/python/' >/dev/null
+          if cargo package --list --locked | grep -q '^bindings/python/'; then
+            echo "bindings/python must not be packaged in the core crate" >&2
+            exit 1
+          fi
+      - name: Format, Clippy, and Rust unit tests (MSRV 1.88.0)
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo fmt --manifest-path bindings/python/Cargo.toml -- --check
+          cargo clippy --manifest-path bindings/python/Cargo.toml --all-targets --locked -- -D warnings
+          cargo test --manifest-path bindings/python/Cargo.toml --locked
+          cargo doc --manifest-path bindings/python/Cargo.toml --no-deps --locked
+
+  wheels:
+    name: Wheel & clean-venv parity (${{ matrix.label }})
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - label: linux-x86_64
+            runner: ubuntu-24.04
+            target: x86_64-unknown-linux-gnu
+            cross: false
+          - label: linux-aarch64
+            runner: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-gnu
+            cross: false
+          - label: macos-arm64
+            runner: macos-15
+            target: aarch64-apple-darwin
+            cross: false
+          - label: macos-x86_64
+            runner: macos-15
+            target: x86_64-apple-darwin
+            cross: true
+          - label: windows-x86_64
+            runner: windows-2022
+            target: x86_64-pc-windows-msvc
+            cross: false
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+      - name: Verify exact source revision
+        shell: bash
+        env:
+          EXPECTED_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+        run: test "$(git rev-parse HEAD)" = "$EXPECTED_SHA"
+      - uses: dtolnay/rust-toolchain@fa04a1451ff1842e2626ccb99004d0195b455a88 # master (2026-07-15)
+        with:
+          toolchain: ${{ env.PYTHON_MSRV }}
+          targets: ${{ matrix.target }}
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: bindings/python -> target
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.11"
+      - name: Install pinned maturin build tool
+        shell: bash
+        run: |
+          set -euo pipefail
+          python -m venv "$RUNNER_TEMP/build-venv"
+          if [[ "$RUNNER_OS" == "Windows" ]]; then
+            "$RUNNER_TEMP/build-venv/Scripts/python" -m pip install --no-cache-dir "maturin==$MATURIN_VERSION"
+          elif [[ "$RUNNER_OS" == "Linux" ]]; then
+            "$RUNNER_TEMP/build-venv/bin/python" -m pip install --no-cache-dir "maturin==$MATURIN_VERSION" "ziglang==$ZIGLANG_VERSION"
+          else
+            "$RUNNER_TEMP/build-venv/bin/python" -m pip install --no-cache-dir "maturin==$MATURIN_VERSION"
+          fi
+      - name: Build abi3-py39 wheel and native parity oracle
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ "$RUNNER_OS" == "Windows" ]]; then
+            MATURIN="$RUNNER_TEMP/build-venv/Scripts/maturin.exe"
+          else
+            MATURIN="$RUNNER_TEMP/build-venv/bin/maturin"
+          fi
+          EXTRA_ARGS=()
+          if [[ "$RUNNER_OS" == "Linux" ]]; then
+            export PATH="$RUNNER_TEMP/build-venv/bin:$PATH"
+            EXTRA_ARGS=(--zig --compatibility manylinux_2_28 --auditwheel check)
+          fi
+          "$MATURIN" build \
+            --manifest-path bindings/python/Cargo.toml \
+            --release \
+            --locked \
+            --target "${{ matrix.target }}" \
+            ${EXTRA_ARGS[@]+"${EXTRA_ARGS[@]}"} \
+            --out target/wheels
+          ls -la target/wheels
+          WHEEL_PATH="$(ls target/wheels/rxls_py-*.whl | head -n 1)"
+          WHEEL_NAME="$(basename "$WHEEL_PATH")"
+          if [[ "$RUNNER_OS" == "Linux" ]]; then
+            case "$WHEEL_NAME" in
+              *manylinux_2_28_*) ;;
+              *)
+                echo "expected manylinux_2_28 wheel tag, got $WHEEL_NAME" >&2
+                exit 1
+                ;;
+            esac
+          fi
+          if [[ "${{ matrix.cross }}" == "false" ]]; then
+            cargo build \
+              --manifest-path bindings/python/Cargo.toml \
+              --example native_parity \
+              --locked
+          fi
+      - name: Verify installed wheel in clean venv without Rust toolchain
+        if: matrix.cross == false
+        shell: bash
+        run: |
+          set -euo pipefail
+          # Strip cargo/rustc from PATH so wheel smoke + parity prove zero runtime Rust dependency.
+          CLEAN_PATH=""
+          IFS=':' read -ra PARTS <<< "$PATH"
+          for part in "${PARTS[@]}"; do
+            if [[ "$part" == *".cargo"* || "$part" == *".rustup"* || -x "$part/cargo" || -x "$part/cargo.exe" || -x "$part/rustc" || -x "$part/rustc.exe" ]]; then
+              continue
+            fi
+            CLEAN_PATH="${CLEAN_PATH:+$CLEAN_PATH:}$part"
+          done
+          export PATH="$CLEAN_PATH"
+          if command -v cargo >/dev/null 2>&1; then
+            echo "cargo should not be on PATH during clean-venv wheel verification" >&2
+            exit 1
+          fi
+
+          python -m venv "$RUNNER_TEMP/test-venv"
+          if [[ "$RUNNER_OS" == "Windows" ]]; then
+            VENV_PY="$RUNNER_TEMP/test-venv/Scripts/python.exe"
+            ORACLE="$(cygpath -w "$(pwd)/bindings/python/target/debug/examples/native_parity.exe")"
+          else
+            VENV_PY="$RUNNER_TEMP/test-venv/bin/python"
+            ORACLE="$(pwd)/bindings/python/target/debug/examples/native_parity"
+          fi
+
+          WHEEL="$(ls target/wheels/rxls_py-*.whl | head -n 1)"
+          "$VENV_PY" -m pip install --no-cache-dir "$WHEEL" "pytest==$PYTEST_VERSION"
+          RXLS_NATIVE_PARITY_BIN="$ORACLE" "$VENV_PY" -m pytest -v bindings/python/tests
+      - name: Upload built wheel
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: rxls-py-wheel-${{ matrix.label }}-${{ github.run_attempt }}
+          path: target/wheels/rxls_py-*.whl
+          if-no-files-found: error
+          retention-days: 14
