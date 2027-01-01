@@ -34,6 +34,7 @@ use std::io::Cursor;
 use std::path::PathBuf;
 
 use napi::bindgen_prelude::*;
+use napi::{JsExternal, ScopedTask};
 use napi_derive::napi;
 
 use crate::error::{
@@ -43,9 +44,53 @@ use crate::error::{
 use crate::options::{
     build_open_options, validate_editable_options, EditableOptions, RawOpenOptions,
 };
-use crate::reader::{NativeWorkbookReader, ReaderSource};
-use crate::spreadsheet::NativeSpreadsheet;
-use crate::workbook::{js_format_to_rust, JsFormatSpec, NativeWorkbook};
+use crate::reader::ReaderSource;
+pub use crate::reader::{
+    reader_date1904, reader_inflated_bytes_used, reader_read_worksheet_cells_async,
+    reader_read_worksheet_cells_sync, reader_remaining_inflated_bytes, reader_sheet_metadata,
+    reader_sheet_names, JsSheetMetadata, ReadWorksheetCellsTask, ReaderHandle,
+};
+pub use crate::spreadsheet::{
+    spreadsheet_add_sheet, spreadsheet_append_row, spreadsheet_begin_transaction,
+    spreadsheet_can_edit, spreadsheet_clear_cell, spreadsheet_clear_freeze_panes,
+    spreadsheet_clear_range, spreadsheet_commit_transaction_async,
+    spreadsheet_commit_transaction_sync, spreadsheet_delete_sheet, spreadsheet_edit_capability,
+    spreadsheet_edited_parts, spreadsheet_format, spreadsheet_merge_cells,
+    spreadsheet_read_only_reason, spreadsheet_rename_sheet, spreadsheet_rollback_transaction,
+    spreadsheet_save_async, spreadsheet_save_sync, spreadsheet_save_to_async,
+    spreadsheet_save_to_sync, spreadsheet_set_active_sheet, spreadsheet_set_cell,
+    spreadsheet_set_cell_range, spreadsheet_set_column_hidden, spreadsheet_set_column_width,
+    spreadsheet_set_defined_name, spreadsheet_set_document_properties, spreadsheet_set_formula,
+    spreadsheet_set_formula_cached_values, spreadsheet_set_freeze_panes,
+    spreadsheet_set_row_height, spreadsheet_set_row_hidden, spreadsheet_set_sheet_visibility,
+    spreadsheet_unmerge_cells, spreadsheet_workbook, JsFormulaCachedUpdate, SpreadsheetCommitTask,
+    SpreadsheetHandle, SpreadsheetSaveTask, SpreadsheetSaveToTask,
+};
+use crate::workbook::js_format_to_rust;
+pub use crate::workbook::{
+    workbook_add_sheet, workbook_date1904, workbook_define_local_name, workbook_define_name,
+    workbook_defined_names, workbook_evaluate_cell, workbook_format, workbook_local_defined_names,
+    workbook_properties, workbook_report_json_async, workbook_report_json_sync,
+    workbook_resolve_sheet_index, workbook_save_xlsx_async, workbook_save_xlsx_sync,
+    workbook_set_active_sheet, workbook_set_properties, workbook_sheet_cell_at,
+    workbook_sheet_cells_at, workbook_sheet_count, workbook_sheet_dimensions_at,
+    workbook_sheet_freeze_panes, workbook_sheet_hide, workbook_sheet_hide_very,
+    workbook_sheet_hyperlinks_at, workbook_sheet_merge, workbook_sheet_merge_range,
+    workbook_sheet_merged_ranges_at, workbook_sheet_name_at, workbook_sheet_names,
+    workbook_sheet_set_autofilter, workbook_sheet_set_autofit, workbook_sheet_set_column_width,
+    workbook_sheet_set_row_height, workbook_sheet_set_tab_color, workbook_sheet_text_async,
+    workbook_sheet_text_sync, workbook_sheet_type_at, workbook_sheet_visible_at,
+    workbook_sheet_write, workbook_sheet_write_formula, workbook_sheet_write_rich_text,
+    workbook_sheet_write_url, workbook_text_async, workbook_text_sync, workbook_to_csv_async,
+    workbook_to_csv_sync, workbook_to_html_async, workbook_to_html_sync,
+    workbook_to_markdown_async, workbook_to_markdown_sync, workbook_to_xlsx_async,
+    workbook_to_xlsx_checked_async, workbook_to_xlsx_checked_sync, workbook_to_xlsx_sync,
+    workbook_truncated, JsCellData, JsCellInput, JsCsvOptions, JsDefinedName, JsDocProperties,
+    JsFormatSpec, JsFormulaEvaluation, JsHyperlink, JsLocalDefinedName, JsMarkupOptions,
+    JsMergedRange, JsRichTextRun, JsSheetSelector, SheetTextTask, WorkbookCsvTask, WorkbookHandle,
+    WorkbookMarkupTask, WorkbookReportTask, WorkbookSaveXlsxTask, WorkbookTextTask,
+    WorkbookToXlsxTask,
+};
 
 /// Raw open options object transferred from JavaScript.
 #[allow(unsafe_code)]
@@ -214,9 +259,9 @@ pub struct OpenBytesTask {
     options: Option<rxls::OpenOptions>,
 }
 
-impl Task for OpenBytesTask {
+impl<'task> ScopedTask<'task> for OpenBytesTask {
     type Output = (rxls::Workbook, String, Vec<u8>);
-    type JsValue = NativeWorkbook;
+    type JsValue = JsExternal<'task>;
 
     fn compute(&mut self) -> Result<Self::Output> {
         let bytes = std::mem::take(&mut self.bytes);
@@ -224,9 +269,9 @@ impl Task for OpenBytesTask {
         open_bytes_impl(bytes, opts).map_err(ErrorDetails::into_napi_err)
     }
 
-    fn resolve(&mut self, _env: Env, output: Self::Output) -> Result<Self::JsValue> {
+    fn resolve(&mut self, env: &'task Env, output: Self::Output) -> Result<Self::JsValue> {
         let (wb, fmt, bytes) = output;
-        Ok(NativeWorkbook::from_parts(wb, fmt, Some(bytes)))
+        External::new(WorkbookHandle::from_parts(wb, fmt, Some(bytes))).into_js_external(env)
     }
 }
 
@@ -237,9 +282,9 @@ pub struct OpenPathTask {
     max_file_bytes: u64,
 }
 
-impl Task for OpenPathTask {
+impl<'task> ScopedTask<'task> for OpenPathTask {
     type Output = (rxls::Workbook, String, Vec<u8>);
-    type JsValue = NativeWorkbook;
+    type JsValue = JsExternal<'task>;
 
     fn compute(&mut self) -> Result<Self::Output> {
         let path = std::mem::take(&mut self.path);
@@ -247,9 +292,9 @@ impl Task for OpenPathTask {
         open_path_impl(path, opts, self.max_file_bytes).map_err(ErrorDetails::into_napi_err)
     }
 
-    fn resolve(&mut self, _env: Env, output: Self::Output) -> Result<Self::JsValue> {
+    fn resolve(&mut self, env: &'task Env, output: Self::Output) -> Result<Self::JsValue> {
         let (wb, fmt, bytes) = output;
-        Ok(NativeWorkbook::from_parts(wb, fmt, Some(bytes)))
+        External::new(WorkbookHandle::from_parts(wb, fmt, Some(bytes))).into_js_external(env)
     }
 }
 
@@ -280,18 +325,18 @@ pub struct OpenEditableBytesTask {
     editable_opts: EditableOptions,
 }
 
-impl Task for OpenEditableBytesTask {
+impl<'task> ScopedTask<'task> for OpenEditableBytesTask {
     type Output = (rxls::Spreadsheet, String);
-    type JsValue = NativeSpreadsheet;
+    type JsValue = JsExternal<'task>;
 
     fn compute(&mut self) -> Result<Self::Output> {
         let bytes = std::mem::take(&mut self.bytes);
         open_editable_bytes_impl(bytes, self.editable_opts).map_err(ErrorDetails::into_napi_err)
     }
 
-    fn resolve(&mut self, _env: Env, output: Self::Output) -> Result<Self::JsValue> {
+    fn resolve(&mut self, env: &'task Env, output: Self::Output) -> Result<Self::JsValue> {
         let (sp, fmt) = output;
-        Ok(NativeSpreadsheet::from_parts(sp, fmt, None))
+        External::new(SpreadsheetHandle::from_parts(sp, fmt, None)).into_js_external(env)
     }
 }
 
@@ -301,9 +346,9 @@ pub struct OpenEditablePathTask {
     editable_opts: EditableOptions,
 }
 
-impl Task for OpenEditablePathTask {
+impl<'task> ScopedTask<'task> for OpenEditablePathTask {
     type Output = (rxls::Spreadsheet, String, PathBuf);
-    type JsValue = NativeSpreadsheet;
+    type JsValue = JsExternal<'task>;
 
     fn compute(&mut self) -> Result<Self::Output> {
         let path = std::mem::take(&mut self.path);
@@ -315,9 +360,10 @@ impl Task for OpenEditablePathTask {
         .map_err(ErrorDetails::into_napi_err)
     }
 
-    fn resolve(&mut self, _env: Env, output: Self::Output) -> Result<Self::JsValue> {
+    fn resolve(&mut self, env: &'task Env, output: Self::Output) -> Result<Self::JsValue> {
         let (sp, fmt, canonical_src) = output;
-        Ok(NativeSpreadsheet::from_parts(sp, fmt, Some(canonical_src)))
+        External::new(SpreadsheetHandle::from_parts(sp, fmt, Some(canonical_src)))
+            .into_js_external(env)
     }
 }
 
@@ -327,9 +373,9 @@ pub struct OpenReaderBytesTask {
     options: rxls::OpenOptions,
 }
 
-impl Task for OpenReaderBytesTask {
-    type Output = NativeWorkbookReader;
-    type JsValue = NativeWorkbookReader;
+impl<'task> ScopedTask<'task> for OpenReaderBytesTask {
+    type Output = ReaderHandle;
+    type JsValue = JsExternal<'task>;
 
     fn compute(&mut self) -> Result<Self::Output> {
         let bytes = std::mem::take(&mut self.bytes);
@@ -338,11 +384,11 @@ impl Task for OpenReaderBytesTask {
             &self.options,
         )
         .map_err(|e| ErrorDetails::from_rxls_error(&e).into_napi_err())?;
-        Ok(NativeWorkbookReader::new(reader))
+        Ok(ReaderHandle::new(reader))
     }
 
-    fn resolve(&mut self, _env: Env, output: Self::Output) -> Result<Self::JsValue> {
-        Ok(output)
+    fn resolve(&mut self, env: &'task Env, output: Self::Output) -> Result<Self::JsValue> {
+        External::new(output).into_js_external(env)
     }
 }
 
@@ -352,20 +398,20 @@ pub struct OpenReaderPathTask {
     options: rxls::OpenOptions,
 }
 
-impl Task for OpenReaderPathTask {
-    type Output = NativeWorkbookReader;
-    type JsValue = NativeWorkbookReader;
+impl<'task> ScopedTask<'task> for OpenReaderPathTask {
+    type Output = ReaderHandle;
+    type JsValue = JsExternal<'task>;
 
     fn compute(&mut self) -> Result<Self::Output> {
         let file = open_regular_file(&self.path, None).map_err(ErrorDetails::into_napi_err)?;
         let reader =
             rxls::WorkbookReader::open_with_options(ReaderSource::File(file), &self.options)
                 .map_err(|e| ErrorDetails::from_rxls_error(&e).into_napi_err())?;
-        Ok(NativeWorkbookReader::new(reader))
+        Ok(ReaderHandle::new(reader))
     }
 
-    fn resolve(&mut self, _env: Env, output: Self::Output) -> Result<Self::JsValue> {
-        Ok(output)
+    fn resolve(&mut self, env: &'task Env, output: Self::Output) -> Result<Self::JsValue> {
+        External::new(output).into_js_external(env)
     }
 }
 
@@ -418,8 +464,12 @@ pub fn excel_serial_to_datetime(serial: f64, date1904: bool) -> Option<Vec<f64>>
 /// Create a new empty workbook for `.xlsx` authoring.
 #[allow(unsafe_code)]
 #[napi]
-pub fn create_workbook_native() -> NativeWorkbook {
-    NativeWorkbook::from_parts(rxls::Workbook::new(), "xlsx", None)
+pub fn create_workbook_native() -> External<WorkbookHandle> {
+    External::new(WorkbookHandle::from_parts(
+        rxls::Workbook::new(),
+        "xlsx",
+        None,
+    ))
 }
 
 /// Open a workbook asynchronously from a `Uint8Array` / `Buffer`.
@@ -439,13 +489,20 @@ pub fn open_async(
 /// Open a workbook synchronously from a `Uint8Array` / `Buffer` (capped at 32 MiB).
 #[allow(unsafe_code)]
 #[napi]
-pub fn open_sync(data: Uint8Array, options: Option<JsOpenOptions>) -> Result<NativeWorkbook> {
+pub fn open_sync(
+    data: Uint8Array,
+    options: Option<JsOpenOptions>,
+) -> Result<External<WorkbookHandle>> {
     let slice = data.as_ref();
     check_sync_input_budget(slice.len() as u64, "open()").map_err(ErrorDetails::into_napi_err)?;
     let opts = build_open_options(options.map(Into::into)).map_err(ErrorDetails::into_napi_err)?;
     let (wb, fmt, retained) =
         open_bytes_impl(slice.to_vec(), opts).map_err(ErrorDetails::into_napi_err)?;
-    Ok(NativeWorkbook::from_parts(wb, fmt, Some(retained)))
+    Ok(External::new(WorkbookHandle::from_parts(
+        wb,
+        fmt,
+        Some(retained),
+    )))
 }
 
 /// Open a workbook asynchronously from a filesystem path.
@@ -470,7 +527,10 @@ pub fn open_path_async(
 /// Open a workbook synchronously from a filesystem path (capped at 32 MiB).
 #[allow(unsafe_code)]
 #[napi]
-pub fn open_path_sync(path: String, options: Option<JsOpenOptions>) -> Result<NativeWorkbook> {
+pub fn open_path_sync(
+    path: String,
+    options: Option<JsOpenOptions>,
+) -> Result<External<WorkbookHandle>> {
     let opts = build_open_options(options.map(Into::into)).map_err(ErrorDetails::into_napi_err)?;
     let configured_limit = opts.as_ref().map_or_else(
         || rxls::OpenOptions::default().inflated_bytes_limit(),
@@ -492,7 +552,11 @@ pub fn open_path_sync(path: String, options: Option<JsOpenOptions>) -> Result<Na
     let max_file_bytes = configured_limit.min(DEFAULT_SYNC_MAX_INPUT_BYTES);
     let (wb, fmt, retained) =
         open_path_impl(file_path, opts, max_file_bytes).map_err(ErrorDetails::into_napi_err)?;
-    Ok(NativeWorkbook::from_parts(wb, fmt, Some(retained)))
+    Ok(External::new(WorkbookHandle::from_parts(
+        wb,
+        fmt,
+        Some(retained),
+    )))
 }
 
 /// Extract plain text asynchronously from a `Uint8Array` / `Buffer`.
@@ -541,7 +605,7 @@ pub fn open_editable_async(
 pub fn open_editable_sync(
     data: Uint8Array,
     options: Option<JsOpenOptions>,
-) -> Result<NativeSpreadsheet> {
+) -> Result<External<SpreadsheetHandle>> {
     let editable_opts =
         validate_editable_options(options.map(Into::into)).map_err(ErrorDetails::into_napi_err)?;
     let slice = data.as_ref();
@@ -549,7 +613,7 @@ pub fn open_editable_sync(
         .map_err(ErrorDetails::into_napi_err)?;
     let (sp, fmt) = open_editable_bytes_impl(slice.to_vec(), editable_opts)
         .map_err(ErrorDetails::into_napi_err)?;
-    Ok(NativeSpreadsheet::from_parts(sp, fmt, None))
+    Ok(External::new(SpreadsheetHandle::from_parts(sp, fmt, None)))
 }
 
 /// Open an editable spreadsheet asynchronously from a filesystem path.
@@ -573,7 +637,7 @@ pub fn open_editable_path_async(
 pub fn open_editable_path_sync(
     path: String,
     options: Option<JsOpenOptions>,
-) -> Result<NativeSpreadsheet> {
+) -> Result<External<SpreadsheetHandle>> {
     let editable_opts =
         validate_editable_options(options.map(Into::into)).map_err(ErrorDetails::into_napi_err)?;
     let file_path = PathBuf::from(path);
@@ -595,7 +659,11 @@ pub fn open_editable_path_sync(
     let (sp, fmt, canonical_src) =
         open_editable_path_impl(file_path, editable_opts, max_file_bytes)
             .map_err(ErrorDetails::into_napi_err)?;
-    Ok(NativeSpreadsheet::from_parts(sp, fmt, Some(canonical_src)))
+    Ok(External::new(SpreadsheetHandle::from_parts(
+        sp,
+        fmt,
+        Some(canonical_src),
+    )))
 }
 
 /// Open a lazy streaming `WorkbookReader` asynchronously from a `Uint8Array` / `Buffer`.
@@ -620,7 +688,7 @@ pub fn open_reader_async(
 pub fn open_reader_sync(
     data: Uint8Array,
     options: Option<JsOpenOptions>,
-) -> Result<NativeWorkbookReader> {
+) -> Result<External<ReaderHandle>> {
     let slice = data.as_ref();
     check_sync_input_budget(slice.len() as u64, "openReader()")
         .map_err(ErrorDetails::into_napi_err)?;
@@ -632,7 +700,7 @@ pub fn open_reader_sync(
         &opts,
     )
     .map_err(|e| ErrorDetails::from_rxls_error(&e).into_napi_err())?;
-    Ok(NativeWorkbookReader::new(reader))
+    Ok(External::new(ReaderHandle::new(reader)))
 }
 
 /// Open a lazy streaming `WorkbookReader` asynchronously from a filesystem path.
@@ -657,7 +725,7 @@ pub fn open_reader_path_async(
 pub fn open_reader_path_sync(
     path: String,
     options: Option<JsOpenOptions>,
-) -> Result<NativeWorkbookReader> {
+) -> Result<External<ReaderHandle>> {
     let opts = build_open_options(options.map(Into::into))
         .map_err(ErrorDetails::into_napi_err)?
         .unwrap_or_default();
@@ -665,5 +733,5 @@ pub fn open_reader_path_sync(
         .map_err(ErrorDetails::into_napi_err)?;
     let reader = rxls::WorkbookReader::open_with_options(ReaderSource::File(file), &opts)
         .map_err(|e| ErrorDetails::from_rxls_error(&e).into_napi_err())?;
-    Ok(NativeWorkbookReader::new(reader))
+    Ok(External::new(ReaderHandle::new(reader)))
 }

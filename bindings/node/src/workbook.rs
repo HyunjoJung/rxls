@@ -462,14 +462,12 @@ pub(crate) struct WorkbookInner {
     pub(crate) source_bytes: Option<Vec<u8>>,
 }
 
-/// Native workbook handle wrapped by the JS `Workbook` class.
-#[allow(unsafe_code)]
-#[napi]
-pub struct NativeWorkbook {
+/// Opaque native handle for a workbook stored inside a JS `External`.
+pub struct WorkbookHandle {
     inner: Arc<Mutex<WorkbookInner>>,
 }
 
-impl NativeWorkbook {
+impl WorkbookHandle {
     pub(crate) fn from_parts(
         workbook: rxls::Workbook,
         format: impl Into<String>,
@@ -718,722 +716,844 @@ fn parse_csv_params(
     Ok((selector, opts.range, csv_opts))
 }
 
+/// Detected source format (`"xls"`, `"xlsx"`, `"xlsm"`, `"xlsb"`, or `"ods"`).
 #[allow(unsafe_code)]
 #[napi]
-impl NativeWorkbook {
-    /// Detected source format (`"xls"`, `"xlsx"`, `"xlsm"`, `"xlsb"`, or `"ods"`).
-    #[napi(getter)]
-    pub fn format(&self) -> Result<String> {
-        let guard = self
-            .inner
-            .lock()
-            .map_err(|_| ErrorDetails::internal_lock().into_napi_err())?;
-        Ok(guard.format.clone())
-    }
+pub fn workbook_format(handle: &External<WorkbookHandle>) -> Result<String> {
+    let guard = handle
+        .inner
+        .lock()
+        .map_err(|_| ErrorDetails::internal_lock().into_napi_err())?;
+    Ok(guard.format.clone())
+}
 
-    /// True when parsing stopped early due to the retained-text memory budget.
-    #[napi(getter)]
-    pub fn truncated(&self) -> Result<bool> {
-        let guard = self
-            .inner
-            .lock()
-            .map_err(|_| ErrorDetails::internal_lock().into_napi_err())?;
-        Ok(guard.workbook.text_truncated)
-    }
+/// True when parsing stopped early due to the retained-text memory budget.
+#[allow(unsafe_code)]
+#[napi]
+pub fn workbook_truncated(handle: &External<WorkbookHandle>) -> Result<bool> {
+    let guard = handle
+        .inner
+        .lock()
+        .map_err(|_| ErrorDetails::internal_lock().into_napi_err())?;
+    Ok(guard.workbook.text_truncated)
+}
 
-    /// True when the workbook uses the 1904 date epoch.
-    #[napi(getter)]
-    pub fn date1904(&self) -> Result<bool> {
-        let guard = self
-            .inner
-            .lock()
-            .map_err(|_| ErrorDetails::internal_lock().into_napi_err())?;
-        Ok(guard.workbook.date1904)
-    }
+/// True when the workbook uses the 1904 date epoch.
+#[allow(unsafe_code)]
+#[napi]
+pub fn workbook_date1904(handle: &External<WorkbookHandle>) -> Result<bool> {
+    let guard = handle
+        .inner
+        .lock()
+        .map_err(|_| ErrorDetails::internal_lock().into_napi_err())?;
+    Ok(guard.workbook.date1904)
+}
 
-    /// Return all sheet names in workbook order.
-    #[napi]
-    pub fn sheet_names(&self) -> Result<Vec<String>> {
-        let guard = self
-            .inner
-            .lock()
-            .map_err(|_| ErrorDetails::internal_lock().into_napi_err())?;
-        Ok(guard
-            .workbook
-            .sheets
-            .iter()
-            .map(|s| s.name.clone())
-            .collect())
-    }
+/// Return all sheet names in workbook order.
+#[allow(unsafe_code)]
+#[napi]
+pub fn workbook_sheet_names(handle: &External<WorkbookHandle>) -> Result<Vec<String>> {
+    let guard = handle
+        .inner
+        .lock()
+        .map_err(|_| ErrorDetails::internal_lock().into_napi_err())?;
+    Ok(guard
+        .workbook
+        .sheets
+        .iter()
+        .map(|s| s.name.clone())
+        .collect())
+}
 
-    /// Return the total number of sheets.
-    #[napi]
-    pub fn sheet_count(&self) -> Result<u32> {
-        let guard = self
-            .inner
-            .lock()
-            .map_err(|_| ErrorDetails::internal_lock().into_napi_err())?;
-        Ok(guard.workbook.sheets.len() as u32)
-    }
+/// Return the total number of sheets.
+#[allow(unsafe_code)]
+#[napi]
+pub fn workbook_sheet_count(handle: &External<WorkbookHandle>) -> Result<u32> {
+    let guard = handle
+        .inner
+        .lock()
+        .map_err(|_| ErrorDetails::internal_lock().into_napi_err())?;
+    Ok(guard.workbook.sheets.len() as u32)
+}
 
-    /// Resolve a sheet selector to its 0-based sheet index.
-    #[napi]
-    pub fn resolve_sheet_index(&self, selector: JsSheetSelector) -> Result<u32> {
-        let parsed = parse_selector(Some(&selector)).map_err(ErrorDetails::into_napi_err)?;
-        let guard = self
-            .inner
-            .lock()
-            .map_err(|_| ErrorDetails::internal_lock().into_napi_err())?;
-        let idx =
-            resolve_sheet_index(&guard.workbook, &parsed).map_err(ErrorDetails::into_napi_err)?;
-        Ok(idx as u32)
-    }
+/// Resolve a sheet selector to its 0-based sheet index.
+#[allow(unsafe_code)]
+#[napi]
+pub fn workbook_resolve_sheet_index(
+    handle: &External<WorkbookHandle>,
+    selector: JsSheetSelector,
+) -> Result<u32> {
+    let parsed = parse_selector(Some(&selector)).map_err(ErrorDetails::into_napi_err)?;
+    let guard = handle
+        .inner
+        .lock()
+        .map_err(|_| ErrorDetails::internal_lock().into_napi_err())?;
+    let idx = resolve_sheet_index(&guard.workbook, &parsed).map_err(ErrorDetails::into_napi_err)?;
+    Ok(idx as u32)
+}
 
-    /// Async plain text extraction on the libuv threadpool.
-    #[napi]
-    pub fn text_async(&self) -> AsyncTask<WorkbookTextTask> {
-        AsyncTask::new(WorkbookTextTask {
-            inner: Arc::clone(&self.inner),
+/// Async plain text extraction on the libuv threadpool.
+#[allow(unsafe_code)]
+#[napi]
+pub fn workbook_text_async(handle: &External<WorkbookHandle>) -> AsyncTask<WorkbookTextTask> {
+    AsyncTask::new(WorkbookTextTask {
+        inner: Arc::clone(&handle.inner),
+    })
+}
+
+/// Synchronous plain text extraction.
+#[allow(unsafe_code)]
+#[napi]
+pub fn workbook_text_sync(handle: &External<WorkbookHandle>) -> Result<String> {
+    let guard = handle
+        .inner
+        .lock()
+        .map_err(|_| ErrorDetails::internal_lock().into_napi_err())?;
+    Ok(guard.workbook.text())
+}
+
+/// Async diagnose JSON report on the libuv threadpool.
+#[allow(unsafe_code)]
+#[napi]
+pub fn workbook_report_json_async(
+    handle: &External<WorkbookHandle>,
+) -> AsyncTask<WorkbookReportTask> {
+    AsyncTask::new(WorkbookReportTask {
+        inner: Arc::clone(&handle.inner),
+    })
+}
+
+/// Synchronous diagnose JSON report.
+#[allow(unsafe_code)]
+#[napi]
+pub fn workbook_report_json_sync(handle: &External<WorkbookHandle>) -> Result<String> {
+    let guard = handle
+        .inner
+        .lock()
+        .map_err(|_| ErrorDetails::internal_lock().into_napi_err())?;
+    let report = match guard.source_bytes.as_deref() {
+        Some(bytes) => rxls::WorkbookReport::from_workbook_with_package(
+            guard.format.as_str(),
+            &guard.workbook,
+            bytes,
+        ),
+        None => rxls::WorkbookReport::from_workbook(guard.format.as_str(), &guard.workbook),
+    };
+    Ok(report.to_json())
+}
+
+/// Return workbook document properties.
+#[allow(unsafe_code)]
+#[napi]
+pub fn workbook_properties(handle: &External<WorkbookHandle>) -> Result<JsDocProperties> {
+    let guard = handle
+        .inner
+        .lock()
+        .map_err(|_| ErrorDetails::internal_lock().into_napi_err())?;
+    let p = &guard.workbook.properties;
+    Ok(JsDocProperties {
+        title: p.title.clone(),
+        subject: p.subject.clone(),
+        creator: p.creator.clone(),
+        keywords: p.keywords.clone(),
+        description: p.description.clone(),
+        last_modified_by: p.last_modified_by.clone(),
+        company: p.company.clone(),
+        created: p.created.clone(),
+    })
+}
+
+/// Set document properties (preserving omitted fields).
+#[allow(unsafe_code)]
+#[napi]
+pub fn workbook_set_properties(
+    handle: &External<WorkbookHandle>,
+    patch: JsDocProperties,
+) -> Result<()> {
+    let mut guard = handle
+        .inner
+        .lock()
+        .map_err(|_| ErrorDetails::internal_lock().into_napi_err())?;
+    let props = &mut guard.workbook.properties;
+    if patch.title.is_some() {
+        props.title = patch.title;
+    }
+    if patch.subject.is_some() {
+        props.subject = patch.subject;
+    }
+    if patch.creator.is_some() {
+        props.creator = patch.creator;
+    }
+    if patch.keywords.is_some() {
+        props.keywords = patch.keywords;
+    }
+    if patch.description.is_some() {
+        props.description = patch.description;
+    }
+    if patch.last_modified_by.is_some() {
+        props.last_modified_by = patch.last_modified_by;
+    }
+    if patch.company.is_some() {
+        props.company = patch.company;
+    }
+    if patch.created.is_some() {
+        props.created = patch.created;
+    }
+    guard.source_bytes = None;
+    Ok(())
+}
+
+/// Return workbook-global defined names.
+#[allow(unsafe_code)]
+#[napi]
+pub fn workbook_defined_names(handle: &External<WorkbookHandle>) -> Result<Vec<JsDefinedName>> {
+    let guard = handle
+        .inner
+        .lock()
+        .map_err(|_| ErrorDetails::internal_lock().into_napi_err())?;
+    Ok(guard
+        .workbook
+        .defined_names
+        .iter()
+        .map(|(name, refers_to)| JsDefinedName {
+            name: name.clone(),
+            refers_to: refers_to.clone(),
         })
-    }
+        .collect())
+}
 
-    /// Synchronous plain text extraction.
-    #[napi]
-    pub fn text_sync(&self) -> Result<String> {
-        let guard = self
-            .inner
-            .lock()
-            .map_err(|_| ErrorDetails::internal_lock().into_napi_err())?;
-        Ok(guard.workbook.text())
-    }
-
-    /// Async diagnose JSON report on the libuv threadpool.
-    #[napi]
-    pub fn report_json_async(&self) -> AsyncTask<WorkbookReportTask> {
-        AsyncTask::new(WorkbookReportTask {
-            inner: Arc::clone(&self.inner),
+/// Return worksheet-scoped defined names.
+#[allow(unsafe_code)]
+#[napi]
+pub fn workbook_local_defined_names(
+    handle: &External<WorkbookHandle>,
+) -> Result<Vec<JsLocalDefinedName>> {
+    let guard = handle
+        .inner
+        .lock()
+        .map_err(|_| ErrorDetails::internal_lock().into_napi_err())?;
+    Ok(guard
+        .workbook
+        .local_defined_names
+        .iter()
+        .map(|item| JsLocalDefinedName {
+            sheet: item.sheet.clone(),
+            name: item.name.clone(),
+            refers_to: item.refers_to.clone(),
         })
-    }
+        .collect())
+}
 
-    /// Synchronous diagnose JSON report.
-    #[napi]
-    pub fn report_json_sync(&self) -> Result<String> {
-        let guard = self
-            .inner
-            .lock()
-            .map_err(|_| ErrorDetails::internal_lock().into_napi_err())?;
-        let report = match guard.source_bytes.as_deref() {
-            Some(bytes) => rxls::WorkbookReport::from_workbook_with_package(
-                guard.format.as_str(),
-                &guard.workbook,
-                bytes,
-            ),
-            None => rxls::WorkbookReport::from_workbook(guard.format.as_str(), &guard.workbook),
-        };
-        Ok(report.to_json())
-    }
-
-    /// Return workbook document properties.
-    #[napi]
-    pub fn properties(&self) -> Result<JsDocProperties> {
-        let guard = self
-            .inner
-            .lock()
-            .map_err(|_| ErrorDetails::internal_lock().into_napi_err())?;
-        let p = &guard.workbook.properties;
-        Ok(JsDocProperties {
-            title: p.title.clone(),
-            subject: p.subject.clone(),
-            creator: p.creator.clone(),
-            keywords: p.keywords.clone(),
-            description: p.description.clone(),
-            last_modified_by: p.last_modified_by.clone(),
-            company: p.company.clone(),
-            created: p.created.clone(),
-        })
-    }
-
-    /// Set document properties (preserving omitted fields).
-    #[napi]
-    pub fn set_properties(&self, patch: JsDocProperties) -> Result<()> {
-        let mut guard = self
-            .inner
-            .lock()
-            .map_err(|_| ErrorDetails::internal_lock().into_napi_err())?;
-        let props = &mut guard.workbook.properties;
-        if patch.title.is_some() {
-            props.title = patch.title;
-        }
-        if patch.subject.is_some() {
-            props.subject = patch.subject;
-        }
-        if patch.creator.is_some() {
-            props.creator = patch.creator;
-        }
-        if patch.keywords.is_some() {
-            props.keywords = patch.keywords;
-        }
-        if patch.description.is_some() {
-            props.description = patch.description;
-        }
-        if patch.last_modified_by.is_some() {
-            props.last_modified_by = patch.last_modified_by;
-        }
-        if patch.company.is_some() {
-            props.company = patch.company;
-        }
-        if patch.created.is_some() {
-            props.created = patch.created;
-        }
-        guard.source_bytes = None;
-        Ok(())
-    }
-
-    /// Return workbook-global defined names.
-    #[napi]
-    pub fn defined_names(&self) -> Result<Vec<JsDefinedName>> {
-        let guard = self
-            .inner
-            .lock()
-            .map_err(|_| ErrorDetails::internal_lock().into_napi_err())?;
-        Ok(guard
-            .workbook
-            .defined_names
-            .iter()
-            .map(|(name, refers_to)| JsDefinedName {
-                name: name.clone(),
-                refers_to: refers_to.clone(),
-            })
-            .collect())
-    }
-
-    /// Return worksheet-scoped defined names.
-    #[napi]
-    pub fn local_defined_names(&self) -> Result<Vec<JsLocalDefinedName>> {
-        let guard = self
-            .inner
-            .lock()
-            .map_err(|_| ErrorDetails::internal_lock().into_napi_err())?;
-        Ok(guard
-            .workbook
-            .local_defined_names
-            .iter()
-            .map(|item| JsLocalDefinedName {
-                sheet: item.sheet.clone(),
-                name: item.name.clone(),
-                refers_to: item.refers_to.clone(),
-            })
-            .collect())
-    }
-
-    /// Evaluate a single cell with the deterministic formula evaluator.
-    #[napi]
-    pub fn evaluate_cell(
-        &self,
-        sheet_name: String,
-        row: u32,
-        col: u32,
-    ) -> Result<JsFormulaEvaluation> {
-        let col = parse_col(col, "cell").map_err(ErrorDetails::into_napi_err)?;
-        let guard = self
-            .inner
-            .lock()
-            .map_err(|_| ErrorDetails::internal_lock().into_napi_err())?;
-        let eval = guard.workbook.evaluate_cell(&sheet_name, row, col);
-        Ok(match eval {
-            rxls::FormulaEvaluation::Computed(cell) => {
-                let d = cell_to_js_data(row, col, &cell, String::new(), guard.workbook.date1904);
-                JsFormulaEvaluation {
-                    status: "computed".to_string(),
-                    kind: d.kind,
-                    value_str: d.value_str,
-                    value_num: d.value_num,
-                    value_bool: d.value_bool,
-                    reason: None,
-                }
+/// Evaluate a single cell with the deterministic formula evaluator.
+#[allow(unsafe_code)]
+#[napi]
+pub fn workbook_evaluate_cell(
+    handle: &External<WorkbookHandle>,
+    sheet_name: String,
+    row: u32,
+    col: u32,
+) -> Result<JsFormulaEvaluation> {
+    let col = parse_col(col, "cell").map_err(ErrorDetails::into_napi_err)?;
+    let guard = handle
+        .inner
+        .lock()
+        .map_err(|_| ErrorDetails::internal_lock().into_napi_err())?;
+    let eval = guard.workbook.evaluate_cell(&sheet_name, row, col);
+    Ok(match eval {
+        rxls::FormulaEvaluation::Computed(cell) => {
+            let d = cell_to_js_data(row, col, &cell, String::new(), guard.workbook.date1904);
+            JsFormulaEvaluation {
+                status: "computed".to_string(),
+                kind: d.kind,
+                value_str: d.value_str,
+                value_num: d.value_num,
+                value_bool: d.value_bool,
+                reason: None,
             }
-            rxls::FormulaEvaluation::Fallback { cached, reason } => {
-                let d = cell_to_js_data(row, col, &cached, String::new(), guard.workbook.date1904);
-                JsFormulaEvaluation {
-                    status: "fallback".to_string(),
-                    kind: d.kind,
-                    value_str: d.value_str,
-                    value_num: d.value_num,
-                    value_bool: d.value_bool,
-                    reason: Some(reason.code().to_string()),
-                }
-            }
-            _ => JsFormulaEvaluation {
+        }
+        rxls::FormulaEvaluation::Fallback { cached, reason } => {
+            let d = cell_to_js_data(row, col, &cached, String::new(), guard.workbook.date1904);
+            JsFormulaEvaluation {
                 status: "fallback".to_string(),
-                kind: "empty".to_string(),
-                value_str: None,
-                value_num: None,
-                value_bool: None,
-                reason: Some("unknown".to_string()),
-            },
-        })
-    }
-
-    /// Async CSV export on the libuv threadpool.
-    #[napi]
-    pub fn to_csv_async(
-        &self,
-        options: Option<JsCsvOptions>,
-    ) -> Result<AsyncTask<WorkbookCsvTask>> {
-        let (selector, range, csv_opts) =
-            parse_csv_params(options).map_err(ErrorDetails::into_napi_err)?;
-        Ok(AsyncTask::new(WorkbookCsvTask {
-            inner: Arc::clone(&self.inner),
-            selector,
-            range,
-            options: csv_opts,
-        }))
-    }
-
-    /// Synchronous CSV export.
-    #[napi]
-    pub fn to_csv_sync(&self, options: Option<JsCsvOptions>) -> Result<String> {
-        let (selector, range, csv_opts) =
-            parse_csv_params(options).map_err(ErrorDetails::into_napi_err)?;
-        let guard = self
-            .inner
-            .lock()
-            .map_err(|_| ErrorDetails::internal_lock().into_napi_err())?;
-        let ws =
-            resolve_worksheet(&guard.workbook, &selector).map_err(ErrorDetails::into_napi_err)?;
-        export_sheet_csv(ws, range.as_deref(), csv_opts).map_err(ErrorDetails::into_napi_err)
-    }
-
-    /// Async HTML export on the libuv threadpool.
-    #[napi]
-    pub fn to_html_async(
-        &self,
-        options: Option<JsMarkupOptions>,
-    ) -> Result<AsyncTask<WorkbookMarkupTask>> {
-        let opts = options.unwrap_or_default();
-        let selector =
-            parse_selector(opts.selector.as_ref()).map_err(ErrorDetails::into_napi_err)?;
-        let max_output_bytes =
-            parse_max_output_bytes(opts.max_output_bytes).map_err(ErrorDetails::into_napi_err)?;
-        Ok(AsyncTask::new(WorkbookMarkupTask {
-            inner: Arc::clone(&self.inner),
-            selector,
-            max_output_bytes,
-            is_html: true,
-        }))
-    }
-
-    /// Synchronous HTML export.
-    #[napi]
-    pub fn to_html_sync(&self, options: Option<JsMarkupOptions>) -> Result<String> {
-        let opts = options.unwrap_or_default();
-        let selector =
-            parse_selector(opts.selector.as_ref()).map_err(ErrorDetails::into_napi_err)?;
-        let max_output_bytes =
-            parse_max_output_bytes(opts.max_output_bytes).map_err(ErrorDetails::into_napi_err)?;
-        let guard = self
-            .inner
-            .lock()
-            .map_err(|_| ErrorDetails::internal_lock().into_napi_err())?;
-        let ws =
-            resolve_worksheet(&guard.workbook, &selector).map_err(ErrorDetails::into_napi_err)?;
-        export_sheet_html(ws, max_output_bytes).map_err(ErrorDetails::into_napi_err)
-    }
-
-    /// Async Markdown export on the libuv threadpool.
-    #[napi]
-    pub fn to_markdown_async(
-        &self,
-        options: Option<JsMarkupOptions>,
-    ) -> Result<AsyncTask<WorkbookMarkupTask>> {
-        let opts = options.unwrap_or_default();
-        let selector =
-            parse_selector(opts.selector.as_ref()).map_err(ErrorDetails::into_napi_err)?;
-        let max_output_bytes =
-            parse_max_output_bytes(opts.max_output_bytes).map_err(ErrorDetails::into_napi_err)?;
-        Ok(AsyncTask::new(WorkbookMarkupTask {
-            inner: Arc::clone(&self.inner),
-            selector,
-            max_output_bytes,
-            is_html: false,
-        }))
-    }
-
-    /// Synchronous Markdown export.
-    #[napi]
-    pub fn to_markdown_sync(&self, options: Option<JsMarkupOptions>) -> Result<String> {
-        let opts = options.unwrap_or_default();
-        let selector =
-            parse_selector(opts.selector.as_ref()).map_err(ErrorDetails::into_napi_err)?;
-        let max_output_bytes =
-            parse_max_output_bytes(opts.max_output_bytes).map_err(ErrorDetails::into_napi_err)?;
-        let guard = self
-            .inner
-            .lock()
-            .map_err(|_| ErrorDetails::internal_lock().into_napi_err())?;
-        let ws =
-            resolve_worksheet(&guard.workbook, &selector).map_err(ErrorDetails::into_napi_err)?;
-        export_sheet_markdown(ws, max_output_bytes).map_err(ErrorDetails::into_napi_err)
-    }
-
-    /// Append a new worksheet and return its 0-based index.
-    #[napi]
-    pub fn add_sheet(&self, name: String) -> Result<u32> {
-        let mut guard = self
-            .inner
-            .lock()
-            .map_err(|_| ErrorDetails::internal_lock().into_napi_err())?;
-        guard.workbook.add_sheet(&name);
-        guard.source_bytes = None;
-        Ok(guard.workbook.sheets.len().saturating_sub(1) as u32)
-    }
-
-    /// Add a workbook-global defined name.
-    #[napi]
-    pub fn define_name(&self, name: String, refers_to: String) -> Result<()> {
-        let mut guard = self
-            .inner
-            .lock()
-            .map_err(|_| ErrorDetails::internal_lock().into_napi_err())?;
-        guard.workbook.define_name(&name, &refers_to);
-        guard.source_bytes = None;
-        Ok(())
-    }
-
-    /// Add a worksheet-scoped defined name.
-    #[napi]
-    pub fn define_local_name(&self, sheet: String, name: String, refers_to: String) -> Result<()> {
-        let mut guard = self
-            .inner
-            .lock()
-            .map_err(|_| ErrorDetails::internal_lock().into_napi_err())?;
-        guard.workbook.define_local_name(&sheet, &name, &refers_to);
-        guard.source_bytes = None;
-        Ok(())
-    }
-
-    /// Set the 0-based active sheet index.
-    #[napi]
-    pub fn set_active_sheet(&self, index: u32) -> Result<()> {
-        let mut guard = self
-            .inner
-            .lock()
-            .map_err(|_| ErrorDetails::internal_lock().into_napi_err())?;
-        guard.workbook.set_active_sheet(index as usize);
-        guard.source_bytes = None;
-        Ok(())
-    }
-
-    /// Async `.xlsx` serialization (unchecked best-effort path).
-    #[napi]
-    pub fn to_xlsx_async(&self) -> AsyncTask<WorkbookToXlsxTask> {
-        AsyncTask::new(WorkbookToXlsxTask {
-            inner: Arc::clone(&self.inner),
-            checked: false,
-        })
-    }
-
-    /// Synchronous `.xlsx` serialization (unchecked best-effort path).
-    #[napi]
-    pub fn to_xlsx_sync(&self) -> Result<Buffer> {
-        let guard = self
-            .inner
-            .lock()
-            .map_err(|_| ErrorDetails::internal_lock().into_napi_err())?;
-        Ok(Buffer::from(guard.workbook.to_xlsx()))
-    }
-
-    /// Async checked `.xlsx` serialization on the libuv threadpool.
-    #[napi]
-    pub fn to_xlsx_checked_async(&self) -> AsyncTask<WorkbookToXlsxTask> {
-        AsyncTask::new(WorkbookToXlsxTask {
-            inner: Arc::clone(&self.inner),
-            checked: true,
-        })
-    }
-
-    /// Synchronous checked `.xlsx` serialization.
-    #[napi]
-    pub fn to_xlsx_checked_sync(&self) -> Result<Buffer> {
-        let guard = self
-            .inner
-            .lock()
-            .map_err(|_| ErrorDetails::internal_lock().into_napi_err())?;
-        let bytes = guard
-            .workbook
-            .to_xlsx_checked()
-            .map_err(|e| ErrorDetails::from_write_error(&e).into_napi_err())?;
-        Ok(Buffer::from(bytes))
-    }
-
-    /// Async atomic `.xlsx` save on the libuv threadpool.
-    #[napi]
-    pub fn save_xlsx_async(
-        &self,
-        path: String,
-        checked: bool,
-        overwrite: bool,
-    ) -> AsyncTask<WorkbookSaveXlsxTask> {
-        AsyncTask::new(WorkbookSaveXlsxTask {
-            inner: Arc::clone(&self.inner),
-            dest: normalized_path(std::path::Path::new(&path)),
-            checked,
-            overwrite,
-        })
-    }
-
-    /// Synchronous atomic `.xlsx` save.
-    #[napi]
-    pub fn save_xlsx_sync(&self, path: String, checked: bool, overwrite: bool) -> Result<()> {
-        let dest = PathBuf::from(path);
-        if !overwrite && dest.symlink_metadata().is_ok() {
-            return Err(ErrorDetails::overwrite_refused(format!(
-                "output path {} already exists; pass {{ overwrite: true }} to replace it",
-                dest.display()
-            ))
-            .into_napi_err());
-        }
-        let bytes = {
-            let guard = self
-                .inner
-                .lock()
-                .map_err(|_| ErrorDetails::internal_lock().into_napi_err())?;
-            if checked {
-                guard
-                    .workbook
-                    .to_xlsx_checked()
-                    .map_err(|e| ErrorDetails::from_write_error(&e).into_napi_err())?
-            } else {
-                guard.workbook.to_xlsx()
+                kind: d.kind,
+                value_str: d.value_str,
+                value_num: d.value_num,
+                value_bool: d.value_bool,
+                reason: Some(reason.code().to_string()),
             }
-        };
-        atomic_write_file(&dest, &bytes).map_err(ErrorDetails::into_napi_err)
+        }
+        _ => JsFormulaEvaluation {
+            status: "fallback".to_string(),
+            kind: "empty".to_string(),
+            value_str: None,
+            value_num: None,
+            value_bool: None,
+            reason: Some("unknown".to_string()),
+        },
+    })
+}
+
+/// Async CSV export on the libuv threadpool.
+#[allow(unsafe_code)]
+#[napi]
+pub fn workbook_to_csv_async(
+    handle: &External<WorkbookHandle>,
+    options: Option<JsCsvOptions>,
+) -> Result<AsyncTask<WorkbookCsvTask>> {
+    let (selector, range, csv_opts) =
+        parse_csv_params(options).map_err(ErrorDetails::into_napi_err)?;
+    Ok(AsyncTask::new(WorkbookCsvTask {
+        inner: Arc::clone(&handle.inner),
+        selector,
+        range,
+        options: csv_opts,
+    }))
+}
+
+/// Synchronous CSV export.
+#[allow(unsafe_code)]
+#[napi]
+pub fn workbook_to_csv_sync(
+    handle: &External<WorkbookHandle>,
+    options: Option<JsCsvOptions>,
+) -> Result<String> {
+    let (selector, range, csv_opts) =
+        parse_csv_params(options).map_err(ErrorDetails::into_napi_err)?;
+    let guard = handle
+        .inner
+        .lock()
+        .map_err(|_| ErrorDetails::internal_lock().into_napi_err())?;
+    let ws = resolve_worksheet(&guard.workbook, &selector).map_err(ErrorDetails::into_napi_err)?;
+    export_sheet_csv(ws, range.as_deref(), csv_opts).map_err(ErrorDetails::into_napi_err)
+}
+
+/// Async HTML export on the libuv threadpool.
+#[allow(unsafe_code)]
+#[napi]
+pub fn workbook_to_html_async(
+    handle: &External<WorkbookHandle>,
+    options: Option<JsMarkupOptions>,
+) -> Result<AsyncTask<WorkbookMarkupTask>> {
+    let opts = options.unwrap_or_default();
+    let selector = parse_selector(opts.selector.as_ref()).map_err(ErrorDetails::into_napi_err)?;
+    let max_output_bytes =
+        parse_max_output_bytes(opts.max_output_bytes).map_err(ErrorDetails::into_napi_err)?;
+    Ok(AsyncTask::new(WorkbookMarkupTask {
+        inner: Arc::clone(&handle.inner),
+        selector,
+        max_output_bytes,
+        is_html: true,
+    }))
+}
+
+/// Synchronous HTML export.
+#[allow(unsafe_code)]
+#[napi]
+pub fn workbook_to_html_sync(
+    handle: &External<WorkbookHandle>,
+    options: Option<JsMarkupOptions>,
+) -> Result<String> {
+    let opts = options.unwrap_or_default();
+    let selector = parse_selector(opts.selector.as_ref()).map_err(ErrorDetails::into_napi_err)?;
+    let max_output_bytes =
+        parse_max_output_bytes(opts.max_output_bytes).map_err(ErrorDetails::into_napi_err)?;
+    let guard = handle
+        .inner
+        .lock()
+        .map_err(|_| ErrorDetails::internal_lock().into_napi_err())?;
+    let ws = resolve_worksheet(&guard.workbook, &selector).map_err(ErrorDetails::into_napi_err)?;
+    export_sheet_html(ws, max_output_bytes).map_err(ErrorDetails::into_napi_err)
+}
+
+/// Async Markdown export on the libuv threadpool.
+#[allow(unsafe_code)]
+#[napi]
+pub fn workbook_to_markdown_async(
+    handle: &External<WorkbookHandle>,
+    options: Option<JsMarkupOptions>,
+) -> Result<AsyncTask<WorkbookMarkupTask>> {
+    let opts = options.unwrap_or_default();
+    let selector = parse_selector(opts.selector.as_ref()).map_err(ErrorDetails::into_napi_err)?;
+    let max_output_bytes =
+        parse_max_output_bytes(opts.max_output_bytes).map_err(ErrorDetails::into_napi_err)?;
+    Ok(AsyncTask::new(WorkbookMarkupTask {
+        inner: Arc::clone(&handle.inner),
+        selector,
+        max_output_bytes,
+        is_html: false,
+    }))
+}
+
+/// Synchronous Markdown export.
+#[allow(unsafe_code)]
+#[napi]
+pub fn workbook_to_markdown_sync(
+    handle: &External<WorkbookHandle>,
+    options: Option<JsMarkupOptions>,
+) -> Result<String> {
+    let opts = options.unwrap_or_default();
+    let selector = parse_selector(opts.selector.as_ref()).map_err(ErrorDetails::into_napi_err)?;
+    let max_output_bytes =
+        parse_max_output_bytes(opts.max_output_bytes).map_err(ErrorDetails::into_napi_err)?;
+    let guard = handle
+        .inner
+        .lock()
+        .map_err(|_| ErrorDetails::internal_lock().into_napi_err())?;
+    let ws = resolve_worksheet(&guard.workbook, &selector).map_err(ErrorDetails::into_napi_err)?;
+    export_sheet_markdown(ws, max_output_bytes).map_err(ErrorDetails::into_napi_err)
+}
+
+/// Append a new worksheet and return its 0-based index.
+#[allow(unsafe_code)]
+#[napi]
+pub fn workbook_add_sheet(handle: &External<WorkbookHandle>, name: String) -> Result<u32> {
+    let mut guard = handle
+        .inner
+        .lock()
+        .map_err(|_| ErrorDetails::internal_lock().into_napi_err())?;
+    guard.workbook.add_sheet(&name);
+    guard.source_bytes = None;
+    Ok(guard.workbook.sheets.len().saturating_sub(1) as u32)
+}
+
+/// Add a workbook-global defined name.
+#[allow(unsafe_code)]
+#[napi]
+pub fn workbook_define_name(
+    handle: &External<WorkbookHandle>,
+    name: String,
+    refers_to: String,
+) -> Result<()> {
+    let mut guard = handle
+        .inner
+        .lock()
+        .map_err(|_| ErrorDetails::internal_lock().into_napi_err())?;
+    guard.workbook.define_name(&name, &refers_to);
+    guard.source_bytes = None;
+    Ok(())
+}
+
+/// Add a worksheet-scoped defined name.
+#[allow(unsafe_code)]
+#[napi]
+pub fn workbook_define_local_name(
+    handle: &External<WorkbookHandle>,
+    sheet: String,
+    name: String,
+    refers_to: String,
+) -> Result<()> {
+    let mut guard = handle
+        .inner
+        .lock()
+        .map_err(|_| ErrorDetails::internal_lock().into_napi_err())?;
+    guard.workbook.define_local_name(&sheet, &name, &refers_to);
+    guard.source_bytes = None;
+    Ok(())
+}
+
+/// Set the 0-based active sheet index.
+#[allow(unsafe_code)]
+#[napi]
+pub fn workbook_set_active_sheet(handle: &External<WorkbookHandle>, index: u32) -> Result<()> {
+    let mut guard = handle
+        .inner
+        .lock()
+        .map_err(|_| ErrorDetails::internal_lock().into_napi_err())?;
+    guard.workbook.set_active_sheet(index as usize);
+    guard.source_bytes = None;
+    Ok(())
+}
+
+/// Async `.xlsx` serialization (unchecked best-effort path).
+#[allow(unsafe_code)]
+#[napi]
+pub fn workbook_to_xlsx_async(handle: &External<WorkbookHandle>) -> AsyncTask<WorkbookToXlsxTask> {
+    AsyncTask::new(WorkbookToXlsxTask {
+        inner: Arc::clone(&handle.inner),
+        checked: false,
+    })
+}
+
+/// Synchronous `.xlsx` serialization (unchecked best-effort path).
+#[allow(unsafe_code)]
+#[napi]
+pub fn workbook_to_xlsx_sync(handle: &External<WorkbookHandle>) -> Result<Buffer> {
+    let guard = handle
+        .inner
+        .lock()
+        .map_err(|_| ErrorDetails::internal_lock().into_napi_err())?;
+    Ok(Buffer::from(guard.workbook.to_xlsx()))
+}
+
+/// Async checked `.xlsx` serialization on the libuv threadpool.
+#[allow(unsafe_code)]
+#[napi]
+pub fn workbook_to_xlsx_checked_async(
+    handle: &External<WorkbookHandle>,
+) -> AsyncTask<WorkbookToXlsxTask> {
+    AsyncTask::new(WorkbookToXlsxTask {
+        inner: Arc::clone(&handle.inner),
+        checked: true,
+    })
+}
+
+/// Synchronous checked `.xlsx` serialization.
+#[allow(unsafe_code)]
+#[napi]
+pub fn workbook_to_xlsx_checked_sync(handle: &External<WorkbookHandle>) -> Result<Buffer> {
+    let guard = handle
+        .inner
+        .lock()
+        .map_err(|_| ErrorDetails::internal_lock().into_napi_err())?;
+    let bytes = guard
+        .workbook
+        .to_xlsx_checked()
+        .map_err(|e| ErrorDetails::from_write_error(&e).into_napi_err())?;
+    Ok(Buffer::from(bytes))
+}
+
+/// Async atomic `.xlsx` save on the libuv threadpool.
+#[allow(unsafe_code)]
+#[napi]
+pub fn workbook_save_xlsx_async(
+    handle: &External<WorkbookHandle>,
+    path: String,
+    checked: bool,
+    overwrite: bool,
+) -> AsyncTask<WorkbookSaveXlsxTask> {
+    AsyncTask::new(WorkbookSaveXlsxTask {
+        inner: Arc::clone(&handle.inner),
+        dest: normalized_path(std::path::Path::new(&path)),
+        checked,
+        overwrite,
+    })
+}
+
+/// Synchronous atomic `.xlsx` save.
+#[allow(unsafe_code)]
+#[napi]
+pub fn workbook_save_xlsx_sync(
+    handle: &External<WorkbookHandle>,
+    path: String,
+    checked: bool,
+    overwrite: bool,
+) -> Result<()> {
+    let dest = PathBuf::from(path);
+    if !overwrite && dest.symlink_metadata().is_ok() {
+        return Err(ErrorDetails::overwrite_refused(format!(
+            "output path {} already exists; pass {{ overwrite: true }} to replace it",
+            dest.display()
+        ))
+        .into_napi_err());
     }
-
-    // ---------- Sheet-scoped operations addressed by index ----------
-
-    /// Return the name of the sheet at `index`.
-    #[napi]
-    pub fn sheet_name_at(&self, index: u32) -> Result<String> {
-        let guard = self
+    let bytes = {
+        let guard = handle
             .inner
             .lock()
             .map_err(|_| ErrorDetails::internal_lock().into_napi_err())?;
-        let sheet = guard.workbook.sheets.get(index as usize).ok_or_else(|| {
-            ErrorDetails::simple(
-                "sheet_out_of_range",
-                format!("sheet index {index} out of range"),
-                "sheet_index",
-                None,
-            )
-            .into_napi_err()
-        })?;
-        Ok(sheet.name.clone())
-    }
+        if checked {
+            guard
+                .workbook
+                .to_xlsx_checked()
+                .map_err(|e| ErrorDetails::from_write_error(&e).into_napi_err())?
+        } else {
+            guard.workbook.to_xlsx()
+        }
+    };
+    atomic_write_file(&dest, &bytes).map_err(ErrorDetails::into_napi_err)
+}
 
-    /// Return the sheet type string (`"worksheet"`, `"chart"`, `"dialog"`, `"macro"`, `"vba"`).
-    #[napi]
-    pub fn sheet_type_at(&self, index: u32) -> Result<String> {
-        let guard = self
-            .inner
-            .lock()
-            .map_err(|_| ErrorDetails::internal_lock().into_napi_err())?;
-        let sheet = guard.workbook.sheets.get(index as usize).ok_or_else(|| {
-            ErrorDetails::simple(
-                "sheet_out_of_range",
-                format!("sheet index {index} out of range"),
-                "sheet_index",
-                None,
-            )
-            .into_napi_err()
-        })?;
-        let label = match sheet.sheet_type() {
-            rxls::SheetType::WorkSheet => "worksheet",
-            rxls::SheetType::ChartSheet => "chart",
-            rxls::SheetType::DialogSheet => "dialog",
-            rxls::SheetType::MacroSheet => "macro",
-            rxls::SheetType::Vba => "vba",
-        };
-        Ok(label.to_string())
-    }
+// ---------- Sheet-scoped operations addressed by index ----------
 
-    /// Return sheet visibility (`"visible"`, `"hidden"`, `"very_hidden"`).
-    #[napi]
-    pub fn sheet_visible_at(&self, index: u32) -> Result<String> {
-        let guard = self
-            .inner
-            .lock()
-            .map_err(|_| ErrorDetails::internal_lock().into_napi_err())?;
-        let sheet = guard.workbook.sheets.get(index as usize).ok_or_else(|| {
-            ErrorDetails::simple(
-                "sheet_out_of_range",
-                format!("sheet index {index} out of range"),
-                "sheet_index",
-                None,
-            )
-            .into_napi_err()
-        })?;
-        let label = match sheet.visible() {
-            rxls::SheetVisible::Visible => "visible",
-            rxls::SheetVisible::Hidden => "hidden",
-            rxls::SheetVisible::VeryHidden => "very_hidden",
-        };
-        Ok(label.to_string())
-    }
+/// Return the name of the sheet at `index`.
+#[allow(unsafe_code)]
+#[napi]
+pub fn workbook_sheet_name_at(handle: &External<WorkbookHandle>, index: u32) -> Result<String> {
+    let guard = handle
+        .inner
+        .lock()
+        .map_err(|_| ErrorDetails::internal_lock().into_napi_err())?;
+    let sheet = guard.workbook.sheets.get(index as usize).ok_or_else(|| {
+        ErrorDetails::simple(
+            "sheet_out_of_range",
+            format!("sheet index {index} out of range"),
+            "sheet_index",
+            None,
+        )
+        .into_napi_err()
+    })?;
+    Ok(sheet.name.clone())
+}
 
-    /// Return sheet bounding rectangle `[minRow, minCol, maxRow, maxCol]` or `None`.
-    #[napi]
-    pub fn sheet_dimensions_at(&self, index: u32) -> Result<Option<Vec<u32>>> {
-        let guard = self
-            .inner
-            .lock()
-            .map_err(|_| ErrorDetails::internal_lock().into_napi_err())?;
-        let sheet = guard.workbook.sheets.get(index as usize).ok_or_else(|| {
-            ErrorDetails::simple(
-                "sheet_out_of_range",
-                format!("sheet index {index} out of range"),
-                "sheet_index",
-                None,
-            )
-            .into_napi_err()
-        })?;
-        Ok(sheet
-            .dimensions()
-            .map(|(r0, c0, r1, c1)| vec![r0, u32::from(c0), r1, u32::from(c1)]))
-    }
+/// Return the sheet type string (`"worksheet"`, `"chart"`, `"dialog"`, `"macro"`, `"vba"`).
+#[allow(unsafe_code)]
+#[napi]
+pub fn workbook_sheet_type_at(handle: &External<WorkbookHandle>, index: u32) -> Result<String> {
+    let guard = handle
+        .inner
+        .lock()
+        .map_err(|_| ErrorDetails::internal_lock().into_napi_err())?;
+    let sheet = guard.workbook.sheets.get(index as usize).ok_or_else(|| {
+        ErrorDetails::simple(
+            "sheet_out_of_range",
+            format!("sheet index {index} out of range"),
+            "sheet_index",
+            None,
+        )
+        .into_napi_err()
+    })?;
+    let label = match sheet.sheet_type() {
+        rxls::SheetType::WorkSheet => "worksheet",
+        rxls::SheetType::ChartSheet => "chart",
+        rxls::SheetType::DialogSheet => "dialog",
+        rxls::SheetType::MacroSheet => "macro",
+        rxls::SheetType::Vba => "vba",
+    };
+    Ok(label.to_string())
+}
 
-    /// Return all populated cells on the sheet in ascending `(row, col)` order.
-    #[napi]
-    pub fn sheet_cells_at(&self, index: u32) -> Result<Vec<JsCellData>> {
-        let guard = self
-            .inner
-            .lock()
-            .map_err(|_| ErrorDetails::internal_lock().into_napi_err())?;
-        let date1904 = guard.workbook.date1904;
-        let sheet = guard.workbook.sheets.get(index as usize).ok_or_else(|| {
-            ErrorDetails::simple(
-                "sheet_out_of_range",
-                format!("sheet index {index} out of range"),
-                "sheet_index",
-                None,
-            )
-            .into_napi_err()
-        })?;
-        Ok(sheet
-            .display_cells()
-            .map(|c| cell_to_js_data(c.row, c.col, c.value, c.formatted.to_string(), date1904))
-            .collect())
-    }
+/// Return sheet visibility (`"visible"`, `"hidden"`, `"very_hidden"`).
+#[allow(unsafe_code)]
+#[napi]
+pub fn workbook_sheet_visible_at(handle: &External<WorkbookHandle>, index: u32) -> Result<String> {
+    let guard = handle
+        .inner
+        .lock()
+        .map_err(|_| ErrorDetails::internal_lock().into_napi_err())?;
+    let sheet = guard.workbook.sheets.get(index as usize).ok_or_else(|| {
+        ErrorDetails::simple(
+            "sheet_out_of_range",
+            format!("sheet index {index} out of range"),
+            "sheet_index",
+            None,
+        )
+        .into_napi_err()
+    })?;
+    let label = match sheet.visible() {
+        rxls::SheetVisible::Visible => "visible",
+        rxls::SheetVisible::Hidden => "hidden",
+        rxls::SheetVisible::VeryHidden => "very_hidden",
+    };
+    Ok(label.to_string())
+}
 
-    /// Look up one cell by `(row, col)` on the sheet at `index`.
-    #[napi]
-    pub fn sheet_cell_at(&self, index: u32, row: u32, col: u32) -> Result<Option<JsCellData>> {
-        let col = parse_col(col, "cell").map_err(ErrorDetails::into_napi_err)?;
-        let guard = self
-            .inner
-            .lock()
-            .map_err(|_| ErrorDetails::internal_lock().into_napi_err())?;
-        let date1904 = guard.workbook.date1904;
-        let sheet = guard.workbook.sheets.get(index as usize).ok_or_else(|| {
-            ErrorDetails::simple(
-                "sheet_out_of_range",
-                format!("sheet index {index} out of range"),
-                "sheet_index",
-                None,
-            )
-            .into_napi_err()
-        })?;
-        let Some(cell) = sheet.cell(row, col) else {
-            return Ok(None);
-        };
-        let display = sheet.formatted(row, col).unwrap_or_default().to_string();
-        Ok(Some(cell_to_js_data(row, col, cell, display, date1904)))
-    }
+/// Return sheet bounding rectangle `[minRow, minCol, maxRow, maxCol]` or `None`.
+#[allow(unsafe_code)]
+#[napi]
+pub fn workbook_sheet_dimensions_at(
+    handle: &External<WorkbookHandle>,
+    index: u32,
+) -> Result<Option<Vec<u32>>> {
+    let guard = handle
+        .inner
+        .lock()
+        .map_err(|_| ErrorDetails::internal_lock().into_napi_err())?;
+    let sheet = guard.workbook.sheets.get(index as usize).ok_or_else(|| {
+        ErrorDetails::simple(
+            "sheet_out_of_range",
+            format!("sheet index {index} out of range"),
+            "sheet_index",
+            None,
+        )
+        .into_napi_err()
+    })?;
+    Ok(sheet
+        .dimensions()
+        .map(|(r0, c0, r1, c1)| vec![r0, u32::from(c0), r1, u32::from(c1)]))
+}
 
-    /// Return merged cell ranges for the sheet at `index`.
-    #[napi]
-    pub fn sheet_merged_ranges_at(&self, index: u32) -> Result<Vec<JsMergedRange>> {
-        let guard = self
-            .inner
-            .lock()
-            .map_err(|_| ErrorDetails::internal_lock().into_napi_err())?;
-        let sheet = guard.workbook.sheets.get(index as usize).ok_or_else(|| {
-            ErrorDetails::simple(
-                "sheet_out_of_range",
-                format!("sheet index {index} out of range"),
-                "sheet_index",
-                None,
-            )
-            .into_napi_err()
-        })?;
-        Ok(sheet
-            .merged_ranges()
+/// Return all populated cells on the sheet in ascending `(row, col)` order.
+#[allow(unsafe_code)]
+#[napi]
+pub fn workbook_sheet_cells_at(
+    handle: &External<WorkbookHandle>,
+    index: u32,
+) -> Result<Vec<JsCellData>> {
+    let guard = handle
+        .inner
+        .lock()
+        .map_err(|_| ErrorDetails::internal_lock().into_napi_err())?;
+    let date1904 = guard.workbook.date1904;
+    let sheet = guard.workbook.sheets.get(index as usize).ok_or_else(|| {
+        ErrorDetails::simple(
+            "sheet_out_of_range",
+            format!("sheet index {index} out of range"),
+            "sheet_index",
+            None,
+        )
+        .into_napi_err()
+    })?;
+    Ok(sheet
+        .display_cells()
+        .map(|c| cell_to_js_data(c.row, c.col, c.value, c.formatted.to_string(), date1904))
+        .collect())
+}
+
+/// Look up one cell by `(row, col)` on the sheet at `index`.
+#[allow(unsafe_code)]
+#[napi]
+pub fn workbook_sheet_cell_at(
+    handle: &External<WorkbookHandle>,
+    index: u32,
+    row: u32,
+    col: u32,
+) -> Result<Option<JsCellData>> {
+    let col = parse_col(col, "cell").map_err(ErrorDetails::into_napi_err)?;
+    let guard = handle
+        .inner
+        .lock()
+        .map_err(|_| ErrorDetails::internal_lock().into_napi_err())?;
+    let date1904 = guard.workbook.date1904;
+    let sheet = guard.workbook.sheets.get(index as usize).ok_or_else(|| {
+        ErrorDetails::simple(
+            "sheet_out_of_range",
+            format!("sheet index {index} out of range"),
+            "sheet_index",
+            None,
+        )
+        .into_napi_err()
+    })?;
+    let Some(cell) = sheet.cell(row, col) else {
+        return Ok(None);
+    };
+    let display = sheet.formatted(row, col).unwrap_or_default().to_string();
+    Ok(Some(cell_to_js_data(row, col, cell, display, date1904)))
+}
+
+/// Return merged cell ranges for the sheet at `index`.
+#[allow(unsafe_code)]
+#[napi]
+pub fn workbook_sheet_merged_ranges_at(
+    handle: &External<WorkbookHandle>,
+    index: u32,
+) -> Result<Vec<JsMergedRange>> {
+    let guard = handle
+        .inner
+        .lock()
+        .map_err(|_| ErrorDetails::internal_lock().into_napi_err())?;
+    let sheet = guard.workbook.sheets.get(index as usize).ok_or_else(|| {
+        ErrorDetails::simple(
+            "sheet_out_of_range",
+            format!("sheet index {index} out of range"),
+            "sheet_index",
+            None,
+        )
+        .into_napi_err()
+    })?;
+    Ok(sheet
+        .merged_ranges()
+        .iter()
+        .map(|&(r0, c0, r1, c1)| JsMergedRange {
+            first_row: r0,
+            first_col: u32::from(c0),
+            last_row: r1,
+            last_col: u32::from(c1),
+        })
+        .collect())
+}
+
+/// Return hyperlinks for the sheet at `index`.
+#[allow(unsafe_code)]
+#[napi]
+pub fn workbook_sheet_hyperlinks_at(
+    handle: &External<WorkbookHandle>,
+    index: u32,
+) -> Result<Vec<JsHyperlink>> {
+    let guard = handle
+        .inner
+        .lock()
+        .map_err(|_| ErrorDetails::internal_lock().into_napi_err())?;
+    let sheet = guard.workbook.sheets.get(index as usize).ok_or_else(|| {
+        ErrorDetails::simple(
+            "sheet_out_of_range",
+            format!("sheet index {index} out of range"),
+            "sheet_index",
+            None,
+        )
+        .into_napi_err()
+    })?;
+    let read_links = sheet.hyperlinks();
+    if !read_links.is_empty() {
+        return Ok(read_links
             .iter()
-            .map(|&(r0, c0, r1, c1)| JsMergedRange {
-                first_row: r0,
-                first_col: u32::from(c0),
-                last_row: r1,
-                last_col: u32::from(c1),
+            .map(|(r, c, url)| JsHyperlink {
+                row: *r,
+                col: u32::from(*c),
+                target: url.clone(),
             })
-            .collect())
+            .collect());
     }
-
-    /// Return hyperlinks for the sheet at `index`.
-    #[napi]
-    pub fn sheet_hyperlinks_at(&self, index: u32) -> Result<Vec<JsHyperlink>> {
-        let guard = self
-            .inner
-            .lock()
-            .map_err(|_| ErrorDetails::internal_lock().into_napi_err())?;
-        let sheet = guard.workbook.sheets.get(index as usize).ok_or_else(|| {
-            ErrorDetails::simple(
-                "sheet_out_of_range",
-                format!("sheet index {index} out of range"),
-                "sheet_index",
-                None,
-            )
-            .into_napi_err()
-        })?;
-        let read_links = sheet.hyperlinks();
-        if !read_links.is_empty() {
-            return Ok(read_links
-                .iter()
-                .map(|(r, c, url)| JsHyperlink {
-                    row: *r,
-                    col: u32::from(*c),
-                    target: url.clone(),
-                })
-                .collect());
-        }
-        Ok(sheet
-            .display_cells()
-            .filter_map(|cell| {
-                cell.hyperlink.map(|url| JsHyperlink {
-                    row: cell.row,
-                    col: u32::from(cell.col),
-                    target: url.to_string(),
-                })
+    Ok(sheet
+        .display_cells()
+        .filter_map(|cell| {
+            cell.hyperlink.map(|url| JsHyperlink {
+                row: cell.row,
+                col: u32::from(cell.col),
+                target: url.to_string(),
             })
-            .collect())
-    }
-
-    /// Async sheet text extraction on the libuv threadpool.
-    #[napi]
-    pub fn sheet_text_async(&self, index: u32) -> AsyncTask<SheetTextTask> {
-        AsyncTask::new(SheetTextTask {
-            inner: Arc::clone(&self.inner),
-            index: index as usize,
         })
-    }
+        .collect())
+}
 
-    /// Synchronous sheet text extraction.
-    #[napi]
-    pub fn sheet_text_sync(&self, index: u32) -> Result<String> {
-        let guard = self
-            .inner
-            .lock()
-            .map_err(|_| ErrorDetails::internal_lock().into_napi_err())?;
-        let sheet = guard.workbook.sheets.get(index as usize).ok_or_else(|| {
+/// Async sheet text extraction on the libuv threadpool.
+#[allow(unsafe_code)]
+#[napi]
+pub fn workbook_sheet_text_async(
+    handle: &External<WorkbookHandle>,
+    index: u32,
+) -> AsyncTask<SheetTextTask> {
+    AsyncTask::new(SheetTextTask {
+        inner: Arc::clone(&handle.inner),
+        index: index as usize,
+    })
+}
+
+/// Synchronous sheet text extraction.
+#[allow(unsafe_code)]
+#[napi]
+pub fn workbook_sheet_text_sync(handle: &External<WorkbookHandle>, index: u32) -> Result<String> {
+    let guard = handle
+        .inner
+        .lock()
+        .map_err(|_| ErrorDetails::internal_lock().into_napi_err())?;
+    let sheet = guard.workbook.sheets.get(index as usize).ok_or_else(|| {
+        ErrorDetails::simple(
+            "sheet_out_of_range",
+            format!("sheet index {index} out of range"),
+            "sheet_index",
+            None,
+        )
+        .into_napi_err()
+    })?;
+    Ok(sheet.to_text())
+}
+
+/// Write a scalar cell value with optional format on the sheet at `index`.
+#[allow(unsafe_code)]
+#[napi]
+pub fn workbook_sheet_write(
+    handle: &External<WorkbookHandle>,
+    index: u32,
+    row: u32,
+    col: u32,
+    value: JsCellInput,
+    format: Option<JsFormatSpec>,
+) -> Result<()> {
+    let col = parse_col(col, "cell").map_err(ErrorDetails::into_napi_err)?;
+    let cell = js_input_to_cell(&value, "cell").map_err(ErrorDetails::into_napi_err)?;
+    let rust_fmt = match &format {
+        Some(f) => Some(js_format_to_rust(f).map_err(ErrorDetails::into_napi_err)?),
+        None => None,
+    };
+    let mut guard = handle
+        .inner
+        .lock()
+        .map_err(|_| ErrorDetails::internal_lock().into_napi_err())?;
+    let sheet = guard
+        .workbook
+        .sheets
+        .get_mut(index as usize)
+        .ok_or_else(|| {
             ErrorDetails::simple(
                 "sheet_out_of_range",
                 format!("sheet index {index} out of range"),
@@ -1442,511 +1562,501 @@ impl NativeWorkbook {
             )
             .into_napi_err()
         })?;
-        Ok(sheet.to_text())
+    match &rust_fmt {
+        Some(fmt) => sheet.write_with_format(row, col, cell, fmt),
+        None => sheet.write(row, col, cell),
     }
+    guard.source_bytes = None;
+    Ok(())
+}
 
-    /// Write a scalar cell value with optional format on the sheet at `index`.
-    #[napi]
-    pub fn sheet_write(
-        &self,
-        index: u32,
-        row: u32,
-        col: u32,
-        value: JsCellInput,
-        format: Option<JsFormatSpec>,
-    ) -> Result<()> {
-        let col = parse_col(col, "cell").map_err(ErrorDetails::into_napi_err)?;
-        let cell = js_input_to_cell(&value, "cell").map_err(ErrorDetails::into_napi_err)?;
-        let rust_fmt = match &format {
-            Some(f) => Some(js_format_to_rust(f).map_err(ErrorDetails::into_napi_err)?),
-            None => None,
-        };
-        let mut guard = self
-            .inner
-            .lock()
-            .map_err(|_| ErrorDetails::internal_lock().into_napi_err())?;
-        let sheet = guard
-            .workbook
-            .sheets
-            .get_mut(index as usize)
-            .ok_or_else(|| {
-                ErrorDetails::simple(
-                    "sheet_out_of_range",
-                    format!("sheet index {index} out of range"),
-                    "sheet_index",
-                    None,
-                )
-                .into_napi_err()
-            })?;
-        match &rust_fmt {
-            Some(fmt) => sheet.write_with_format(row, col, cell, fmt),
-            None => sheet.write(row, col, cell),
+/// Write a formula and optional cached scalar value on the sheet at `index`.
+#[allow(unsafe_code, clippy::too_many_arguments)]
+#[napi]
+pub fn workbook_sheet_write_formula(
+    handle: &External<WorkbookHandle>,
+    index: u32,
+    row: u32,
+    col: u32,
+    formula: String,
+    cached: Option<JsCellInput>,
+    format: Option<JsFormatSpec>,
+) -> Result<()> {
+    let col = parse_col(col, "cell").map_err(ErrorDetails::into_napi_err)?;
+    let cached_cell = match &cached {
+        Some(val) if val.kind != "empty" => {
+            js_input_to_cell(val, "cell").map_err(ErrorDetails::into_napi_err)?
         }
-        guard.source_bytes = None;
-        Ok(())
-    }
-
-    /// Write a formula and optional cached scalar value on the sheet at `index`.
-    #[napi]
-    pub fn sheet_write_formula(
-        &self,
-        index: u32,
-        row: u32,
-        col: u32,
-        formula: String,
-        cached: Option<JsCellInput>,
-        format: Option<JsFormatSpec>,
-    ) -> Result<()> {
-        let col = parse_col(col, "cell").map_err(ErrorDetails::into_napi_err)?;
-        let cached_cell = match &cached {
-            Some(val) if val.kind != "empty" => {
-                js_input_to_cell(val, "cell").map_err(ErrorDetails::into_napi_err)?
-            }
-            _ => rxls::Cell::Text(String::new()),
-        };
-        let rust_fmt = match &format {
-            Some(f) => Some(js_format_to_rust(f).map_err(ErrorDetails::into_napi_err)?),
-            None => None,
-        };
-        let normalized = formula.trim_start_matches('=');
-        let mut guard = self
-            .inner
-            .lock()
-            .map_err(|_| ErrorDetails::internal_lock().into_napi_err())?;
-        let sheet = guard
-            .workbook
-            .sheets
-            .get_mut(index as usize)
-            .ok_or_else(|| {
-                ErrorDetails::simple(
-                    "sheet_out_of_range",
-                    format!("sheet index {index} out of range"),
-                    "sheet_index",
-                    None,
-                )
-                .into_napi_err()
-            })?;
-        match &rust_fmt {
-            Some(fmt) => sheet.write_formula_with_format(row, col, normalized, cached_cell, fmt),
-            None => sheet.write_formula(row, col, normalized, cached_cell),
-        }
-        guard.source_bytes = None;
-        Ok(())
-    }
-
-    /// Write rich text runs on the sheet at `index`.
-    #[napi]
-    pub fn sheet_write_rich_text(
-        &self,
-        index: u32,
-        row: u32,
-        col: u32,
-        runs: Vec<JsRichTextRun>,
-        format: Option<JsFormatSpec>,
-    ) -> Result<()> {
-        let col = parse_col(col, "cell").map_err(ErrorDetails::into_napi_err)?;
-        let mut parsed_runs = Vec::with_capacity(runs.len());
-        for run in runs {
-            let font = match &run.format {
-                Some(spec) => {
-                    let f = js_format_to_rust(spec).map_err(ErrorDetails::into_napi_err)?;
-                    f.as_cell_style().font.clone().unwrap_or_default()
-                }
-                None => rxls::Font::default(),
-            };
-            parsed_runs.push(rxls::TextRun::new(run.text, font));
-        }
-        let rust_fmt = match &format {
-            Some(f) => Some(js_format_to_rust(f).map_err(ErrorDetails::into_napi_err)?),
-            None => None,
-        };
-        let mut guard = self
-            .inner
-            .lock()
-            .map_err(|_| ErrorDetails::internal_lock().into_napi_err())?;
-        let sheet = guard
-            .workbook
-            .sheets
-            .get_mut(index as usize)
-            .ok_or_else(|| {
-                ErrorDetails::simple(
-                    "sheet_out_of_range",
-                    format!("sheet index {index} out of range"),
-                    "sheet_index",
-                    None,
-                )
-                .into_napi_err()
-            })?;
-        match &rust_fmt {
-            Some(fmt) => sheet.write_rich_with_format(row, col, parsed_runs, fmt),
-            None => sheet.write_rich(row, col, parsed_runs),
-        }
-        guard.source_bytes = None;
-        Ok(())
-    }
-
-    /// Write a hyperlink on the sheet at `index`.
-    #[napi]
-    pub fn sheet_write_url(
-        &self,
-        index: u32,
-        row: u32,
-        col: u32,
-        url: String,
-        text: Option<String>,
-        format: Option<JsFormatSpec>,
-    ) -> Result<()> {
-        let col = parse_col(col, "cell").map_err(ErrorDetails::into_napi_err)?;
-        let display = text.as_deref().unwrap_or(&url);
-        let rust_fmt = match &format {
-            Some(f) => Some(js_format_to_rust(f).map_err(ErrorDetails::into_napi_err)?),
-            None => None,
-        };
-        let mut guard = self
-            .inner
-            .lock()
-            .map_err(|_| ErrorDetails::internal_lock().into_napi_err())?;
-        let sheet = guard
-            .workbook
-            .sheets
-            .get_mut(index as usize)
-            .ok_or_else(|| {
-                ErrorDetails::simple(
-                    "sheet_out_of_range",
-                    format!("sheet index {index} out of range"),
-                    "sheet_index",
-                    None,
-                )
-                .into_napi_err()
-            })?;
-        match &rust_fmt {
-            Some(fmt) => sheet.write_url_with_text_and_format(row, col, &url, display, fmt),
-            None => sheet.write_url(row, col, &url, display),
-        }
-        guard.source_bytes = None;
-        Ok(())
-    }
-
-    /// Merge a rectangular range on the sheet at `index`.
-    #[napi]
-    pub fn sheet_merge(
-        &self,
-        index: u32,
-        first_row: u32,
-        first_col: u32,
-        last_row: u32,
-        last_col: u32,
-    ) -> Result<()> {
-        let c0 = parse_col(first_col, "cell").map_err(ErrorDetails::into_napi_err)?;
-        let c1 = parse_col(last_col, "cell").map_err(ErrorDetails::into_napi_err)?;
-        let mut guard = self
-            .inner
-            .lock()
-            .map_err(|_| ErrorDetails::internal_lock().into_napi_err())?;
-        let sheet = guard
-            .workbook
-            .sheets
-            .get_mut(index as usize)
-            .ok_or_else(|| {
-                ErrorDetails::simple(
-                    "sheet_out_of_range",
-                    format!("sheet index {index} out of range"),
-                    "sheet_index",
-                    None,
-                )
-                .into_napi_err()
-            })?;
-        sheet.merge(first_row, c0, last_row, c1);
-        guard.source_bytes = None;
-        Ok(())
-    }
-
-    /// Merge a rectangular range and write text to its top-left cell.
-    #[allow(clippy::too_many_arguments)]
-    #[napi]
-    pub fn sheet_merge_range(
-        &self,
-        index: u32,
-        first_row: u32,
-        first_col: u32,
-        last_row: u32,
-        last_col: u32,
-        value: String,
-        format: Option<JsFormatSpec>,
-    ) -> Result<()> {
-        let c0 = parse_col(first_col, "cell").map_err(ErrorDetails::into_napi_err)?;
-        let c1 = parse_col(last_col, "cell").map_err(ErrorDetails::into_napi_err)?;
-        let rust_fmt = match &format {
-            Some(f) => Some(js_format_to_rust(f).map_err(ErrorDetails::into_napi_err)?),
-            None => None,
-        };
-        let mut guard = self
-            .inner
-            .lock()
-            .map_err(|_| ErrorDetails::internal_lock().into_napi_err())?;
-        let sheet = guard
-            .workbook
-            .sheets
-            .get_mut(index as usize)
-            .ok_or_else(|| {
-                ErrorDetails::simple(
-                    "sheet_out_of_range",
-                    format!("sheet index {index} out of range"),
-                    "sheet_index",
-                    None,
-                )
-                .into_napi_err()
-            })?;
-        match &rust_fmt {
-            Some(fmt) => sheet.merge_range(first_row, c0, last_row, c1, &value, fmt),
-            None => {
-                sheet.merge(first_row, c0, last_row, c1);
-                sheet.write(first_row, c0, value);
-            }
-        }
-        guard.source_bytes = None;
-        Ok(())
-    }
-
-    /// Set column width on the sheet at `index`.
-    #[napi]
-    pub fn sheet_set_column_width(&self, index: u32, col: u32, width: f64) -> Result<()> {
-        let col = parse_col(col, "cell").map_err(ErrorDetails::into_napi_err)?;
-        let width_f32 = width as f32;
-        if !width.is_finite() || width < 0.0 || !width_f32.is_finite() {
-            return Err(ErrorDetails::invalid_argument(
-                "column width must be finite within f32 range and >= 0",
-                "cell",
+        _ => rxls::Cell::Text(String::new()),
+    };
+    let rust_fmt = match &format {
+        Some(f) => Some(js_format_to_rust(f).map_err(ErrorDetails::into_napi_err)?),
+        None => None,
+    };
+    let normalized = formula.trim_start_matches('=');
+    let mut guard = handle
+        .inner
+        .lock()
+        .map_err(|_| ErrorDetails::internal_lock().into_napi_err())?;
+    let sheet = guard
+        .workbook
+        .sheets
+        .get_mut(index as usize)
+        .ok_or_else(|| {
+            ErrorDetails::simple(
+                "sheet_out_of_range",
+                format!("sheet index {index} out of range"),
+                "sheet_index",
+                None,
             )
-            .into_napi_err());
-        }
-        let mut guard = self
-            .inner
-            .lock()
-            .map_err(|_| ErrorDetails::internal_lock().into_napi_err())?;
-        let sheet = guard
-            .workbook
-            .sheets
-            .get_mut(index as usize)
-            .ok_or_else(|| {
-                ErrorDetails::simple(
-                    "sheet_out_of_range",
-                    format!("sheet index {index} out of range"),
-                    "sheet_index",
-                    None,
-                )
-                .into_napi_err()
-            })?;
-        sheet.set_col_width(col, width_f32);
-        guard.source_bytes = None;
-        Ok(())
+            .into_napi_err()
+        })?;
+    match &rust_fmt {
+        Some(fmt) => sheet.write_formula_with_format(row, col, normalized, cached_cell, fmt),
+        None => sheet.write_formula(row, col, normalized, cached_cell),
     }
+    guard.source_bytes = None;
+    Ok(())
+}
 
-    /// Set row height on the sheet at `index`.
-    #[napi]
-    pub fn sheet_set_row_height(&self, index: u32, row: u32, points: f64) -> Result<()> {
-        let points_f32 = points as f32;
-        if !points.is_finite() || points < 0.0 || !points_f32.is_finite() {
-            return Err(ErrorDetails::invalid_argument(
-                "row height must be finite within f32 range and >= 0",
-                "cell",
+/// Write rich text runs on the sheet at `index`.
+#[allow(unsafe_code)]
+#[napi]
+pub fn workbook_sheet_write_rich_text(
+    handle: &External<WorkbookHandle>,
+    index: u32,
+    row: u32,
+    col: u32,
+    runs: Vec<JsRichTextRun>,
+    format: Option<JsFormatSpec>,
+) -> Result<()> {
+    let col = parse_col(col, "cell").map_err(ErrorDetails::into_napi_err)?;
+    let mut parsed_runs = Vec::with_capacity(runs.len());
+    for run in runs {
+        let font = match &run.format {
+            Some(spec) => {
+                let f = js_format_to_rust(spec).map_err(ErrorDetails::into_napi_err)?;
+                f.as_cell_style().font.clone().unwrap_or_default()
+            }
+            None => rxls::Font::default(),
+        };
+        parsed_runs.push(rxls::TextRun::new(run.text, font));
+    }
+    let rust_fmt = match &format {
+        Some(f) => Some(js_format_to_rust(f).map_err(ErrorDetails::into_napi_err)?),
+        None => None,
+    };
+    let mut guard = handle
+        .inner
+        .lock()
+        .map_err(|_| ErrorDetails::internal_lock().into_napi_err())?;
+    let sheet = guard
+        .workbook
+        .sheets
+        .get_mut(index as usize)
+        .ok_or_else(|| {
+            ErrorDetails::simple(
+                "sheet_out_of_range",
+                format!("sheet index {index} out of range"),
+                "sheet_index",
+                None,
             )
-            .into_napi_err());
+            .into_napi_err()
+        })?;
+    match &rust_fmt {
+        Some(fmt) => sheet.write_rich_with_format(row, col, parsed_runs, fmt),
+        None => sheet.write_rich(row, col, parsed_runs),
+    }
+    guard.source_bytes = None;
+    Ok(())
+}
+
+/// Write a hyperlink on the sheet at `index`.
+#[allow(unsafe_code, clippy::too_many_arguments)]
+#[napi]
+pub fn workbook_sheet_write_url(
+    handle: &External<WorkbookHandle>,
+    index: u32,
+    row: u32,
+    col: u32,
+    url: String,
+    text: Option<String>,
+    format: Option<JsFormatSpec>,
+) -> Result<()> {
+    let col = parse_col(col, "cell").map_err(ErrorDetails::into_napi_err)?;
+    let display = text.as_deref().unwrap_or(&url);
+    let rust_fmt = match &format {
+        Some(f) => Some(js_format_to_rust(f).map_err(ErrorDetails::into_napi_err)?),
+        None => None,
+    };
+    let mut guard = handle
+        .inner
+        .lock()
+        .map_err(|_| ErrorDetails::internal_lock().into_napi_err())?;
+    let sheet = guard
+        .workbook
+        .sheets
+        .get_mut(index as usize)
+        .ok_or_else(|| {
+            ErrorDetails::simple(
+                "sheet_out_of_range",
+                format!("sheet index {index} out of range"),
+                "sheet_index",
+                None,
+            )
+            .into_napi_err()
+        })?;
+    match &rust_fmt {
+        Some(fmt) => sheet.write_url_with_text_and_format(row, col, &url, display, fmt),
+        None => sheet.write_url(row, col, &url, display),
+    }
+    guard.source_bytes = None;
+    Ok(())
+}
+
+/// Merge a rectangular range on the sheet at `index`.
+#[allow(unsafe_code)]
+#[napi]
+pub fn workbook_sheet_merge(
+    handle: &External<WorkbookHandle>,
+    index: u32,
+    first_row: u32,
+    first_col: u32,
+    last_row: u32,
+    last_col: u32,
+) -> Result<()> {
+    let c0 = parse_col(first_col, "cell").map_err(ErrorDetails::into_napi_err)?;
+    let c1 = parse_col(last_col, "cell").map_err(ErrorDetails::into_napi_err)?;
+    let mut guard = handle
+        .inner
+        .lock()
+        .map_err(|_| ErrorDetails::internal_lock().into_napi_err())?;
+    let sheet = guard
+        .workbook
+        .sheets
+        .get_mut(index as usize)
+        .ok_or_else(|| {
+            ErrorDetails::simple(
+                "sheet_out_of_range",
+                format!("sheet index {index} out of range"),
+                "sheet_index",
+                None,
+            )
+            .into_napi_err()
+        })?;
+    sheet.merge(first_row, c0, last_row, c1);
+    guard.source_bytes = None;
+    Ok(())
+}
+
+/// Merge a rectangular range and write text to its top-left cell.
+#[allow(unsafe_code, clippy::too_many_arguments)]
+#[napi]
+pub fn workbook_sheet_merge_range(
+    handle: &External<WorkbookHandle>,
+    index: u32,
+    first_row: u32,
+    first_col: u32,
+    last_row: u32,
+    last_col: u32,
+    value: String,
+    format: Option<JsFormatSpec>,
+) -> Result<()> {
+    let c0 = parse_col(first_col, "cell").map_err(ErrorDetails::into_napi_err)?;
+    let c1 = parse_col(last_col, "cell").map_err(ErrorDetails::into_napi_err)?;
+    let rust_fmt = match &format {
+        Some(f) => Some(js_format_to_rust(f).map_err(ErrorDetails::into_napi_err)?),
+        None => None,
+    };
+    let mut guard = handle
+        .inner
+        .lock()
+        .map_err(|_| ErrorDetails::internal_lock().into_napi_err())?;
+    let sheet = guard
+        .workbook
+        .sheets
+        .get_mut(index as usize)
+        .ok_or_else(|| {
+            ErrorDetails::simple(
+                "sheet_out_of_range",
+                format!("sheet index {index} out of range"),
+                "sheet_index",
+                None,
+            )
+            .into_napi_err()
+        })?;
+    match &rust_fmt {
+        Some(fmt) => sheet.merge_range(first_row, c0, last_row, c1, &value, fmt),
+        None => {
+            sheet.merge(first_row, c0, last_row, c1);
+            sheet.write(first_row, c0, value);
         }
-        let mut guard = self
-            .inner
-            .lock()
-            .map_err(|_| ErrorDetails::internal_lock().into_napi_err())?;
-        let sheet = guard
-            .workbook
-            .sheets
-            .get_mut(index as usize)
-            .ok_or_else(|| {
-                ErrorDetails::simple(
-                    "sheet_out_of_range",
-                    format!("sheet index {index} out of range"),
-                    "sheet_index",
-                    None,
-                )
-                .into_napi_err()
-            })?;
-        sheet.set_row_height(row, points_f32);
-        guard.source_bytes = None;
-        Ok(())
     }
+    guard.source_bytes = None;
+    Ok(())
+}
 
-    /// Freeze panes on the sheet at `index`.
-    #[napi]
-    pub fn sheet_freeze_panes(&self, index: u32, row: u32, col: u32) -> Result<()> {
-        let col = parse_col(col, "cell").map_err(ErrorDetails::into_napi_err)?;
-        let mut guard = self
-            .inner
-            .lock()
-            .map_err(|_| ErrorDetails::internal_lock().into_napi_err())?;
-        let sheet = guard
-            .workbook
-            .sheets
-            .get_mut(index as usize)
-            .ok_or_else(|| {
-                ErrorDetails::simple(
-                    "sheet_out_of_range",
-                    format!("sheet index {index} out of range"),
-                    "sheet_index",
-                    None,
-                )
-                .into_napi_err()
-            })?;
-        sheet.freeze_panes(row, col);
-        guard.source_bytes = None;
-        Ok(())
+/// Set column width on the sheet at `index`.
+#[allow(unsafe_code)]
+#[napi]
+pub fn workbook_sheet_set_column_width(
+    handle: &External<WorkbookHandle>,
+    index: u32,
+    col: u32,
+    width: f64,
+) -> Result<()> {
+    let col = parse_col(col, "cell").map_err(ErrorDetails::into_napi_err)?;
+    let width_f32 = width as f32;
+    if !width.is_finite() || width < 0.0 || !width_f32.is_finite() {
+        return Err(ErrorDetails::invalid_argument(
+            "column width must be finite within f32 range and >= 0",
+            "cell",
+        )
+        .into_napi_err());
     }
+    let mut guard = handle
+        .inner
+        .lock()
+        .map_err(|_| ErrorDetails::internal_lock().into_napi_err())?;
+    let sheet = guard
+        .workbook
+        .sheets
+        .get_mut(index as usize)
+        .ok_or_else(|| {
+            ErrorDetails::simple(
+                "sheet_out_of_range",
+                format!("sheet index {index} out of range"),
+                "sheet_index",
+                None,
+            )
+            .into_napi_err()
+        })?;
+    sheet.set_col_width(col, width_f32);
+    guard.source_bytes = None;
+    Ok(())
+}
 
-    /// Set autofilter on the sheet at `index`.
-    #[napi]
-    pub fn sheet_set_autofilter(
-        &self,
-        index: u32,
-        first_row: u32,
-        first_col: u32,
-        last_row: u32,
-        last_col: u32,
-    ) -> Result<()> {
-        let c0 = parse_col(first_col, "cell").map_err(ErrorDetails::into_napi_err)?;
-        let c1 = parse_col(last_col, "cell").map_err(ErrorDetails::into_napi_err)?;
-        let mut guard = self
-            .inner
-            .lock()
-            .map_err(|_| ErrorDetails::internal_lock().into_napi_err())?;
-        let sheet = guard
-            .workbook
-            .sheets
-            .get_mut(index as usize)
-            .ok_or_else(|| {
-                ErrorDetails::simple(
-                    "sheet_out_of_range",
-                    format!("sheet index {index} out of range"),
-                    "sheet_index",
-                    None,
-                )
-                .into_napi_err()
-            })?;
-        sheet.autofilter(first_row, c0, last_row, c1);
-        guard.source_bytes = None;
-        Ok(())
+/// Set row height on the sheet at `index`.
+#[allow(unsafe_code)]
+#[napi]
+pub fn workbook_sheet_set_row_height(
+    handle: &External<WorkbookHandle>,
+    index: u32,
+    row: u32,
+    points: f64,
+) -> Result<()> {
+    let points_f32 = points as f32;
+    if !points.is_finite() || points < 0.0 || !points_f32.is_finite() {
+        return Err(ErrorDetails::invalid_argument(
+            "row height must be finite within f32 range and >= 0",
+            "cell",
+        )
+        .into_napi_err());
     }
+    let mut guard = handle
+        .inner
+        .lock()
+        .map_err(|_| ErrorDetails::internal_lock().into_napi_err())?;
+    let sheet = guard
+        .workbook
+        .sheets
+        .get_mut(index as usize)
+        .ok_or_else(|| {
+            ErrorDetails::simple(
+                "sheet_out_of_range",
+                format!("sheet index {index} out of range"),
+                "sheet_index",
+                None,
+            )
+            .into_napi_err()
+        })?;
+    sheet.set_row_height(row, points_f32);
+    guard.source_bytes = None;
+    Ok(())
+}
 
-    /// Hide the sheet at `index`.
-    #[napi]
-    pub fn sheet_hide(&self, index: u32) -> Result<()> {
-        let mut guard = self
-            .inner
-            .lock()
-            .map_err(|_| ErrorDetails::internal_lock().into_napi_err())?;
-        let sheet = guard
-            .workbook
-            .sheets
-            .get_mut(index as usize)
-            .ok_or_else(|| {
-                ErrorDetails::simple(
-                    "sheet_out_of_range",
-                    format!("sheet index {index} out of range"),
-                    "sheet_index",
-                    None,
-                )
-                .into_napi_err()
-            })?;
-        sheet.hide();
-        guard.source_bytes = None;
-        Ok(())
-    }
+/// Freeze panes on the sheet at `index`.
+#[allow(unsafe_code)]
+#[napi]
+pub fn workbook_sheet_freeze_panes(
+    handle: &External<WorkbookHandle>,
+    index: u32,
+    row: u32,
+    col: u32,
+) -> Result<()> {
+    let col = parse_col(col, "cell").map_err(ErrorDetails::into_napi_err)?;
+    let mut guard = handle
+        .inner
+        .lock()
+        .map_err(|_| ErrorDetails::internal_lock().into_napi_err())?;
+    let sheet = guard
+        .workbook
+        .sheets
+        .get_mut(index as usize)
+        .ok_or_else(|| {
+            ErrorDetails::simple(
+                "sheet_out_of_range",
+                format!("sheet index {index} out of range"),
+                "sheet_index",
+                None,
+            )
+            .into_napi_err()
+        })?;
+    sheet.freeze_panes(row, col);
+    guard.source_bytes = None;
+    Ok(())
+}
 
-    /// Mark the sheet at `index` as very hidden.
-    #[napi]
-    pub fn sheet_hide_very(&self, index: u32) -> Result<()> {
-        let mut guard = self
-            .inner
-            .lock()
-            .map_err(|_| ErrorDetails::internal_lock().into_napi_err())?;
-        let sheet = guard
-            .workbook
-            .sheets
-            .get_mut(index as usize)
-            .ok_or_else(|| {
-                ErrorDetails::simple(
-                    "sheet_out_of_range",
-                    format!("sheet index {index} out of range"),
-                    "sheet_index",
-                    None,
-                )
-                .into_napi_err()
-            })?;
-        sheet.hide_very();
-        guard.source_bytes = None;
-        Ok(())
-    }
+/// Set autofilter on the sheet at `index`.
+#[allow(unsafe_code)]
+#[napi]
+pub fn workbook_sheet_set_autofilter(
+    handle: &External<WorkbookHandle>,
+    index: u32,
+    first_row: u32,
+    first_col: u32,
+    last_row: u32,
+    last_col: u32,
+) -> Result<()> {
+    let c0 = parse_col(first_col, "cell").map_err(ErrorDetails::into_napi_err)?;
+    let c1 = parse_col(last_col, "cell").map_err(ErrorDetails::into_napi_err)?;
+    let mut guard = handle
+        .inner
+        .lock()
+        .map_err(|_| ErrorDetails::internal_lock().into_napi_err())?;
+    let sheet = guard
+        .workbook
+        .sheets
+        .get_mut(index as usize)
+        .ok_or_else(|| {
+            ErrorDetails::simple(
+                "sheet_out_of_range",
+                format!("sheet index {index} out of range"),
+                "sheet_index",
+                None,
+            )
+            .into_napi_err()
+        })?;
+    sheet.autofilter(first_row, c0, last_row, c1);
+    guard.source_bytes = None;
+    Ok(())
+}
 
-    /// Set the tab color of the sheet at `index`.
-    #[napi]
-    pub fn sheet_set_tab_color(
-        &self,
-        index: u32,
-        color_hex: Option<String>,
-        color_rgb: Option<Vec<u32>>,
-    ) -> Result<()> {
-        let raw_color = parse_js_color(color_hex.as_deref(), color_rgb.as_deref(), "tabColor")
-            .map_err(ErrorDetails::into_napi_err)?
-            .ok_or_else(|| {
-                ErrorDetails::invalid_argument(
-                    "color must be a hex string '#RRGGBB' or [r, g, b] tuple",
-                    "format",
-                )
-                .into_napi_err()
-            })?;
-        let parsed = parse_raw_color(&raw_color).map_err(ErrorDetails::into_napi_err)?;
-        let mut guard = self
-            .inner
-            .lock()
-            .map_err(|_| ErrorDetails::internal_lock().into_napi_err())?;
-        let sheet = guard
-            .workbook
-            .sheets
-            .get_mut(index as usize)
-            .ok_or_else(|| {
-                ErrorDetails::simple(
-                    "sheet_out_of_range",
-                    format!("sheet index {index} out of range"),
-                    "sheet_index",
-                    None,
-                )
-                .into_napi_err()
-            })?;
-        sheet.set_tab_color(parsed);
-        guard.source_bytes = None;
-        Ok(())
-    }
+/// Hide the sheet at `index`.
+#[allow(unsafe_code)]
+#[napi]
+pub fn workbook_sheet_hide(handle: &External<WorkbookHandle>, index: u32) -> Result<()> {
+    let mut guard = handle
+        .inner
+        .lock()
+        .map_err(|_| ErrorDetails::internal_lock().into_napi_err())?;
+    let sheet = guard
+        .workbook
+        .sheets
+        .get_mut(index as usize)
+        .ok_or_else(|| {
+            ErrorDetails::simple(
+                "sheet_out_of_range",
+                format!("sheet index {index} out of range"),
+                "sheet_index",
+                None,
+            )
+            .into_napi_err()
+        })?;
+    sheet.hide();
+    guard.source_bytes = None;
+    Ok(())
+}
 
-    /// Enable automatic column width fitting on the sheet at `index`.
-    #[napi]
-    pub fn sheet_set_autofit(&self, index: u32) -> Result<()> {
-        let mut guard = self
-            .inner
-            .lock()
-            .map_err(|_| ErrorDetails::internal_lock().into_napi_err())?;
-        let sheet = guard
-            .workbook
-            .sheets
-            .get_mut(index as usize)
-            .ok_or_else(|| {
-                ErrorDetails::simple(
-                    "sheet_out_of_range",
-                    format!("sheet index {index} out of range"),
-                    "sheet_index",
-                    None,
-                )
-                .into_napi_err()
-            })?;
-        sheet.set_autofit();
-        guard.source_bytes = None;
-        Ok(())
-    }
+/// Mark the sheet at `index` as very hidden.
+#[allow(unsafe_code)]
+#[napi]
+pub fn workbook_sheet_hide_very(handle: &External<WorkbookHandle>, index: u32) -> Result<()> {
+    let mut guard = handle
+        .inner
+        .lock()
+        .map_err(|_| ErrorDetails::internal_lock().into_napi_err())?;
+    let sheet = guard
+        .workbook
+        .sheets
+        .get_mut(index as usize)
+        .ok_or_else(|| {
+            ErrorDetails::simple(
+                "sheet_out_of_range",
+                format!("sheet index {index} out of range"),
+                "sheet_index",
+                None,
+            )
+            .into_napi_err()
+        })?;
+    sheet.hide_very();
+    guard.source_bytes = None;
+    Ok(())
+}
+
+/// Set the tab color of the sheet at `index`.
+#[allow(unsafe_code)]
+#[napi]
+pub fn workbook_sheet_set_tab_color(
+    handle: &External<WorkbookHandle>,
+    index: u32,
+    color_hex: Option<String>,
+    color_rgb: Option<Vec<u32>>,
+) -> Result<()> {
+    let raw_color = parse_js_color(color_hex.as_deref(), color_rgb.as_deref(), "tabColor")
+        .map_err(ErrorDetails::into_napi_err)?
+        .ok_or_else(|| {
+            ErrorDetails::invalid_argument(
+                "color must be a hex string '#RRGGBB' or [r, g, b] tuple",
+                "format",
+            )
+            .into_napi_err()
+        })?;
+    let parsed = parse_raw_color(&raw_color).map_err(ErrorDetails::into_napi_err)?;
+    let mut guard = handle
+        .inner
+        .lock()
+        .map_err(|_| ErrorDetails::internal_lock().into_napi_err())?;
+    let sheet = guard
+        .workbook
+        .sheets
+        .get_mut(index as usize)
+        .ok_or_else(|| {
+            ErrorDetails::simple(
+                "sheet_out_of_range",
+                format!("sheet index {index} out of range"),
+                "sheet_index",
+                None,
+            )
+            .into_napi_err()
+        })?;
+    sheet.set_tab_color(parsed);
+    guard.source_bytes = None;
+    Ok(())
+}
+
+/// Enable automatic column width fitting on the sheet at `index`.
+#[allow(unsafe_code)]
+#[napi]
+pub fn workbook_sheet_set_autofit(handle: &External<WorkbookHandle>, index: u32) -> Result<()> {
+    let mut guard = handle
+        .inner
+        .lock()
+        .map_err(|_| ErrorDetails::internal_lock().into_napi_err())?;
+    let sheet = guard
+        .workbook
+        .sheets
+        .get_mut(index as usize)
+        .ok_or_else(|| {
+            ErrorDetails::simple(
+                "sheet_out_of_range",
+                format!("sheet index {index} out of range"),
+                "sheet_index",
+                None,
+            )
+            .into_napi_err()
+        })?;
+    sheet.set_autofit();
+    guard.source_bytes = None;
+    Ok(())
 }

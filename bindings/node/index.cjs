@@ -389,15 +389,15 @@ class Sheet {
   }
 
   get name() {
-    return wrapSync(() => this[NATIVE_HANDLE].sheetNameAt(this._index));
+    return wrapSync(() => native.workbookSheetNameAt(this[NATIVE_HANDLE], this._index));
   }
 
   get sheetType() {
-    return wrapSync(() => this[NATIVE_HANDLE].sheetTypeAt(this._index));
+    return wrapSync(() => native.workbookSheetTypeAt(this[NATIVE_HANDLE], this._index));
   }
 
   get visible() {
-    return wrapSync(() => this[NATIVE_HANDLE].sheetVisibleAt(this._index));
+    return wrapSync(() => native.workbookSheetVisibleAt(this[NATIVE_HANDLE], this._index));
   }
 
   get isHidden() {
@@ -405,7 +405,9 @@ class Sheet {
   }
 
   get dimensions() {
-    const dims = wrapSync(() => this[NATIVE_HANDLE].sheetDimensionsAt(this._index));
+    const dims = wrapSync(() =>
+      native.workbookSheetDimensionsAt(this[NATIVE_HANDLE], this._index)
+    );
     return dims ? [dims[0], dims[1], dims[2], dims[3]] : null;
   }
 
@@ -420,7 +422,9 @@ class Sheet {
   }
 
   cells() {
-    const raw = wrapSync(() => this[NATIVE_HANDLE].sheetCellsAt(this._index));
+    const raw = wrapSync(() =>
+      native.workbookSheetCellsAt(this[NATIVE_HANDLE], this._index)
+    );
     return raw.map((c) => new Cell(c));
   }
 
@@ -444,67 +448,77 @@ class Sheet {
   cell(row, col) {
     const r = assertU32(row, "row", "cell");
     const c = assertCol(col, "col", "cell");
-    const raw = wrapSync(() => this[NATIVE_HANDLE].sheetCellAt(this._index, r, c));
+    const raw = wrapSync(() =>
+      native.workbookSheetCellAt(this[NATIVE_HANDLE], this._index, r, c)
+    );
     return raw ? new Cell(raw) : null;
   }
 
   mergedRanges() {
-    const raw = wrapSync(() => this[NATIVE_HANDLE].sheetMergedRangesAt(this._index));
+    const raw = wrapSync(() =>
+      native.workbookSheetMergedRangesAt(this[NATIVE_HANDLE], this._index)
+    );
     return raw.map((m) => [m.firstRow, m.firstCol, m.lastRow, m.lastCol]);
   }
 
   hyperlinks() {
-    const raw = wrapSync(() => this[NATIVE_HANDLE].sheetHyperlinksAt(this._index));
+    const raw = wrapSync(() =>
+      native.workbookSheetHyperlinksAt(this[NATIVE_HANDLE], this._index)
+    );
     return raw.map((h) => [h.row, h.col, h.target]);
   }
 
   text() {
-    return wrapAsync(() => this[NATIVE_HANDLE].sheetTextAsync(this._index));
+    return wrapAsync(() =>
+      native.workbookSheetTextAsync(this[NATIVE_HANDLE], this._index)
+    );
   }
 
   textSync() {
-    return wrapSync(() => this[NATIVE_HANDLE].sheetTextSync(this._index));
+    return wrapSync(() =>
+      native.workbookSheetTextSync(this[NATIVE_HANDLE], this._index)
+    );
   }
 
   toCsv(options) {
     return wrapAsync(() => {
       const callOpts = buildCsvCallOptions(options, { index: this._index });
-      return this[NATIVE_HANDLE].toCsvAsync(callOpts);
+      return native.workbookToCsvAsync(this[NATIVE_HANDLE], callOpts);
     });
   }
 
   toCsvSync(options) {
     return wrapSync(() => {
       const callOpts = buildCsvCallOptions(options, { index: this._index });
-      return this[NATIVE_HANDLE].toCsvSync(callOpts);
+      return native.workbookToCsvSync(this[NATIVE_HANDLE], callOpts);
     });
   }
 
   toHtml(options) {
     return wrapAsync(() => {
       const callOpts = buildMarkupCallOptions(options, { index: this._index });
-      return this[NATIVE_HANDLE].toHtmlAsync(callOpts);
+      return native.workbookToHtmlAsync(this[NATIVE_HANDLE], callOpts);
     });
   }
 
   toHtmlSync(options) {
     return wrapSync(() => {
       const callOpts = buildMarkupCallOptions(options, { index: this._index });
-      return this[NATIVE_HANDLE].toHtmlSync(callOpts);
+      return native.workbookToHtmlSync(this[NATIVE_HANDLE], callOpts);
     });
   }
 
   toMarkdown(options) {
     return wrapAsync(() => {
       const callOpts = buildMarkupCallOptions(options, { index: this._index });
-      return this[NATIVE_HANDLE].toMarkdownAsync(callOpts);
+      return native.workbookToMarkdownAsync(this[NATIVE_HANDLE], callOpts);
     });
   }
 
   toMarkdownSync(options) {
     return wrapSync(() => {
       const callOpts = buildMarkupCallOptions(options, { index: this._index });
-      return this[NATIVE_HANDLE].toMarkdownSync(callOpts);
+      return native.workbookToMarkdownSync(this[NATIVE_HANDLE], callOpts);
     });
   }
 
@@ -513,7 +527,9 @@ class Sheet {
     const c = assertCol(col, "col", "cell");
     const input = normalizeCellScalar(value, { allowNull: false, location: "cell" });
     const spec = resolveFormatSpec(format);
-    wrapSync(() => this[NATIVE_HANDLE].sheetWrite(this._index, r, c, input, spec));
+    wrapSync(() =>
+      native.workbookSheetWrite(this[NATIVE_HANDLE], this._index, r, c, input, spec)
+    );
   }
 
   writeDate(row, col, serial, format) {
@@ -522,7 +538,8 @@ class Sheet {
     const num = assertFiniteNumber(serial, "serial", "cell");
     const spec = resolveFormatSpec(format);
     wrapSync(() =>
-      this[NATIVE_HANDLE].sheetWrite(
+      native.workbookSheetWrite(
+        this[NATIVE_HANDLE],
         this._index,
         r,
         c,
@@ -551,7 +568,8 @@ class Sheet {
         : normalizeCellScalar(cachedArg, { allowNull: false, location: "cell" });
     const spec = resolveFormatSpec(formatArg);
     wrapSync(() =>
-      this[NATIVE_HANDLE].sheetWriteFormula(
+      native.workbookSheetWriteFormula(
+        this[NATIVE_HANDLE],
         this._index,
         r,
         c,
@@ -595,7 +613,14 @@ class Sheet {
     });
     const spec = resolveFormatSpec(format);
     wrapSync(() =>
-      this[NATIVE_HANDLE].sheetWriteRichText(this._index, r, c, parsedRuns, spec)
+      native.workbookSheetWriteRichText(
+        this[NATIVE_HANDLE],
+        this._index,
+        r,
+        c,
+        parsedRuns,
+        spec
+      )
     );
   }
 
@@ -617,7 +642,15 @@ class Sheet {
     }
     const spec = resolveFormatSpec(formatArg);
     wrapSync(() =>
-      this[NATIVE_HANDLE].sheetWriteUrl(this._index, r, c, url, textArg, spec)
+      native.workbookSheetWriteUrl(
+        this[NATIVE_HANDLE],
+        this._index,
+        r,
+        c,
+        url,
+        textArg,
+        spec
+      )
     );
   }
 
@@ -626,7 +659,9 @@ class Sheet {
     const c0 = assertCol(firstCol, "firstCol", "cell");
     const r1 = assertU32(lastRow, "lastRow", "cell");
     const c1 = assertCol(lastCol, "lastCol", "cell");
-    wrapSync(() => this[NATIVE_HANDLE].sheetMerge(this._index, r0, c0, r1, c1));
+    wrapSync(() =>
+      native.workbookSheetMerge(this[NATIVE_HANDLE], this._index, r0, c0, r1, c1)
+    );
   }
 
   mergeRange(firstRow, firstCol, lastRow, lastCol, value, format) {
@@ -637,26 +672,41 @@ class Sheet {
     assertString(value, "value", "cell");
     const spec = resolveFormatSpec(format);
     wrapSync(() =>
-      this[NATIVE_HANDLE].sheetMergeRange(this._index, r0, c0, r1, c1, value, spec)
+      native.workbookSheetMergeRange(
+        this[NATIVE_HANDLE],
+        this._index,
+        r0,
+        c0,
+        r1,
+        c1,
+        value,
+        spec
+      )
     );
   }
 
   setColumnWidth(col, width) {
     const c = assertCol(col, "col", "cell");
     const w = assertFiniteNumber(width, "width", "cell");
-    wrapSync(() => this[NATIVE_HANDLE].sheetSetColumnWidth(this._index, c, w));
+    wrapSync(() =>
+      native.workbookSheetSetColumnWidth(this[NATIVE_HANDLE], this._index, c, w)
+    );
   }
 
   setRowHeight(row, points) {
     const r = assertU32(row, "row", "cell");
     const pt = assertFiniteNumber(points, "points", "cell");
-    wrapSync(() => this[NATIVE_HANDLE].sheetSetRowHeight(this._index, r, pt));
+    wrapSync(() =>
+      native.workbookSheetSetRowHeight(this[NATIVE_HANDLE], this._index, r, pt)
+    );
   }
 
   freezePanes(row, col) {
     const r = assertU32(row, "row", "cell");
     const c = assertCol(col, "col", "cell");
-    wrapSync(() => this[NATIVE_HANDLE].sheetFreezePanes(this._index, r, c));
+    wrapSync(() =>
+      native.workbookSheetFreezePanes(this[NATIVE_HANDLE], this._index, r, c)
+    );
   }
 
   setAutofilter(firstRow, firstCol, lastRow, lastCol) {
@@ -665,27 +715,39 @@ class Sheet {
     const r1 = assertU32(lastRow, "lastRow", "cell");
     const c1 = assertCol(lastCol, "lastCol", "cell");
     wrapSync(() =>
-      this[NATIVE_HANDLE].sheetSetAutofilter(this._index, r0, c0, r1, c1)
+      native.workbookSheetSetAutofilter(
+        this[NATIVE_HANDLE],
+        this._index,
+        r0,
+        c0,
+        r1,
+        c1
+      )
     );
   }
 
   hide() {
-    wrapSync(() => this[NATIVE_HANDLE].sheetHide(this._index));
+    wrapSync(() => native.workbookSheetHide(this[NATIVE_HANDLE], this._index));
   }
 
   hideVery() {
-    wrapSync(() => this[NATIVE_HANDLE].sheetHideVery(this._index));
+    wrapSync(() => native.workbookSheetHideVery(this[NATIVE_HANDLE], this._index));
   }
 
   setTabColor(color) {
     const parsed = normalizeColor(color, "color");
     wrapSync(() =>
-      this[NATIVE_HANDLE].sheetSetTabColor(this._index, parsed.hex, parsed.rgb)
+      native.workbookSheetSetTabColor(
+        this[NATIVE_HANDLE],
+        this._index,
+        parsed.hex,
+        parsed.rgb
+      )
     );
   }
 
   setAutofit() {
-    wrapSync(() => this[NATIVE_HANDLE].sheetSetAutofit(this._index));
+    wrapSync(() => native.workbookSheetSetAutofit(this[NATIVE_HANDLE], this._index));
   }
 }
 
@@ -698,23 +760,23 @@ class Workbook {
   }
 
   get format() {
-    return wrapSync(() => this[NATIVE_HANDLE].format);
+    return wrapSync(() => native.workbookFormat(this[NATIVE_HANDLE]));
   }
 
   get truncated() {
-    return wrapSync(() => this[NATIVE_HANDLE].truncated);
+    return wrapSync(() => native.workbookTruncated(this[NATIVE_HANDLE]));
   }
 
   get date1904() {
-    return wrapSync(() => this[NATIVE_HANDLE].date1904);
+    return wrapSync(() => native.workbookDate1904(this[NATIVE_HANDLE]));
   }
 
   sheetNames() {
-    return wrapSync(() => this[NATIVE_HANDLE].sheetNames());
+    return wrapSync(() => native.workbookSheetNames(this[NATIVE_HANDLE]));
   }
 
   sheets() {
-    const count = wrapSync(() => this[NATIVE_HANDLE].sheetCount());
+    const count = wrapSync(() => native.workbookSheetCount(this[NATIVE_HANDLE]));
     const out = [];
     for (let i = 0; i < count; i += 1) {
       out.push(new Sheet(this[NATIVE_HANDLE], i));
@@ -724,24 +786,26 @@ class Workbook {
 
   sheet(selector) {
     const sel = assertSheetSelector(selector, { allowUndefined: false });
-    const index = wrapSync(() => this[NATIVE_HANDLE].resolveSheetIndex(sel));
+    const index = wrapSync(() =>
+      native.workbookResolveSheetIndex(this[NATIVE_HANDLE], sel)
+    );
     return new Sheet(this[NATIVE_HANDLE], index);
   }
 
   text() {
-    return wrapAsync(() => this[NATIVE_HANDLE].textAsync());
+    return wrapAsync(() => native.workbookTextAsync(this[NATIVE_HANDLE]));
   }
 
   textSync() {
-    return wrapSync(() => this[NATIVE_HANDLE].textSync());
+    return wrapSync(() => native.workbookTextSync(this[NATIVE_HANDLE]));
   }
 
   reportJson() {
-    return wrapAsync(() => this[NATIVE_HANDLE].reportJsonAsync());
+    return wrapAsync(() => native.workbookReportJsonAsync(this[NATIVE_HANDLE]));
   }
 
   reportJsonSync() {
-    return wrapSync(() => this[NATIVE_HANDLE].reportJsonSync());
+    return wrapSync(() => native.workbookReportJsonSync(this[NATIVE_HANDLE]));
   }
 
   async report() {
@@ -754,22 +818,24 @@ class Workbook {
   }
 
   properties() {
-    const raw = wrapSync(() => this[NATIVE_HANDLE].properties());
+    const raw = wrapSync(() => native.workbookProperties(this[NATIVE_HANDLE]));
     return toDocProperties(raw);
   }
 
   setProperties(patch) {
     const normalized = normalizeDocPropertiesPatch(patch, "workbook");
-    wrapSync(() => this[NATIVE_HANDLE].setProperties(normalized));
+    wrapSync(() => native.workbookSetProperties(this[NATIVE_HANDLE], normalized));
   }
 
   definedNames() {
-    const raw = wrapSync(() => this[NATIVE_HANDLE].definedNames());
+    const raw = wrapSync(() => native.workbookDefinedNames(this[NATIVE_HANDLE]));
     return raw.map((d) => [d.name, d.refersTo]);
   }
 
   localDefinedNames() {
-    const raw = wrapSync(() => this[NATIVE_HANDLE].localDefinedNames());
+    const raw = wrapSync(() =>
+      native.workbookLocalDefinedNames(this[NATIVE_HANDLE])
+    );
     return raw.map((d) => [d.sheet, d.name, d.refersTo]);
   }
 
@@ -777,7 +843,9 @@ class Workbook {
     assertString(sheetName, "sheetName", "workbook");
     const r = assertU32(row, "row", "cell");
     const c = assertCol(col, "col", "cell");
-    const res = wrapSync(() => this[NATIVE_HANDLE].evaluateCell(sheetName, r, c));
+    const res = wrapSync(() =>
+      native.workbookEvaluateCell(this[NATIVE_HANDLE], sheetName, r, c)
+    );
     let value = null;
     if (res.kind === "text" || res.kind === "error") {
       value = res.valueStr ?? "";
@@ -797,90 +865,99 @@ class Workbook {
   toCsv(options) {
     return wrapAsync(() => {
       const callOpts = buildCsvCallOptions(options, null);
-      return this[NATIVE_HANDLE].toCsvAsync(callOpts);
+      return native.workbookToCsvAsync(this[NATIVE_HANDLE], callOpts);
     });
   }
 
   toCsvSync(options) {
     return wrapSync(() => {
       const callOpts = buildCsvCallOptions(options, null);
-      return this[NATIVE_HANDLE].toCsvSync(callOpts);
+      return native.workbookToCsvSync(this[NATIVE_HANDLE], callOpts);
     });
   }
 
   toHtml(options) {
     return wrapAsync(() => {
       const callOpts = buildMarkupCallOptions(options, null);
-      return this[NATIVE_HANDLE].toHtmlAsync(callOpts);
+      return native.workbookToHtmlAsync(this[NATIVE_HANDLE], callOpts);
     });
   }
 
   toHtmlSync(options) {
     return wrapSync(() => {
       const callOpts = buildMarkupCallOptions(options, null);
-      return this[NATIVE_HANDLE].toHtmlSync(callOpts);
+      return native.workbookToHtmlSync(this[NATIVE_HANDLE], callOpts);
     });
   }
 
   toMarkdown(options) {
     return wrapAsync(() => {
       const callOpts = buildMarkupCallOptions(options, null);
-      return this[NATIVE_HANDLE].toMarkdownAsync(callOpts);
+      return native.workbookToMarkdownAsync(this[NATIVE_HANDLE], callOpts);
     });
   }
 
   toMarkdownSync(options) {
     return wrapSync(() => {
       const callOpts = buildMarkupCallOptions(options, null);
-      return this[NATIVE_HANDLE].toMarkdownSync(callOpts);
+      return native.workbookToMarkdownSync(this[NATIVE_HANDLE], callOpts);
     });
   }
 
   addSheet(name) {
     assertString(name, "name", "workbook");
-    const index = wrapSync(() => this[NATIVE_HANDLE].addSheet(name));
+    const index = wrapSync(() => native.workbookAddSheet(this[NATIVE_HANDLE], name));
     return new Sheet(this[NATIVE_HANDLE], index);
   }
 
   defineName(name, refersTo) {
     assertString(name, "name", "workbook");
     assertString(refersTo, "refersTo", "workbook");
-    wrapSync(() => this[NATIVE_HANDLE].defineName(name, refersTo));
+    wrapSync(() =>
+      native.workbookDefineName(this[NATIVE_HANDLE], name, refersTo)
+    );
   }
 
   defineLocalName(sheet, name, refersTo) {
     assertString(sheet, "sheet", "workbook");
     assertString(name, "name", "workbook");
     assertString(refersTo, "refersTo", "workbook");
-    wrapSync(() => this[NATIVE_HANDLE].defineLocalName(sheet, name, refersTo));
+    wrapSync(() =>
+      native.workbookDefineLocalName(this[NATIVE_HANDLE], sheet, name, refersTo)
+    );
   }
 
   setActiveSheet(index) {
     const idx = assertU32(index, "index", "sheet_index");
-    wrapSync(() => this[NATIVE_HANDLE].setActiveSheet(idx));
+    wrapSync(() => native.workbookSetActiveSheet(this[NATIVE_HANDLE], idx));
   }
 
   toXlsx() {
-    return wrapAsync(() => this[NATIVE_HANDLE].toXlsxAsync());
+    return wrapAsync(() => native.workbookToXlsxAsync(this[NATIVE_HANDLE]));
   }
 
   toXlsxSync() {
-    return wrapSync(() => this[NATIVE_HANDLE].toXlsxSync());
+    return wrapSync(() => native.workbookToXlsxSync(this[NATIVE_HANDLE]));
   }
 
   toXlsxChecked() {
-    return wrapAsync(() => this[NATIVE_HANDLE].toXlsxCheckedAsync());
+    return wrapAsync(() => native.workbookToXlsxCheckedAsync(this[NATIVE_HANDLE]));
   }
 
   toXlsxCheckedSync() {
-    return wrapSync(() => this[NATIVE_HANDLE].toXlsxCheckedSync());
+    return wrapSync(() => native.workbookToXlsxCheckedSync(this[NATIVE_HANDLE]));
   }
 
   saveXlsx(filePath, options) {
     return wrapAsync(() => {
       const dest = assertPath(filePath, "saveXlsx");
       const { checked, overwrite } = parseSaveXlsxOptions(options);
-      return this[NATIVE_HANDLE].saveXlsxAsync(dest, checked, overwrite);
+      return native.workbookSaveXlsxAsync(
+        this[NATIVE_HANDLE],
+        dest,
+        checked,
+        overwrite
+      );
     });
   }
 
@@ -888,7 +965,12 @@ class Workbook {
     return wrapSync(() => {
       const dest = assertPath(filePath, "saveXlsxSync");
       const { checked, overwrite } = parseSaveXlsxOptions(options);
-      return this[NATIVE_HANDLE].saveXlsxSync(dest, checked, overwrite);
+      return native.workbookSaveXlsxSync(
+        this[NATIVE_HANDLE],
+        dest,
+        checked,
+        overwrite
+      );
     });
   }
 }
@@ -963,32 +1045,34 @@ class Spreadsheet {
 
   get format() {
     this._assertHandleUsable();
-    return wrapSync(() => this[NATIVE_HANDLE].format);
+    return wrapSync(() => native.spreadsheetFormat(this[NATIVE_HANDLE]));
   }
 
   get canEdit() {
     this._assertHandleUsable();
-    return wrapSync(() => this[NATIVE_HANDLE].canEdit);
+    return wrapSync(() => native.spreadsheetCanEdit(this[NATIVE_HANDLE]));
   }
 
   get readOnlyReason() {
     this._assertHandleUsable();
-    return wrapSync(() => this[NATIVE_HANDLE].readOnlyReason ?? null);
+    return wrapSync(
+      () => native.spreadsheetReadOnlyReason(this[NATIVE_HANDLE]) ?? null
+    );
   }
 
   editCapability() {
     this._assertHandleUsable();
-    return wrapSync(() => this[NATIVE_HANDLE].editCapability());
+    return wrapSync(() => native.spreadsheetEditCapability(this[NATIVE_HANDLE]));
   }
 
   editedParts() {
     this._assertHandleUsable();
-    return wrapSync(() => this[NATIVE_HANDLE].editedParts());
+    return wrapSync(() => native.spreadsheetEditedParts(this[NATIVE_HANDLE]));
   }
 
   workbook() {
     this._assertHandleUsable();
-    const wbHandle = wrapSync(() => this[NATIVE_HANDLE].workbook());
+    const wbHandle = wrapSync(() => native.spreadsheetWorkbook(this[NATIVE_HANDLE]));
     return new Workbook(wbHandle);
   }
 
@@ -1005,7 +1089,14 @@ class Spreadsheet {
     }
     const input = normalizeCellScalar(value, { allowNull: false, location: "edit" });
     wrapSync(() =>
-      this[NATIVE_HANDLE].setCell(sheetName, r, c, input, this[TX_TOKEN])
+      native.spreadsheetSetCell(
+        this[NATIVE_HANDLE],
+        sheetName,
+        r,
+        c,
+        input,
+        this[TX_TOKEN]
+      )
     );
   }
 
@@ -1016,7 +1107,8 @@ class Spreadsheet {
     const c = assertCol(col, "col", "edit");
     const num = assertFiniteNumber(serial, "serial", "edit");
     wrapSync(() =>
-      this[NATIVE_HANDLE].setCell(
+      native.spreadsheetSetCell(
+        this[NATIVE_HANDLE],
         sheetName,
         r,
         c,
@@ -1033,7 +1125,8 @@ class Spreadsheet {
     const c = assertCol(col, "col", "edit");
     assertString(error, "error", "edit");
     wrapSync(() =>
-      this[NATIVE_HANDLE].setCell(
+      native.spreadsheetSetCell(
+        this[NATIVE_HANDLE],
         sheetName,
         r,
         c,
@@ -1066,7 +1159,14 @@ class Spreadsheet {
       );
     });
     wrapSync(() =>
-      this[NATIVE_HANDLE].setCellRange(sheetName, r, c, grid, this[TX_TOKEN])
+      native.spreadsheetSetCellRange(
+        this[NATIVE_HANDLE],
+        sheetName,
+        r,
+        c,
+        grid,
+        this[TX_TOKEN]
+      )
     );
   }
 
@@ -1081,7 +1181,8 @@ class Spreadsheet {
         ? undefined
         : normalizeCellScalar(cached, { allowNull: false, location: "edit" });
     wrapSync(() =>
-      this[NATIVE_HANDLE].setFormula(
+      native.spreadsheetSetFormula(
+        this[NATIVE_HANDLE],
         sheetName,
         r,
         c,
@@ -1114,7 +1215,11 @@ class Spreadsheet {
       return { sheet: entry[0], row: r, col: c, value: v };
     });
     wrapSync(() =>
-      this[NATIVE_HANDLE].setFormulaCachedValues(converted, this[TX_TOKEN])
+      native.spreadsheetSetFormulaCachedValues(
+        this[NATIVE_HANDLE],
+        converted,
+        this[TX_TOKEN]
+      )
     );
   }
 
@@ -1124,7 +1229,13 @@ class Spreadsheet {
     const r = assertU32(row, "row", "edit");
     const c = assertCol(col, "col", "edit");
     wrapSync(() =>
-      this[NATIVE_HANDLE].clearCell(sheetName, r, c, this[TX_TOKEN])
+      native.spreadsheetClearCell(
+        this[NATIVE_HANDLE],
+        sheetName,
+        r,
+        c,
+        this[TX_TOKEN]
+      )
     );
   }
 
@@ -1136,7 +1247,15 @@ class Spreadsheet {
     const r1 = assertU32(endRow, "endRow", "edit");
     const c1 = assertCol(endCol, "endCol", "edit");
     wrapSync(() =>
-      this[NATIVE_HANDLE].clearRange(sheetName, r0, c0, r1, c1, this[TX_TOKEN])
+      native.spreadsheetClearRange(
+        this[NATIVE_HANDLE],
+        sheetName,
+        r0,
+        c0,
+        r1,
+        c1,
+        this[TX_TOKEN]
+      )
     );
   }
 
@@ -1153,7 +1272,12 @@ class Spreadsheet {
       normalizeCellScalar(v, { allowNull: false, location: "edit" })
     );
     return wrapSync(() =>
-      this[NATIVE_HANDLE].appendRow(sheetName, cells, this[TX_TOKEN])
+      native.spreadsheetAppendRow(
+        this[NATIVE_HANDLE],
+        sheetName,
+        cells,
+        this[TX_TOKEN]
+      )
     );
   }
 
@@ -1165,7 +1289,15 @@ class Spreadsheet {
     const r1 = assertU32(lastRow, "lastRow", "edit");
     const c1 = assertCol(lastCol, "lastCol", "edit");
     wrapSync(() =>
-      this[NATIVE_HANDLE].mergeCells(sheetName, r0, c0, r1, c1, this[TX_TOKEN])
+      native.spreadsheetMergeCells(
+        this[NATIVE_HANDLE],
+        sheetName,
+        r0,
+        c0,
+        r1,
+        c1,
+        this[TX_TOKEN]
+      )
     );
   }
 
@@ -1177,7 +1309,8 @@ class Spreadsheet {
     const r1 = assertU32(lastRow, "lastRow", "edit");
     const c1 = assertCol(lastCol, "lastCol", "edit");
     wrapSync(() =>
-      this[NATIVE_HANDLE].unmergeCells(
+      native.spreadsheetUnmergeCells(
+        this[NATIVE_HANDLE],
         sheetName,
         r0,
         c0,
@@ -1194,7 +1327,13 @@ class Spreadsheet {
     const r = assertU32(row, "row", "edit");
     const pt = assertFiniteNumber(points, "points", "edit");
     wrapSync(() =>
-      this[NATIVE_HANDLE].setRowHeight(sheetName, r, pt, this[TX_TOKEN])
+      native.spreadsheetSetRowHeight(
+        this[NATIVE_HANDLE],
+        sheetName,
+        r,
+        pt,
+        this[TX_TOKEN]
+      )
     );
   }
 
@@ -1204,7 +1343,13 @@ class Spreadsheet {
     const r = assertU32(row, "row", "edit");
     const h = assertBool(hidden, "hidden", "edit");
     wrapSync(() =>
-      this[NATIVE_HANDLE].setRowHidden(sheetName, r, h, this[TX_TOKEN])
+      native.spreadsheetSetRowHidden(
+        this[NATIVE_HANDLE],
+        sheetName,
+        r,
+        h,
+        this[TX_TOKEN]
+      )
     );
   }
 
@@ -1214,7 +1359,13 @@ class Spreadsheet {
     const c = assertCol(col, "col", "edit");
     const w = assertFiniteNumber(width, "width", "edit");
     wrapSync(() =>
-      this[NATIVE_HANDLE].setColumnWidth(sheetName, c, w, this[TX_TOKEN])
+      native.spreadsheetSetColumnWidth(
+        this[NATIVE_HANDLE],
+        sheetName,
+        c,
+        w,
+        this[TX_TOKEN]
+      )
     );
   }
 
@@ -1224,7 +1375,13 @@ class Spreadsheet {
     const c = assertCol(col, "col", "edit");
     const h = assertBool(hidden, "hidden", "edit");
     wrapSync(() =>
-      this[NATIVE_HANDLE].setColumnHidden(sheetName, c, h, this[TX_TOKEN])
+      native.spreadsheetSetColumnHidden(
+        this[NATIVE_HANDLE],
+        sheetName,
+        c,
+        h,
+        this[TX_TOKEN]
+      )
     );
   }
 
@@ -1234,7 +1391,13 @@ class Spreadsheet {
     const r = assertU32(row, "row", "edit");
     const c = assertCol(col, "col", "edit");
     wrapSync(() =>
-      this[NATIVE_HANDLE].setFreezePanes(sheetName, r, c, this[TX_TOKEN])
+      native.spreadsheetSetFreezePanes(
+        this[NATIVE_HANDLE],
+        sheetName,
+        r,
+        c,
+        this[TX_TOKEN]
+      )
     );
   }
 
@@ -1242,7 +1405,11 @@ class Spreadsheet {
     this._assertCanMutate();
     assertString(sheetName, "sheetName", "edit");
     wrapSync(() =>
-      this[NATIVE_HANDLE].clearFreezePanes(sheetName, this[TX_TOKEN])
+      native.spreadsheetClearFreezePanes(
+        this[NATIVE_HANDLE],
+        sheetName,
+        this[TX_TOKEN]
+      )
     );
   }
 
@@ -1251,20 +1418,29 @@ class Spreadsheet {
     assertString(oldName, "oldName", "edit");
     assertString(newName, "newName", "edit");
     wrapSync(() =>
-      this[NATIVE_HANDLE].renameSheet(oldName, newName, this[TX_TOKEN])
+      native.spreadsheetRenameSheet(
+        this[NATIVE_HANDLE],
+        oldName,
+        newName,
+        this[TX_TOKEN]
+      )
     );
   }
 
   addSheet(name) {
     this._assertCanMutate();
     assertString(name, "name", "edit");
-    wrapSync(() => this[NATIVE_HANDLE].addSheet(name, this[TX_TOKEN]));
+    wrapSync(() =>
+      native.spreadsheetAddSheet(this[NATIVE_HANDLE], name, this[TX_TOKEN])
+    );
   }
 
   deleteSheet(name) {
     this._assertCanMutate();
     assertString(name, "name", "edit");
-    wrapSync(() => this[NATIVE_HANDLE].deleteSheet(name, this[TX_TOKEN]));
+    wrapSync(() =>
+      native.spreadsheetDeleteSheet(this[NATIVE_HANDLE], name, this[TX_TOKEN])
+    );
   }
 
   setSheetVisibility(sheetName, visible) {
@@ -1272,7 +1448,12 @@ class Spreadsheet {
     assertString(sheetName, "sheetName", "edit");
     assertString(visible, "visible", "edit");
     wrapSync(() =>
-      this[NATIVE_HANDLE].setSheetVisibility(sheetName, visible, this[TX_TOKEN])
+      native.spreadsheetSetSheetVisibility(
+        this[NATIVE_HANDLE],
+        sheetName,
+        visible,
+        this[TX_TOKEN]
+      )
     );
   }
 
@@ -1280,7 +1461,11 @@ class Spreadsheet {
     this._assertCanMutate();
     assertString(sheetName, "sheetName", "edit");
     wrapSync(() =>
-      this[NATIVE_HANDLE].setActiveSheet(sheetName, this[TX_TOKEN])
+      native.spreadsheetSetActiveSheet(
+        this[NATIVE_HANDLE],
+        sheetName,
+        this[TX_TOKEN]
+      )
     );
   }
 
@@ -1289,7 +1474,12 @@ class Spreadsheet {
     assertString(name, "name", "edit");
     assertString(refersTo, "refersTo", "edit");
     wrapSync(() =>
-      this[NATIVE_HANDLE].setDefinedName(name, refersTo, this[TX_TOKEN])
+      native.spreadsheetSetDefinedName(
+        this[NATIVE_HANDLE],
+        name,
+        refersTo,
+        this[TX_TOKEN]
+      )
     );
   }
 
@@ -1297,7 +1487,11 @@ class Spreadsheet {
     this._assertCanMutate();
     const normalized = normalizeDocPropertiesPatch(patch, "edit");
     wrapSync(() =>
-      this[NATIVE_HANDLE].setDocumentProperties(normalized, this[TX_TOKEN])
+      native.spreadsheetSetDocumentProperties(
+        this[NATIVE_HANDLE],
+        normalized,
+        this[TX_TOKEN]
+      )
     );
   }
 
@@ -1324,20 +1518,24 @@ class Spreadsheet {
         location: "edit",
       });
     }
-    const txId = wrapSync(() => this[NATIVE_HANDLE].beginTransaction());
+    const txId = wrapSync(() =>
+      native.spreadsheetBeginTransaction(this[NATIVE_HANDLE])
+    );
     this[TX_STATE].activeTxId = txId;
     const txHandle = this._createTransactionHandle(txId);
     let settled = false;
     try {
       const result = await fn(txHandle);
-      await wrapAsync(() => this[NATIVE_HANDLE].commitTransactionAsync(txId));
+      await wrapAsync(() =>
+        native.spreadsheetCommitTransactionAsync(this[NATIVE_HANDLE], txId)
+      );
       settled = true;
       this[TX_STATE].activeTxId = null;
       return result;
     } catch (err) {
       if (!settled) {
         try {
-          this[NATIVE_HANDLE].rollbackTransaction(txId);
+          native.spreadsheetRollbackTransaction(this[NATIVE_HANDLE], txId);
         } catch {
           // Preserve original error.
         }
@@ -1368,7 +1566,9 @@ class Spreadsheet {
         location: "edit",
       });
     }
-    const txId = wrapSync(() => this[NATIVE_HANDLE].beginTransaction());
+    const txId = wrapSync(() =>
+      native.spreadsheetBeginTransaction(this[NATIVE_HANDLE])
+    );
     this[TX_STATE].activeTxId = txId;
     const txHandle = this._createTransactionHandle(txId);
     let settled = false;
@@ -1384,14 +1584,16 @@ class Spreadsheet {
           { kind: "invalid_argument", location: "edit" }
         );
       }
-      wrapSync(() => this[NATIVE_HANDLE].commitTransactionSync(txId));
+      wrapSync(() =>
+        native.spreadsheetCommitTransactionSync(this[NATIVE_HANDLE], txId)
+      );
       settled = true;
       this[TX_STATE].activeTxId = null;
       return result;
     } catch (err) {
       if (!settled) {
         try {
-          this[NATIVE_HANDLE].rollbackTransaction(txId);
+          native.spreadsheetRollbackTransaction(this[NATIVE_HANDLE], txId);
         } catch {
           // Preserve original error.
         }
@@ -1404,14 +1606,14 @@ class Spreadsheet {
   save() {
     return wrapAsync(() => {
       this._assertCanSave();
-      return this[NATIVE_HANDLE].saveAsync();
+      return native.spreadsheetSaveAsync(this[NATIVE_HANDLE]);
     });
   }
 
   saveSync() {
     return wrapSync(() => {
       this._assertCanSave();
-      return this[NATIVE_HANDLE].saveSync();
+      return native.spreadsheetSaveSync(this[NATIVE_HANDLE]);
     });
   }
 
@@ -1420,7 +1622,7 @@ class Spreadsheet {
       this._assertCanSave();
       const dest = assertPath(filePath, "saveTo");
       const { overwrite } = parseSaveToOptions(options);
-      return this[NATIVE_HANDLE].saveToAsync(dest, overwrite);
+      return native.spreadsheetSaveToAsync(this[NATIVE_HANDLE], dest, overwrite);
     });
   }
 
@@ -1429,7 +1631,7 @@ class Spreadsheet {
       this._assertCanSave();
       const dest = assertPath(filePath, "saveToSync");
       const { overwrite } = parseSaveToOptions(options);
-      return this[NATIVE_HANDLE].saveToSync(dest, overwrite);
+      return native.spreadsheetSaveToSync(this[NATIVE_HANDLE], dest, overwrite);
     });
   }
 }
@@ -1490,29 +1692,35 @@ class WorkbookReader {
   }
 
   get date1904() {
-    return wrapSync(() => this[NATIVE_HANDLE].date1904);
+    return wrapSync(() => native.readerDate1904(this[NATIVE_HANDLE]));
   }
 
   get inflatedBytesUsed() {
-    return wrapSync(() => this[NATIVE_HANDLE].inflatedBytesUsed);
+    return wrapSync(() => native.readerInflatedBytesUsed(this[NATIVE_HANDLE]));
   }
 
   get remainingInflatedBytes() {
-    return wrapSync(() => this[NATIVE_HANDLE].remainingInflatedBytes);
+    return wrapSync(() =>
+      native.readerRemainingInflatedBytes(this[NATIVE_HANDLE])
+    );
   }
 
   sheetNames() {
-    return wrapSync(() => this[NATIVE_HANDLE].sheetNames());
+    return wrapSync(() => native.readerSheetNames(this[NATIVE_HANDLE]));
   }
 
   sheetMetadata() {
-    return wrapSync(() => this[NATIVE_HANDLE].sheetMetadata());
+    return wrapSync(() => native.readerSheetMetadata(this[NATIVE_HANDLE]));
   }
 
   readWorksheetCells(first, second) {
     return wrapAsync(async () => {
       const { selector, limit } = parseReadWorksheetCellsArgs(first, second);
-      const raw = await this[NATIVE_HANDLE].readWorksheetCellsAsync(selector, limit);
+      const raw = await native.readerReadWorksheetCellsAsync(
+        this[NATIVE_HANDLE],
+        selector,
+        limit
+      );
       return raw.map((c) => new Cell(c));
     });
   }
@@ -1520,7 +1728,11 @@ class WorkbookReader {
   readWorksheetCellsSync(first, second) {
     return wrapSync(() => {
       const { selector, limit } = parseReadWorksheetCellsArgs(first, second);
-      const raw = this[NATIVE_HANDLE].readWorksheetCellsSync(selector, limit);
+      const raw = native.readerReadWorksheetCellsSync(
+        this[NATIVE_HANDLE],
+        selector,
+        limit
+      );
       return raw.map((c) => new Cell(c));
     });
   }

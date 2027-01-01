@@ -123,14 +123,12 @@ impl Task for ReadWorksheetCellsTask {
     }
 }
 
-/// Native lazy workbook reader wrapped by the JS `WorkbookReader` class.
-#[allow(unsafe_code)]
-#[napi]
-pub struct NativeWorkbookReader {
+/// Opaque native handle for a lazy workbook reader stored inside a JS `External`.
+pub struct ReaderHandle {
     inner: Arc<Mutex<rxls::WorkbookReader<ReaderSource>>>,
 }
 
-impl NativeWorkbookReader {
+impl ReaderHandle {
     pub(crate) fn new(reader: rxls::WorkbookReader<ReaderSource>) -> Self {
         Self {
             inner: Arc::new(Mutex::new(reader)),
@@ -138,112 +136,115 @@ impl NativeWorkbookReader {
     }
 }
 
+/// Return all sheet names without inflating worksheets.
 #[allow(unsafe_code)]
 #[napi]
-impl NativeWorkbookReader {
-    /// Return all sheet names without inflating worksheets.
-    #[napi]
-    pub fn sheet_names(&self) -> Result<Vec<String>> {
-        let guard = self
-            .inner
-            .lock()
-            .map_err(|_| ErrorDetails::internal_lock().into_napi_err())?;
-        Ok(guard
-            .sheet_names()
-            .into_iter()
-            .map(str::to_string)
-            .collect())
-    }
+pub fn reader_sheet_names(handle: &External<ReaderHandle>) -> Result<Vec<String>> {
+    let guard = handle
+        .inner
+        .lock()
+        .map_err(|_| ErrorDetails::internal_lock().into_napi_err())?;
+    Ok(guard
+        .sheet_names()
+        .into_iter()
+        .map(str::to_string)
+        .collect())
+}
 
-    /// Return sheet metadata entries (`name`, `sheetType`, `visible`).
-    #[napi]
-    pub fn sheet_metadata(&self) -> Result<Vec<JsSheetMetadata>> {
-        let guard = self
-            .inner
-            .lock()
-            .map_err(|_| ErrorDetails::internal_lock().into_napi_err())?;
-        Ok(guard
-            .sheet_metadata()
-            .iter()
-            .map(|entry| JsSheetMetadata {
-                name: entry.name.clone(),
-                sheet_type: match entry.typ {
-                    rxls::SheetType::WorkSheet => "worksheet",
-                    rxls::SheetType::ChartSheet => "chart",
-                    rxls::SheetType::DialogSheet => "dialog",
-                    rxls::SheetType::MacroSheet => "macro",
-                    rxls::SheetType::Vba => "vba",
-                }
-                .to_string(),
-                visible: match entry.visible {
-                    rxls::SheetVisible::Visible => "visible",
-                    rxls::SheetVisible::Hidden => "hidden",
-                    rxls::SheetVisible::VeryHidden => "very_hidden",
-                }
-                .to_string(),
-            })
-            .collect())
-    }
+/// Return sheet metadata entries (`name`, `sheetType`, `visible`).
+#[allow(unsafe_code)]
+#[napi]
+pub fn reader_sheet_metadata(handle: &External<ReaderHandle>) -> Result<Vec<JsSheetMetadata>> {
+    let guard = handle
+        .inner
+        .lock()
+        .map_err(|_| ErrorDetails::internal_lock().into_napi_err())?;
+    Ok(guard
+        .sheet_metadata()
+        .iter()
+        .map(|entry| JsSheetMetadata {
+            name: entry.name.clone(),
+            sheet_type: match entry.typ {
+                rxls::SheetType::WorkSheet => "worksheet",
+                rxls::SheetType::ChartSheet => "chart",
+                rxls::SheetType::DialogSheet => "dialog",
+                rxls::SheetType::MacroSheet => "macro",
+                rxls::SheetType::Vba => "vba",
+            }
+            .to_string(),
+            visible: match entry.visible {
+                rxls::SheetVisible::Visible => "visible",
+                rxls::SheetVisible::Hidden => "hidden",
+                rxls::SheetVisible::VeryHidden => "very_hidden",
+            }
+            .to_string(),
+        })
+        .collect())
+}
 
-    /// True when the workbook uses the 1904 date epoch.
-    #[napi(getter)]
-    pub fn date1904(&self) -> Result<bool> {
-        let guard = self
-            .inner
-            .lock()
-            .map_err(|_| ErrorDetails::internal_lock().into_napi_err())?;
-        Ok(guard.date1904())
-    }
+/// True when the workbook uses the 1904 date epoch.
+#[allow(unsafe_code)]
+#[napi]
+pub fn reader_date1904(handle: &External<ReaderHandle>) -> Result<bool> {
+    let guard = handle
+        .inner
+        .lock()
+        .map_err(|_| ErrorDetails::internal_lock().into_napi_err())?;
+    Ok(guard.date1904())
+}
 
-    /// Cumulative ZIP-inflated bytes consumed so far.
-    #[napi(getter)]
-    pub fn inflated_bytes_used(&self) -> Result<f64> {
-        let guard = self
-            .inner
-            .lock()
-            .map_err(|_| ErrorDetails::internal_lock().into_napi_err())?;
-        Ok(guard.inflated_bytes_used() as f64)
-    }
+/// Cumulative ZIP-inflated bytes consumed so far.
+#[allow(unsafe_code)]
+#[napi]
+pub fn reader_inflated_bytes_used(handle: &External<ReaderHandle>) -> Result<f64> {
+    let guard = handle
+        .inner
+        .lock()
+        .map_err(|_| ErrorDetails::internal_lock().into_napi_err())?;
+    Ok(guard.inflated_bytes_used() as f64)
+}
 
-    /// Remaining ZIP-inflated bytes before `maxInflatedBytes` is reached.
-    #[napi(getter)]
-    pub fn remaining_inflated_bytes(&self) -> Result<f64> {
-        let guard = self
-            .inner
-            .lock()
-            .map_err(|_| ErrorDetails::internal_lock().into_napi_err())?;
-        Ok(guard.remaining_inflated_bytes() as f64)
-    }
+/// Remaining ZIP-inflated bytes before `maxInflatedBytes` is reached.
+#[allow(unsafe_code)]
+#[napi]
+pub fn reader_remaining_inflated_bytes(handle: &External<ReaderHandle>) -> Result<f64> {
+    let guard = handle
+        .inner
+        .lock()
+        .map_err(|_| ErrorDetails::internal_lock().into_napi_err())?;
+    Ok(guard.remaining_inflated_bytes() as f64)
+}
 
-    /// Stream worksheet cells asynchronously on the libuv threadpool.
-    #[napi]
-    pub fn read_worksheet_cells_async(
-        &self,
-        selector: Option<JsSheetSelector>,
-        limit: Option<f64>,
-    ) -> Result<AsyncTask<ReadWorksheetCellsTask>> {
-        let selector = parse_selector(selector.as_ref()).map_err(ErrorDetails::into_napi_err)?;
-        let limit = parse_limit(limit).map_err(ErrorDetails::into_napi_err)?;
-        Ok(AsyncTask::new(ReadWorksheetCellsTask {
-            inner: Arc::clone(&self.inner),
-            selector,
-            limit,
-        }))
-    }
+/// Stream worksheet cells asynchronously on the libuv threadpool.
+#[allow(unsafe_code)]
+#[napi]
+pub fn reader_read_worksheet_cells_async(
+    handle: &External<ReaderHandle>,
+    selector: Option<JsSheetSelector>,
+    limit: Option<f64>,
+) -> Result<AsyncTask<ReadWorksheetCellsTask>> {
+    let selector = parse_selector(selector.as_ref()).map_err(ErrorDetails::into_napi_err)?;
+    let limit = parse_limit(limit).map_err(ErrorDetails::into_napi_err)?;
+    Ok(AsyncTask::new(ReadWorksheetCellsTask {
+        inner: Arc::clone(&handle.inner),
+        selector,
+        limit,
+    }))
+}
 
-    /// Stream worksheet cells synchronously.
-    #[napi]
-    pub fn read_worksheet_cells_sync(
-        &self,
-        selector: Option<JsSheetSelector>,
-        limit: Option<f64>,
-    ) -> Result<Vec<JsCellData>> {
-        let selector = parse_selector(selector.as_ref()).map_err(ErrorDetails::into_napi_err)?;
-        let limit = parse_limit(limit).map_err(ErrorDetails::into_napi_err)?;
-        let mut guard = self
-            .inner
-            .lock()
-            .map_err(|_| ErrorDetails::internal_lock().into_napi_err())?;
-        read_cells_impl(&mut guard, &selector, limit).map_err(ErrorDetails::into_napi_err)
-    }
+/// Stream worksheet cells synchronously.
+#[allow(unsafe_code)]
+#[napi]
+pub fn reader_read_worksheet_cells_sync(
+    handle: &External<ReaderHandle>,
+    selector: Option<JsSheetSelector>,
+    limit: Option<f64>,
+) -> Result<Vec<JsCellData>> {
+    let selector = parse_selector(selector.as_ref()).map_err(ErrorDetails::into_napi_err)?;
+    let limit = parse_limit(limit).map_err(ErrorDetails::into_napi_err)?;
+    let mut guard = handle
+        .inner
+        .lock()
+        .map_err(|_| ErrorDetails::internal_lock().into_napi_err())?;
+    read_cells_impl(&mut guard, &selector, limit).map_err(ErrorDetails::into_napi_err)
 }
