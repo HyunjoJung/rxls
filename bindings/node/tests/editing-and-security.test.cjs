@@ -310,8 +310,11 @@ test("openEditable fails closed on unsupported OpenOptions and enforces tighter 
 
   for (const opts of [
     { maxRetainedBytes: 100 },
+    { maxRetainedBytes: 256 * 1024 * 1024 },
     { maxStyleBytes: 100 },
+    { maxStyleBytes: 64 * 1024 * 1024 },
     { maxImageBytes: 100 },
+    { maxImageBytes: 256 * 1024 * 1024 },
     { codepage: 949 },
     { sheetNames: ["Data"] },
     { maxInflatedBytes: 1024 * 1024 * 1024 },
@@ -474,4 +477,163 @@ test("async APIs run on libuv threadpool without blocking the Node.js event loop
     ticks >= 1,
     `expected Node.js event-loop timer ticks during concurrent async work, got ${ticks}`
   );
+});
+
+test("transaction blocks external concurrent edits on sp and invalidates leaked tx handles (B4)", async () => {
+  const wb = rxls.createWorkbook();
+  const s = wb.addSheet("S");
+  s.write(0, 0, "orig0");
+  s.write(1, 0, "orig1");
+  const sp = await rxls.openEditable(await wb.toXlsxChecked());
+
+  let leakedRollbackTx = null;
+  let externalBlocked = false;
+  let externalDocPropBlocked = false;
+
+  const txPromise = sp.transaction(async (tx) => {
+    leakedRollbackTx = tx;
+    tx.setCell("S", 0, 0, "from-tx");
+    await new Promise((resolve) => setTimeout(resolve, 25));
+    throw new Error("tx-abort");
+  });
+
+  // Immediately while async transaction is awaiting, external edits on sp must fail closed
+  try {
+    sp.setCell("S", 1, 0, "external-edit");
+  } catch (err) {
+    externalBlocked =
+      err instanceof rxls.RxlsError &&
+      err.kind === "invalid_argument" &&
+      err.location === "edit";
+  }
+  try {
+    sp.setDocumentProperties({ title: "external-prop" });
+  } catch (err) {
+    externalDocPropBlocked =
+      err instanceof rxls.RxlsError &&
+      err.kind === "invalid_argument" &&
+      err.location === "edit";
+  }
+
+  await assert.rejects(() => txPromise, /tx-abort/);
+  assert.equal(externalBlocked, true, "external sp.setCell must be rejected during active transaction");
+  assert.equal(
+    externalDocPropBlocked,
+    true,
+    "external sp.setDocumentProperties must be rejected during active transaction"
+  );
+
+  // Rollback restored both cells cleanly
+  const afterAbort = await rxls.open(await sp.save());
+  assert.equal(afterAbort.sheet("S").cell(0, 0).value, "orig0");
+  assert.equal(afterAbort.sheet("S").cell(1, 0).value, "orig1");
+
+  // Leaked tx handle from rolled-back transaction must fail closed on every call
+  assert.ok(leakedRollbackTx !== null);
+  for (const fn of [
+    () => leakedRollbackTx.setCell("S", 0, 0, "stale"),
+    () => leakedRollbackTx.setDocumentProperties({ title: "stale" }),
+    () => leakedRollbackTx.workbook(),
+    () => leakedRollbackTx.editedParts(),
+    () => leakedRollbackTx.saveSync(),
+  ]) {
+    assert.throws(
+      fn,
+      (err) =>
+        err instanceof rxls.RxlsError &&
+        err.kind === "invalid_argument" &&
+        err.location === "edit"
+    );
+  }
+  await assert.rejects(
+    () => leakedRollbackTx.save(),
+    (err) => err instanceof rxls.RxlsError && err.kind === "invalid_argument"
+  );
+  await assert.rejects(
+    () => leakedRollbackTx.transaction(() => {}),
+    (err) => err instanceof rxls.RxlsError && err.kind === "invalid_argument"
+  );
+
+  // Leaked tx handle from a committed transaction must also fail closed even during a new tx
+  let leakedCommittedTx = null;
+  await sp.transaction((tx) => {
+    leakedCommittedTx = tx;
+    tx.setCell("S", 0, 0, "committed-v1");
+  });
+  assert.throws(
+    () => leakedCommittedTx.setCell("S", 0, 0, "post-commit-mutation"),
+    (err) => err instanceof rxls.RxlsError && err.kind === "invalid_argument"
+  );
+  await sp.transaction((tx2) => {
+    assert.throws(
+      () => leakedCommittedTx.setCell("S", 0, 0, "cross-tx-mutation"),
+      (err) => err instanceof rxls.RxlsError && err.kind === "invalid_argument"
+    );
+    tx2.setCell("S", 1, 0, "committed-v2");
+  });
+
+  const finalWb = await rxls.open(await sp.save());
+  assert.equal(finalWb.sheet("S").cell(0, 0).value, "committed-v1");
+  assert.equal(finalWb.sheet("S").cell(1, 0).value, "committed-v2");
+});
+
+test("async path APIs snapshot relative path before process.chdir() and reject f32 overflow / unknown options (NB3, NB4, NB6)", async () => {
+  const tmpDir = makeTempDir();
+  const prevCwd = process.cwd();
+  try {
+    const d1 = path.join(tmpDir, "d1");
+    const d2 = path.join(tmpDir, "d2");
+    fs.mkdirSync(d1);
+    fs.mkdirSync(d2);
+
+    const wb = rxls.createWorkbook();
+    wb.addSheet("S").write(0, 0, "before-chdir");
+    const src = path.join(d1, "rel.xlsx");
+    await wb.saveXlsx(src);
+
+    // NB3: call openEditablePath with relative path, then chdir IMMEDIATELY before awaiting
+    process.chdir(d1);
+    const pendingSp = rxls.openEditablePath("rel.xlsx");
+    process.chdir(d2);
+    const sp = await pendingSp;
+    assert.equal(sp.workbook().sheet("S").cell(0, 0).value, "before-chdir");
+    await assert.rejects(
+      () => sp.saveTo(src, { overwrite: true }),
+      (err) => err instanceof rxls.RxlsError && err.kind === "overwrite_refused"
+    );
+
+    // NB4: Spreadsheet layout setters reject f32 overflow
+    assert.throws(
+      () => sp.setColumnWidth("S", 0, 1e308),
+      (err) =>
+        err instanceof rxls.RxlsError &&
+        err.kind === "invalid_argument" &&
+        err.location === "edit"
+    );
+    assert.throws(
+      () => sp.setRowHeight("S", 0, 1e308),
+      (err) =>
+        err instanceof rxls.RxlsError &&
+        err.kind === "invalid_argument" &&
+        err.location === "edit"
+    );
+
+    // NB6: unknown keys rejected on saveTo and WorkbookReader.readWorksheetCells
+    await assert.rejects(
+      () => sp.saveTo(path.join(d2, "out.xlsx"), { unknownOpt: true }),
+      (err) => err instanceof rxls.RxlsError && err.kind === "invalid_argument"
+    );
+    const reader = await rxls.openReaderPath(src);
+    await assert.rejects(
+      () => reader.readWorksheetCells({ unknownOpt: true }),
+      (err) => err instanceof rxls.RxlsError && err.kind === "invalid_argument"
+    );
+    await assert.rejects(
+      () => reader.readWorksheetCells(0, { unknownOpt: true }),
+      (err) => err instanceof rxls.RxlsError && err.kind === "invalid_argument"
+    );
+  } finally {
+    process.chdir(prevCwd);
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
 });

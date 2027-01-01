@@ -230,15 +230,18 @@ jobs:
           if [[ "$RUNNER_OS" == "Windows" ]]; then
             ORACLE="$(cygpath -w "$(pwd)/bindings/node/target/debug/examples/native_parity.exe")"
             TSC_BIN="$(cygpath -w "$RUNNER_TEMP/ts-tool/node_modules/typescript/bin/tsc")"
+            TYPES_DIR="$(cygpath -w "$RUNNER_TEMP/ts-tool/node_modules/@types")"
           else
             ORACLE="$(pwd)/bindings/node/target/debug/examples/native_parity"
             TSC_BIN="$RUNNER_TEMP/ts-tool/node_modules/typescript/bin/tsc"
+            TYPES_DIR="$RUNNER_TEMP/ts-tool/node_modules/@types"
           fi
           node bindings/node/scripts/verify-clean-consumer.mjs \
             --main-tarball "$MAIN_TGZ" \
             --platform-tarball "$PLAT_TGZ" \
             --oracle-bin "$ORACLE" \
-            --tsc-bin "$TSC_BIN"
+            --tsc-bin "$TSC_BIN" \
+            --types-dir "$TYPES_DIR"
       - name: Collect publishable tarballs
         shell: bash
         run: |

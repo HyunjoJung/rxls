@@ -5,7 +5,7 @@ const assert = require("node:assert/strict");
 const fs = require("node:fs");
 const path = require("node:path");
 
-const { FIXTURES_DIR, loadRxls, makeTempDir } = require("./helpers.cjs");
+const { FIXTURES_DIR, loadRxls, makeTempDir, readZipParts } = require("./helpers.cjs");
 
 const rxls = loadRxls();
 
@@ -227,4 +227,80 @@ test("toXlsxChecked reports structured write errors with sheet/row/col", async (
       err.row === 2_000_000 &&
       err.col === 3
   );
+});
+
+test("Format.merge and withColor/withFill override hex <-> RGB colors without conflict (B3)", async () => {
+  const hexToRgb = new rxls.Format({ color: "#FF0000", bold: true }).merge(
+    new rxls.Format({ color: [0, 255, 0] })
+  );
+  const rgbToHex = new rxls.Format({ fill: [10, 20, 30] }).merge({
+    fill: "#112233",
+  });
+  const hexFillToRgb = new rxls.Format({ fill: "#112233" }).merge(
+    new rxls.Format({ fill: [40, 50, 60] })
+  );
+  const chained = new rxls.Format({ color: "#FF0000", fill: "#112233" })
+    .withColor([0, 128, 255])
+    .withFill([1, 2, 3])
+    .withColor("#ABCDEF")
+    .withFill("#654321");
+
+  const wb = rxls.createWorkbook();
+  const s = wb.addSheet("Colors");
+  s.write(0, 0, "a", hexToRgb);
+  s.write(0, 1, "b", rgbToHex);
+  s.write(1, 0, "c", hexFillToRgb);
+  s.write(1, 1, "d", chained);
+
+  const bytes = await wb.toXlsxChecked();
+  const stylesXml = readZipParts(bytes).get("xl/styles.xml").toString("utf-8");
+  assert.ok(stylesXml.includes("00FF00"), "expected overridden RGB color 00FF00");
+  assert.ok(stylesXml.includes("112233"), "expected overridden hex fill 112233");
+  assert.ok(stylesXml.includes("28323C"), "expected overridden RGB fill 28323C");
+  assert.ok(stylesXml.includes("ABCDEF"), "expected chained hex color ABCDEF");
+  assert.ok(stylesXml.includes("654321"), "expected chained hex fill 654321");
+});
+
+test("rejects f32-overflow layout measures and unknown export/save options (NB4, NB6)", async () => {
+  const tmpDir = makeTempDir();
+  try {
+    const wb = rxls.createWorkbook();
+    const s = wb.addSheet("Data");
+    s.write(0, 0, "hello");
+
+    // NB4: finite f64 values overflowing f32::MAX must fail closed
+    assert.throws(
+      () => s.setColumnWidth(0, 1e308),
+      (err) =>
+        err instanceof rxls.RxlsError &&
+        err.kind === "invalid_argument" &&
+        err.location === "cell"
+    );
+    assert.throws(
+      () => s.setRowHeight(0, 1e308),
+      (err) =>
+        err instanceof rxls.RxlsError &&
+        err.kind === "invalid_argument" &&
+        err.location === "cell"
+    );
+
+    // NB6: unknown keys rejected on export and saveXlsx options
+    for (const fn of [
+      () => wb.toCsv({ unknownOpt: true }),
+      () => wb.toCsv({ cellRange: "A1:A1" }),
+      () => s.toCsv({ sheet: 0 }),
+      () => wb.toHtml({ bogus: 1 }),
+      () => s.toHtml({ sheet: 0 }),
+      () => wb.toMarkdown({ bogus: 1 }),
+      () => wb.saveXlsx(path.join(tmpDir, "bad.xlsx"), { bogus: true }),
+    ]) {
+      await assert.rejects(
+        fn,
+        (err) =>
+          err instanceof rxls.RxlsError && err.kind === "invalid_argument"
+      );
+    }
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
 });

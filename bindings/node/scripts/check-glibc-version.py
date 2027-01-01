@@ -11,6 +11,7 @@ import sys
 
 
 GLIBC_RE = re.compile(r"GLIBC_(\d+)\.(\d+)(?:\.(\d+))?")
+GLIBC_PRIVATE_RE = re.compile(r"\bGLIBC_PRIVATE\b")
 
 
 def parse_version(text: str) -> tuple[int, int, int]:
@@ -22,7 +23,18 @@ def parse_version(text: str) -> tuple[int, int, int]:
     raise ValueError(f"invalid glibc version {text!r}")
 
 
-def extract_glibc_versions(binary: Path) -> set[tuple[int, int, int]]:
+def parse_readelf_output(output: str) -> tuple[set[tuple[int, int, int]], bool]:
+    versions: set[tuple[int, int, int]] = set()
+    for match in GLIBC_RE.finditer(output):
+        major = int(match.group(1))
+        minor = int(match.group(2))
+        patch = int(match.group(3) or 0)
+        versions.add((major, minor, patch))
+    has_private = GLIBC_PRIVATE_RE.search(output) is not None
+    return versions, has_private
+
+
+def extract_glibc_versions(binary: Path) -> tuple[set[tuple[int, int, int]], bool]:
     completed = subprocess.run(
         ["readelf", "-V", "--wide", str(binary)],
         check=True,
@@ -31,13 +43,7 @@ def extract_glibc_versions(binary: Path) -> set[tuple[int, int, int]]:
         encoding="utf-8",
         errors="replace",
     )
-    versions: set[tuple[int, int, int]] = set()
-    for match in GLIBC_RE.finditer(completed.stdout):
-        major = int(match.group(1))
-        minor = int(match.group(2))
-        patch = int(match.group(3) or 0)
-        versions.add((major, minor, patch))
-    return versions
+    return parse_readelf_output(completed.stdout)
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -55,7 +61,13 @@ def main(argv: list[str] | None = None) -> int:
         return 2
 
     limit = parse_version(args.max_version)
-    versions = extract_glibc_versions(args.binary)
+    versions, has_private = extract_glibc_versions(args.binary)
+    if has_private:
+        print(
+            f"glibc check FAILED for {args.binary}: references forbidden GLIBC_PRIVATE symbols",
+            file=sys.stderr,
+        )
+        return 1
     if not versions:
         print(
             f"glibc check: no GLIBC_* version entries found in {args.binary}; failing closed",
