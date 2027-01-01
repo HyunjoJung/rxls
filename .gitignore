@@ -5,6 +5,8 @@
 !.env.example
 bindings/wasm/target
 bindings/mcp/target
+bindings/python/target
+bindings/python/dist
 render/target
 fuzz/target
 fuzz/Cargo.lock

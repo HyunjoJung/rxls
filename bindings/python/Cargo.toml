@@ -1,0 +1,33 @@
+[package]
+name = "rxls-py"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.88"
+license = "MIT"
+description = "Python bindings for the rxls native Rust spreadsheet toolkit"
+repository = "https://github.com/HyunjoJung/rxls"
+homepage = "https://hyunjojung.github.io/rxls/"
+readme = "README.md"
+authors = ["Hyunjo Jung <j96263732@gmail.com>"]
+keywords = ["python", "pyo3", "xls", "xlsx", "spreadsheet"]
+categories = ["parser-implementations", "api-bindings"]
+publish = false
+
+[lib]
+name = "_rxls"
+crate-type = ["cdylib", "rlib"]
+
+[features]
+default = []
+extension-module = ["pyo3/extension-module"]
+
+[dependencies]
+pyo3 = { version = "0.30.1", features = ["abi3-py39"] }
+rxls = { version = "0.3.1", path = "../..", default-features = false, features = ["full"] }
+
+[lints.rust]
+missing_docs = "deny"
+rust_2018_idioms = { level = "warn", priority = -1 }
+
+[lints.clippy]
+all = "warn"
