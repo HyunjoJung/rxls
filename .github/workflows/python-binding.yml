@@ -174,7 +174,7 @@ jobs:
             --release \
             --locked \
             --target "${{ matrix.target }}" \
-            "${EXTRA_ARGS[@]}" \
+            ${EXTRA_ARGS[@]+"${EXTRA_ARGS[@]}"} \
             --out target/wheels
           ls -la target/wheels
           WHEEL_PATH="$(ls target/wheels/rxls_py-*.whl | head -n 1)"
