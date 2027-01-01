@@ -85,6 +85,34 @@ Expected stdout prints `xlsx ['Data'] 84.0`. See the
 `WorkbookReader` streaming, styled `.xlsx` authoring, and lossless `.xlsx`/`.xlsm`
 editing with `Spreadsheet.transaction()`.
 
+## Node.js: inspect and edit from the native addon
+
+The separately versioned Node.js native bindings (`bindings/node`, npm package
+`rxls` with platform optional packages `@rxls/node-*`) target Node.js 20+ (CJS,
+ESM, and strict TypeScript) and build with Rust 1.88+:
+
+```sh
+cargo +1.88.0 build --manifest-path bindings/node/Cargo.toml --release --locked
+node bindings/node/scripts/stage-packages.mjs --mode all --triple linux-x64-gnu \
+  --binary bindings/node/target/release/librxls_node.so \
+  --out-dir target/node-stage --pack-dest target/node-tarballs
+```
+
+Once published to npm, install with `npm install rxls` and run:
+
+```js
+import { openPath } from "rxls";
+
+const wb = await openPath("target/first-success.xlsx");
+console.log(wb.format, wb.sheetNames(), wb.sheet("Data").cell(1, 0)?.value);
+```
+
+Expected stdout prints `xlsx [ 'Data' ] 84`. See the
+[Node.js bindings guide](../bindings/node/README.md) for async libuv execution,
+bounded `*Sync` budgets, `OpenOptions`, `WorkbookReader` streaming, styled
+`.xlsx` authoring, and lossless `.xlsx`/`.xlsm` editing with
+`Spreadsheet.transaction()`.
+
 ## MCP: open a local session
 
 The source-only MCP adapter requires Rust 1.88, independently of the core:
