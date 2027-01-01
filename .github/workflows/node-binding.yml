@@ -1,0 +1,232 @@
+name: Node.js bindings
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - ".github/workflows/node-binding.yml"
+      - "bindings/node/**"
+      - "src/**"
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - "scripts/render_supply_chain.py"
+      - "tests/fixtures/**"
+      - "bindings/wasm/tests/fixtures/macro-enabled.xlsm.b64"
+      - "LICENSE"
+  pull_request:
+    paths:
+      - ".github/workflows/node-binding.yml"
+      - "bindings/node/**"
+      - "src/**"
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - "scripts/render_supply_chain.py"
+      - "tests/fixtures/**"
+      - "bindings/wasm/tests/fixtures/macro-enabled.xlsm.b64"
+      - "LICENSE"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: node-binding-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  NODE_MSRV: "1.88.0"
+  NODE_RELEASE_RUST: "1.96.1"
+  NODE_VERSION: "24.18.0"
+  CARGO_ZIGBUILD_VERSION: "0.25.1"
+  ZIGLANG_VERSION: "0.17.1"
+  TYPESCRIPT_VERSION: "5.8.3"
+  TYPES_NODE_VERSION: "22.15.3"
+  RUSTFLAGS: "-D warnings"
+
+jobs:
+  source-check:
+    name: Source, MSRV 1.88 & 1.96.1, notices, deny, and core isolation
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+      - name: Verify exact source revision
+        shell: bash
+        env:
+          EXPECTED_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+        run: test "$(git rev-parse HEAD)" = "$EXPECTED_SHA"
+      - uses: dtolnay/rust-toolchain@fa04a1451ff1842e2626ccb99004d0195b455a88 # master (2026-07-15)
+        with:
+          toolchain: ${{ env.NODE_MSRV }}
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: bindings/node -> target
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.11"
+      - name: Audit Node.js binding advisories, licenses, and sources
+        uses: EmbarkStudios/cargo-deny-action@bb119f768ea239e765aeaef5769558d4f21213aa # v2.1.5
+        with:
+          rust-version: "1.88.0"
+          manifest-path: ./bindings/node/Cargo.toml
+          command: check
+          arguments: --locked --all-features --config bindings/node/deny.toml
+      - name: Verify third-party notices and core crate isolation
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 scripts/render_supply_chain.py notice --profile node --check bindings/node/THIRD_PARTY_NOTICES.txt
+          python3 scripts/check_release_identity.py --allow-unreleased
+          python3 scripts/check_workflow_policy.py
+          python3 -c 'import pathlib, tomllib; lock = tomllib.loads(pathlib.Path("Cargo.lock").read_text(encoding="utf-8")); assert not any(p["name"].startswith("napi") for p in lock["package"]), "napi leaked into root Cargo.lock"'
+          cargo package --list --locked | grep -v '^bindings/node/' >/dev/null
+          if cargo package --list --locked | grep -q '^bindings/node/'; then
+            echo "bindings/node must not be packaged in the core crate" >&2
+            exit 1
+          fi
+      - name: Format, Clippy (1.88.0 & 1.96.1), unit tests, and docs
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo fmt --manifest-path bindings/node/Cargo.toml -- --check
+          cargo clippy --manifest-path bindings/node/Cargo.toml --all-targets --locked -- -D warnings
+          cargo test --manifest-path bindings/node/Cargo.toml --locked
+          cargo doc --manifest-path bindings/node/Cargo.toml --no-deps --locked
+          rustup toolchain install "$NODE_RELEASE_RUST" --profile minimal --component clippy --no-self-update
+          cargo "+$NODE_RELEASE_RUST" clippy --manifest-path bindings/node/Cargo.toml --all-targets --locked -- -D warnings
+
+  packages:
+    name: Native addon & Rust-free consumer parity (${{ matrix.triple }})
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - triple: linux-x64-gnu
+            runner: ubuntu-24.04
+            target: x86_64-unknown-linux-gnu
+            cdylib: librxls_node.so
+            cross: false
+          - triple: linux-arm64-gnu
+            runner: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-gnu
+            cdylib: librxls_node.so
+            cross: false
+          - triple: darwin-arm64
+            runner: macos-15
+            target: aarch64-apple-darwin
+            cdylib: librxls_node.dylib
+            cross: false
+          - triple: darwin-x64
+            runner: macos-15
+            target: x86_64-apple-darwin
+            cdylib: librxls_node.dylib
+            cross: true
+          - triple: win32-x64-msvc
+            runner: windows-2022
+            target: x86_64-pc-windows-msvc
+            cdylib: rxls_node.dll
+            cross: false
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+      - name: Verify exact source revision
+        shell: bash
+        env:
+          EXPECTED_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+        run: test "$(git rev-parse HEAD)" = "$EXPECTED_SHA"
+      - uses: dtolnay/rust-toolchain@fa04a1451ff1842e2626ccb99004d0195b455a88 # master (2026-07-15)
+        with:
+          toolchain: ${{ env.NODE_MSRV }}
+          targets: ${{ matrix.target }}
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: bindings/node -> target
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          package-manager-cache: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.11"
+      - name: Install pinned ziglang and cargo-zigbuild on Linux (glibc 2.28 floor)
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 -m venv "$RUNNER_TEMP/zig-venv"
+          "$RUNNER_TEMP/zig-venv/bin/python" -m pip install --no-cache-dir "ziglang==$ZIGLANG_VERSION"
+          cargo install cargo-zigbuild --version "$CARGO_ZIGBUILD_VERSION" --locked --root "$RUNNER_TEMP/zigbuild"
+          echo "$RUNNER_TEMP/zig-venv/bin" >> "$GITHUB_PATH"
+          echo "$RUNNER_TEMP/zigbuild/bin" >> "$GITHUB_PATH"
+      - name: Build native addon, verify glibc <= 2.28 on Linux, and pack npm tarballs
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ "$RUNNER_OS" == "Linux" ]]; then
+            cargo zigbuild \
+              --manifest-path bindings/node/Cargo.toml \
+              --release \
+              --locked \
+              --target "${{ matrix.target }}.2.28"
+          else
+            cargo build \
+              --manifest-path bindings/node/Cargo.toml \
+              --release \
+              --locked \
+              --target "${{ matrix.target }}"
+          fi
+          BINARY="bindings/node/target/${{ matrix.target }}/release/${{ matrix.cdylib }}"
+          test -f "$BINARY"
+          if [[ "$RUNNER_OS" == "Linux" ]]; then
+            python3 bindings/node/scripts/check-glibc-version.py --max 2.28 "$BINARY"
+          fi
+          node bindings/node/scripts/stage-packages.mjs \
+            --mode all \
+            --triple "${{ matrix.triple }}" \
+            --binary "$BINARY" \
+            --out-dir target/node-stage \
+            --pack-dest target/node-tarballs
+          ls -la target/node-tarballs
+          if [[ "${{ matrix.cross }}" == "false" ]]; then
+            cargo build \
+              --manifest-path bindings/node/Cargo.toml \
+              --example native_parity \
+              --locked
+          fi
+      - name: Verify packed tarballs in Rust-free consumer project (CJS, ESM, strict TS, parity)
+        if: matrix.cross == false
+        shell: bash
+        run: |
+          set -euo pipefail
+          npm install --prefix "$RUNNER_TEMP/ts-tool" --no-save --ignore-scripts \
+            "typescript@$TYPESCRIPT_VERSION" "@types/node@$TYPES_NODE_VERSION"
+          MAIN_TGZ="$(ls target/node-tarballs/rxls-*.tgz | grep -v 'rxls-node-' | head -n 1)"
+          PLAT_TGZ="$(ls target/node-tarballs/rxls-node-${{ matrix.triple }}-*.tgz | head -n 1)"
+          if [[ "$RUNNER_OS" == "Windows" ]]; then
+            ORACLE="$(cygpath -w "$(pwd)/bindings/node/target/debug/examples/native_parity.exe")"
+            TSC_BIN="$(cygpath -w "$RUNNER_TEMP/ts-tool/node_modules/typescript/bin/tsc")"
+          else
+            ORACLE="$(pwd)/bindings/node/target/debug/examples/native_parity"
+            TSC_BIN="$RUNNER_TEMP/ts-tool/node_modules/typescript/bin/tsc"
+          fi
+          node bindings/node/scripts/verify-clean-consumer.mjs \
+            --main-tarball "$MAIN_TGZ" \
+            --platform-tarball "$PLAT_TGZ" \
+            --oracle-bin "$ORACLE" \
+            --tsc-bin "$TSC_BIN"
+      - name: Upload built npm tarballs
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: rxls-node-pkg-${{ matrix.triple }}-${{ github.run_attempt }}
+          path: target/node-tarballs/*.tgz
+          if-no-files-found: error
+          retention-days: 14

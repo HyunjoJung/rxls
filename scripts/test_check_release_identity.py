@@ -24,12 +24,23 @@ SPEC.loader.exec_module(IDENTITY)
 def copy_metadata(root: Path) -> None:
     files = ["CHANGELOG.md", "bindings/render-wasm/toolchain-lock.json", IDENTITY.POLICY]
     for directory in (
-        ".", "bindings/wasm", "render", "bindings/render-wasm", "bindings/mcp", "bindings/python",
+        ".", "bindings/wasm", "render", "bindings/render-wasm", "bindings/mcp", "bindings/python", "bindings/node",
     ):
         files.extend(str(Path(directory) / name) for name in ("Cargo.toml", "Cargo.lock"))
     files.extend(
         f"{directory}/package.json"
-        for directory in ("bindings/wasm/npm", "bindings/render-wasm", "viewer", "extensions/vscode")
+        for directory in (
+            "bindings/wasm/npm",
+            "bindings/render-wasm",
+            "bindings/node",
+            "bindings/node/npm/linux-x64-gnu",
+            "bindings/node/npm/linux-arm64-gnu",
+            "bindings/node/npm/darwin-x64",
+            "bindings/node/npm/darwin-arm64",
+            "bindings/node/npm/win32-x64-msvc",
+            "viewer",
+            "extensions/vscode",
+        )
     )
     files.extend(f"{directory}/package-lock.json" for directory in ("viewer", "extensions/vscode"))
     for relative in files:
@@ -99,7 +110,7 @@ class PackageIdentityTests(unittest.TestCase):
         )["package"]["version"]
         for relative in (
             "Cargo.toml", "Cargo.lock", "bindings/wasm/Cargo.lock",
-            "bindings/mcp/Cargo.lock", "bindings/python/Cargo.lock", "render/Cargo.lock",
+            "bindings/mcp/Cargo.lock", "bindings/python/Cargo.lock", "bindings/node/Cargo.lock", "render/Cargo.lock",
             "bindings/render-wasm/Cargo.lock",
         ):
             self.change_cargo_version(relative, "rxls")
@@ -107,7 +118,7 @@ class PackageIdentityTests(unittest.TestCase):
             self.change_cargo_version(relative, "rxls-wasm")
         for relative in (
             "bindings/wasm/Cargo.toml", "bindings/mcp/Cargo.toml",
-            "bindings/python/Cargo.toml", "render/Cargo.toml",
+            "bindings/python/Cargo.toml", "bindings/node/Cargo.toml", "render/Cargo.toml",
             "bindings/render-wasm/Cargo.toml",
         ):
             self.change_dependency_version(relative, "rxls")
