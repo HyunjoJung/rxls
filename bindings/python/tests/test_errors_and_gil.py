@@ -99,3 +99,50 @@ def test_multithreaded_gil_release_concurrency_smoke(fixtures_dir: Path) -> None
         assert html_text == baseline_html
         reopened = rxls.open(saved)
         assert reopened.sheet("T").cell(0, 0).value == f"edited-{idx}"
+
+
+def test_bool_sheet_selectors_and_huge_integers_rejected(fixtures_dir: Path) -> None:
+    xlsx_path = fixtures_dir / "xlsx" / "reader-structural.xlsx"
+    wb = rxls.open_path(xlsx_path)
+    reader = rxls.open_reader_path(xlsx_path)
+
+    for call in (
+        lambda: wb.sheet(True),
+        lambda: wb.sheet(False),
+        lambda: wb.to_csv(True),
+        lambda: reader.read_worksheet_cells(True),
+    ):
+        with pytest.raises(TypeError):
+            call()
+
+    for huge in (10**30, -(10**30)):
+        with pytest.raises(rxls.RxlsError) as exc_info:
+            wb.sheet(huge)
+        assert exc_info.value.kind == "sheet_out_of_range"
+
+        with pytest.raises(rxls.RxlsError) as exc_info:
+            reader.read_worksheet_cells(huge)
+        assert exc_info.value.kind == "sheet_out_of_range"
+
+    authored = rxls.create_workbook()
+    sheet = authored.add_sheet("S")
+    with pytest.raises(rxls.RxlsError) as exc_info:
+        sheet.write(0, 0, 10**400)
+    assert exc_info.value.kind == "invalid_argument"
+
+
+def test_installed_wheel_does_not_pollute_site_packages_root() -> None:
+    pkg_dir = Path(rxls.__file__).resolve().parent
+    site_packages = pkg_dir.parent
+
+    # B8: LICENSE and THIRD_PARTY_NOTICES.txt must not be installed at site-packages root
+    assert not (site_packages / "LICENSE").exists()
+    assert not (site_packages / "THIRD_PARTY_NOTICES.txt").exists()
+
+    # PEP 639 license files live inside rxls_py-*.dist-info/licenses/
+    dist_infos = list(site_packages.glob("rxls_py-*.dist-info"))
+    if dist_infos:
+        licenses_dir = dist_infos[0] / "licenses"
+        assert (licenses_dir / "LICENSE").is_file()
+        assert (licenses_dir / "THIRD_PARTY_NOTICES.txt").is_file()
+

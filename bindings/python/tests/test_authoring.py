@@ -116,3 +116,24 @@ def test_to_xlsx_checked_reports_structured_write_errors() -> None:
     assert exc_info.value.kind == "cell_out_of_grid"
     assert exc_info.value.row == 2_000_000
     assert exc_info.value.col == 3
+
+
+@pytest.mark.parametrize(
+    "bad_color",
+    ["🔥abcd", "가a나b", "####FF0000", "#+00001", "#-00001", "ZZZZZZ", "#12345"],
+)
+def test_invalid_hex_colors_never_panic(bad_color: str) -> None:
+    wb = rxls.create_workbook()
+    sheet = wb.add_sheet("S")
+    for call in (
+        lambda: rxls.Format(color=bad_color),
+        lambda: rxls.Format(fill=bad_color),
+        lambda: rxls.Format().with_color(bad_color),
+        lambda: rxls.Format().with_fill(bad_color),
+        lambda: sheet.set_tab_color(bad_color),
+    ):
+        with pytest.raises(rxls.RxlsError) as exc_info:
+            call()
+        assert exc_info.value.kind == "invalid_argument"
+        assert exc_info.value.location == "format"
+

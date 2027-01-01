@@ -167,3 +167,36 @@ def test_workbook_reader_lazy_streaming(fixtures_dir: Path) -> None:
         with pytest.raises(rxls.RxlsError) as exc_info:
             rxls.open_reader(path.read_bytes(), options=rxls.OpenOptions(max_inflated_bytes=16))
         assert exc_info.value.kind == "zip"
+
+        # limit=0 returns immediately without reading any cells
+        assert reader_bytes.read_worksheet_cells(0, limit=0) == []
+
+
+def test_bounded_file_reads_reject_oversized_and_non_regular_files(
+    fixtures_dir: Path, tmp_path: Path
+) -> None:
+    src = fixtures_dir / "xlsx" / "reader-structural.xlsx"
+    file_size = src.stat().st_size
+    assert file_size > 32
+
+    # Tight max_inflated_bytes rejects before unbounded file read
+    tight = rxls.OpenOptions(max_inflated_bytes=32)
+    with pytest.raises(rxls.RxlsError) as exc_info:
+        rxls.open_path(src, options=tight)
+    assert exc_info.value.kind == "input_too_large"
+    assert exc_info.value.location == "input"
+
+    with pytest.raises(rxls.RxlsError) as exc_info:
+        rxls.open_editable_path(src, options=tight)
+    assert exc_info.value.kind == "input_too_large"
+    assert exc_info.value.location == "input"
+
+    # Non-regular file (directory) is rejected cleanly
+    for call in (
+        lambda: rxls.open_path(tmp_path),
+        lambda: rxls.open_editable_path(tmp_path),
+    ):
+        with pytest.raises(rxls.RxlsError) as exc_info:
+            call()
+        assert exc_info.value.kind in {"invalid_argument", "io_error"}
+
