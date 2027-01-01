@@ -5138,6 +5138,8 @@ steps:
             ("startsWith(github.ref_name, 'python-v')", "startsWith(github.ref_name, 'v')"),
             ('echo "should_publish=false" >> "$GITHUB_OUTPUT"', 'echo "should_publish=true" >> "$GITHUB_OUTPUT"'),
             ("github.repository == 'HyunjoJung/rxls'", "github.repository != ''"),
+            ("checksums/SHA256SUMS.txt", "dist/SHA256SUMS.txt"),
+            ("--zig --compatibility manylinux_2_28", "--compatibility linux"),
         ):
             with self.subTest(mutation=old):
                 changed = workflow.replace(old, new, 1)

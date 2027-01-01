@@ -16,6 +16,7 @@ concurrency:
 env:
   CARGO_TERM_COLOR: always
   MATURIN_VERSION: "1.17.3"
+  ZIGLANG_VERSION: "0.17.1"
   PYTEST_VERSION: "9.2.0"
   PYTHON_MSRV: "1.88.0"
   RUSTFLAGS: "-D warnings"
@@ -45,6 +46,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
+          test "$(git rev-parse --is-shallow-repository)" = "false"
           test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
           git diff --exit-code
           git diff --cached --exit-code
@@ -56,6 +58,8 @@ jobs:
             test "$GITHUB_REPOSITORY" = "HyunjoJung/rxls"
             test "$GITHUB_REF_TYPE" = "tag"
             test "$GITHUB_REF_NAME" = "python-v$version"
+            git fetch origin main --no-tags
+            git merge-base --is-ancestor "$GITHUB_SHA" origin/main
             echo "should_publish=true" >> "$GITHUB_OUTPUT"
           else
             test "$GITHUB_EVENT_NAME" = "workflow_dispatch"
@@ -69,10 +73,11 @@ jobs:
           manifest-path: ./bindings/python/Cargo.toml
           command: check
           arguments: --locked --all-features --config bindings/python/deny.toml
-      - name: Verify notices, workflow policy, and SBOM reproducibility
+      - name: Verify notices, release identity, workflow policy, and SBOM reproducibility
         shell: bash
         run: |
           set -euo pipefail
+          python3 scripts/check_release_identity.py --allow-unreleased
           python3 scripts/check_workflow_policy.py
           python3 scripts/render_supply_chain.py notice --profile python --check bindings/python/THIRD_PARTY_NOTICES.txt
           mkdir -p target/python-release
@@ -137,9 +142,15 @@ jobs:
         run: |
           set -euo pipefail
           python -m venv "$RUNNER_TEMP/build-venv"
+          EXTRA_ARGS=()
           if [[ "$RUNNER_OS" == "Windows" ]]; then
             "$RUNNER_TEMP/build-venv/Scripts/python" -m pip install --no-cache-dir "maturin==$MATURIN_VERSION"
             MATURIN="$RUNNER_TEMP/build-venv/Scripts/maturin.exe"
+          elif [[ "$RUNNER_OS" == "Linux" ]]; then
+            "$RUNNER_TEMP/build-venv/bin/python" -m pip install --no-cache-dir "maturin==$MATURIN_VERSION" "ziglang==$ZIGLANG_VERSION"
+            export PATH="$RUNNER_TEMP/build-venv/bin:$PATH"
+            MATURIN="$RUNNER_TEMP/build-venv/bin/maturin"
+            EXTRA_ARGS=(--zig --compatibility manylinux_2_28 --auditwheel check)
           else
             "$RUNNER_TEMP/build-venv/bin/python" -m pip install --no-cache-dir "maturin==$MATURIN_VERSION"
             MATURIN="$RUNNER_TEMP/build-venv/bin/maturin"
@@ -149,7 +160,19 @@ jobs:
             --release \
             --locked \
             --target "${{ matrix.target }}" \
+            "${EXTRA_ARGS[@]}" \
             --out target/wheels
+          WHEEL_PATH="$(ls target/wheels/rxls_py-*.whl | head -n 1)"
+          WHEEL_NAME="$(basename "$WHEEL_PATH")"
+          if [[ "$RUNNER_OS" == "Linux" ]]; then
+            case "$WHEEL_NAME" in
+              *manylinux_2_28_*) ;;
+              *)
+                echo "expected manylinux_2_28 wheel tag, got $WHEEL_NAME" >&2
+                exit 1
+                ;;
+            esac
+          fi
           if [[ "${{ matrix.cross }}" == "false" ]]; then
             cargo build \
               --manifest-path bindings/python/Cargo.toml \
@@ -164,7 +187,7 @@ jobs:
           python -m venv "$RUNNER_TEMP/test-venv"
           if [[ "$RUNNER_OS" == "Windows" ]]; then
             VENV_PY="$RUNNER_TEMP/test-venv/Scripts/python.exe"
-            ORACLE="$(pwd)/bindings/python/target/debug/examples/native_parity.exe"
+            ORACLE="$(cygpath -w "$(pwd)/bindings/python/target/debug/examples/native_parity.exe")"
           else
             VENV_PY="$RUNNER_TEMP/test-venv/bin/python"
             ORACLE="$(pwd)/bindings/python/target/debug/examples/native_parity"
@@ -203,12 +226,17 @@ jobs:
           pattern: rxls-py-dist-*-${{ github.run_attempt }}
           merge-multiple: true
           path: dist
-      - name: Record artifact SHA-256 checksums
+      - name: Record artifact SHA-256 checksums outside packages-dir
         shell: bash
         run: |
           set -euo pipefail
           ls -la dist
-          sha256sum dist/rxls_py-*.whl | tee dist/SHA256SUMS.txt
+          if find dist -maxdepth 1 -type f ! -name '*.whl' | grep -q .; then
+            echo "dist/ must contain only .whl files before PyPI publish" >&2
+            exit 1
+          fi
+          mkdir -p checksums
+          sha256sum dist/rxls_py-*.whl | tee checksums/SHA256SUMS.txt
       - name: Publish verified wheels via PyPI Trusted Publishing (OIDC)
         uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # v1.14.3
         with:

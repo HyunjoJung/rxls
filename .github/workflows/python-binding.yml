@@ -36,6 +36,7 @@ concurrency:
 env:
   CARGO_TERM_COLOR: always
   MATURIN_VERSION: "1.17.3"
+  ZIGLANG_VERSION: "0.17.1"
   PYTEST_VERSION: "9.2.0"
   PYTHON_MSRV: "1.88.0"
   RUSTFLAGS: "-D warnings"
@@ -149,6 +150,8 @@ jobs:
           python -m venv "$RUNNER_TEMP/build-venv"
           if [[ "$RUNNER_OS" == "Windows" ]]; then
             "$RUNNER_TEMP/build-venv/Scripts/python" -m pip install --no-cache-dir "maturin==$MATURIN_VERSION"
+          elif [[ "$RUNNER_OS" == "Linux" ]]; then
+            "$RUNNER_TEMP/build-venv/bin/python" -m pip install --no-cache-dir "maturin==$MATURIN_VERSION" "ziglang==$ZIGLANG_VERSION"
           else
             "$RUNNER_TEMP/build-venv/bin/python" -m pip install --no-cache-dir "maturin==$MATURIN_VERSION"
           fi
@@ -161,13 +164,30 @@ jobs:
           else
             MATURIN="$RUNNER_TEMP/build-venv/bin/maturin"
           fi
+          EXTRA_ARGS=()
+          if [[ "$RUNNER_OS" == "Linux" ]]; then
+            export PATH="$RUNNER_TEMP/build-venv/bin:$PATH"
+            EXTRA_ARGS=(--zig --compatibility manylinux_2_28 --auditwheel check)
+          fi
           "$MATURIN" build \
             --manifest-path bindings/python/Cargo.toml \
             --release \
             --locked \
             --target "${{ matrix.target }}" \
+            "${EXTRA_ARGS[@]}" \
             --out target/wheels
           ls -la target/wheels
+          WHEEL_PATH="$(ls target/wheels/rxls_py-*.whl | head -n 1)"
+          WHEEL_NAME="$(basename "$WHEEL_PATH")"
+          if [[ "$RUNNER_OS" == "Linux" ]]; then
+            case "$WHEEL_NAME" in
+              *manylinux_2_28_*) ;;
+              *)
+                echo "expected manylinux_2_28 wheel tag, got $WHEEL_NAME" >&2
+                exit 1
+                ;;
+            esac
+          fi
           if [[ "${{ matrix.cross }}" == "false" ]]; then
             cargo build \
               --manifest-path bindings/python/Cargo.toml \
@@ -197,7 +217,7 @@ jobs:
           python -m venv "$RUNNER_TEMP/test-venv"
           if [[ "$RUNNER_OS" == "Windows" ]]; then
             VENV_PY="$RUNNER_TEMP/test-venv/Scripts/python.exe"
-            ORACLE="$(pwd)/bindings/python/target/debug/examples/native_parity.exe"
+            ORACLE="$(cygpath -w "$(pwd)/bindings/python/target/debug/examples/native_parity.exe")"
           else
             VENV_PY="$RUNNER_TEMP/test-venv/bin/python"
             ORACLE="$(pwd)/bindings/python/target/debug/examples/native_parity"

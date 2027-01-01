@@ -7192,6 +7192,10 @@ def audit_python_package_release_workflow(path: Path, text: str) -> list[str]:
             errors.append(f"{path}: PyPI publish job missing required guard {snippet!r}")
     if 'echo "should_publish=false" >> "$GITHUB_OUTPUT"' not in active:
         errors.append(f"{path}: workflow_dispatch must stay verification-only (should_publish=false)")
+    if "dist/SHA256SUMS.txt" in active:
+        errors.append(f"{path}: checksums must be written outside packages-dir (dist/)")
+    if "--zig --compatibility manylinux_2_28" not in active or "*manylinux_2_28_*" not in active:
+        errors.append(f"{path}: Linux wheels must enforce manylinux_2_28 compatibility")
     return errors
 
 
