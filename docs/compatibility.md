@@ -19,6 +19,7 @@ Adapter versions below refer to the 2026-10-13 registry snapshot.
 | General WASM adapter | [0.1.4](https://www.npmjs.com/package/rxls-wasm/v/0.1.4) | `npm install rxls-wasm@0.1.4`; read-only synchronous Node/browser API |
 | Render worker | [0.3.0](https://www.npmjs.com/package/@rxls/render-worker/v/0.3.0) | `npm install @rxls/render-worker@0.3.0`; protocol `rxls.render-worker.v2` |
 | Local MCP server | Unpublished | Build `bindings/mcp` from a reviewed source revision; see the [walkthrough](../bindings/mcp/README.md#open-read-edit-and-save-a-copy) |
+| Python bindings (`rxls-py`) | Unpublished (0.1.0 source) | Separate PyPI package boundary (`import rxls`, Python 3.9+ `abi3-py39`); build from `bindings/python` via `maturin` until published via `python-v*` |
 | VS Code preview | [0.1.0](https://github.com/HyunjoJung/rxls/releases/tag/vscode-v0.1.0) | Marketplace, Open VSX, or the checksum-verified release VSIX |
 
 The general WASM API and rendering worker are separate packages. Their
@@ -258,6 +259,16 @@ The isolated `bindings/wasm` crate exposes the core model through generated Node
 and browser entry points, TypeScript declarations, structured `RxlsError`
 objects, and a synchronous 32 MiB input limit. It is published as
 `rxls-wasm 0.1.4`, separately from the native CLI.
+
+The isolated `bindings/python` crate (`rxls-py`, `import rxls`) exposes reading
+across all five formats (`.xls`, `.xlsx`, `.xlsm`, `.xlsb`, `.ods`),
+`OpenOptions` resource budgets, lazy `WorkbookReader` streaming, bounded
+CSV/HTML/Markdown export (including sheet-name and A1 range selection), styled
+`.xlsx` authoring, and lossless `.xlsx`/`.xlsm` editing with atomic
+`Spreadsheet.transaction()` rollbacks and source-file overwrite protection. It
+targets Python 3.9+ via `abi3-py39` wheels, releases the GIL across heavy
+operations, and maps every failure to a structured `RxlsError`. `rxls-py` has an
+independent package and release boundary from the core `rxls` Rust crate and CLI.
 
 The isolated `bindings/mcp` crate exposes nine local stdio tools for opening,
 inspecting, reading, exporting, preservation-editing, save-copying, and closing
