@@ -34,6 +34,12 @@
       "rust_floor": "mcp",
       "publish": false,
       "dependencies": ["rxls"]
+    },
+    "rxls-py": {
+      "manifest": "bindings/python/Cargo.toml",
+      "rust_floor": "core",
+      "publish": false,
+      "dependencies": ["rxls"]
     }
   },
   "npm": {

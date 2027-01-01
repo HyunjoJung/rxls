@@ -54,6 +54,20 @@ PROFILE_CONFIGS = {
         ),
         "target_label": "Linux, macOS, and Windows (x86_64/aarch64)",
     },
+    "python": {
+        "crate_name": "rxls-py",
+        "manifest": Path("bindings/python/Cargo.toml"),
+        "notice_title": "RXLS PYTHON THIRD-PARTY NOTICES",
+        "target": (
+            "x86_64-unknown-linux-gnu",
+            "aarch64-unknown-linux-gnu",
+            "x86_64-apple-darwin",
+            "aarch64-apple-darwin",
+            "x86_64-pc-windows-msvc",
+            "aarch64-pc-windows-msvc",
+        ),
+        "target_label": "Linux, macOS, and Windows (x86_64/aarch64)",
+    },
 }
 LEGAL_FILE_PREFIXES = (
     "license",

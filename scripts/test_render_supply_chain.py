@@ -85,6 +85,22 @@ class RenderSupplyChainTests(unittest.TestCase):
             ),
         )
 
+    def test_python_profile_covers_supported_native_targets(self) -> None:
+        profile = self.supply.PROFILE_CONFIGS["python"]
+        self.assertEqual(profile["crate_name"], "rxls-py")
+        self.assertEqual(profile["manifest"], Path("bindings/python/Cargo.toml"))
+        self.assertEqual(
+            profile["target"],
+            (
+                "x86_64-unknown-linux-gnu",
+                "aarch64-unknown-linux-gnu",
+                "x86_64-apple-darwin",
+                "aarch64-apple-darwin",
+                "x86_64-pc-windows-msvc",
+                "aarch64-pc-windows-msvc",
+            ),
+        )
+
     def test_mcp_legal_overrides_are_exactly_pinned(self) -> None:
         expected = {
             "name": "UPSTREAM-LICENSE-rust-sdk-79437f29",

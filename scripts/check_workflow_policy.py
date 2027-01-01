@@ -93,6 +93,10 @@ REVIEWED_ACTION_ALLOWLIST = {
         "368f82528645a54fb793d4d04e342629a3f51346",
         "v5.0.1",
     ),
+    "pypa/gh-action-pypi-publish": (
+        "7245906fb61fa33a13554f9d5fb856fe61758086",
+        "v1.14.3",
+    ),
 }
 ORACLE_BUILDX_VERSION = "v0.35.0"
 ORACLE_PR_PILOT_LABEL = "rxls-render-oracle-pilot"
@@ -7155,6 +7159,42 @@ def audit_viewer_release_boundary(path: Path, text: str) -> list[str]:
     return errors
 
 
+def audit_python_package_release_workflow(path: Path, text: str) -> list[str]:
+    """Keep Python PyPI Trusted Publishing strictly gated on python-v* tags."""
+
+    active = _without_commented_lines(text)
+    errors: list[str] = []
+    triggers, trigger_errors = _workflow_trigger_names(active)
+    errors.extend(f"{path}: {error}" for error in trigger_errors)
+    if triggers != {"push", "workflow_dispatch"}:
+        errors.append(
+            f"{path}: Python package release must trigger only on push tags and workflow_dispatch"
+        )
+    if '- "python-v*"' not in active:
+        errors.append(f"{path}: Python package release must gate push triggers on python-v* tags")
+
+    jobs = _single_yaml_block(path, active, "jobs:", 0, "jobs section", errors)
+    publish = _single_yaml_block(path, jobs, "publish:", 2, "publish job", errors)
+    permissions = _single_yaml_block(path, publish, "permissions:", 4, "publish permissions", errors)
+    if _yaml_mapping_entries_at_indent(permissions, 6) != [("id-token", "write")]:
+        errors.append(f"{path}: PyPI publish job must request only id-token: write permission")
+    required = (
+        "needs.verify-source.outputs.should_publish == 'true'",
+        "github.event_name == 'push'",
+        "github.ref_type == 'tag'",
+        "startsWith(github.ref_name, 'python-v')",
+        "github.repository == 'HyunjoJung/rxls'",
+        "name: pypi",
+        "pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086",
+    )
+    for snippet in required:
+        if publish.count(snippet) != 1:
+            errors.append(f"{path}: PyPI publish job missing required guard {snippet!r}")
+    if 'echo "should_publish=false" >> "$GITHUB_OUTPUT"' not in active:
+        errors.append(f"{path}: workflow_dispatch must stay verification-only (should_publish=false)")
+    return errors
+
+
 def _audit_oracle_build_storage_helper(root: Path) -> list[str]:
     relative = Path("scripts/render-oracle-build-storage.sh")
     helper = root / relative
@@ -7212,6 +7252,8 @@ def audit_repository(root: Path) -> list[str]:
             errors.extend(audit_codeql_workflow(relative, text))
         elif path.name == "viewer-pages.yml":
             errors.extend(audit_viewer_release_boundary(relative, text))
+        elif path.name == "python-package-release.yml":
+            errors.extend(audit_python_package_release_workflow(relative, text))
 
     release = workflow_root / "release.yml"
     if not release.is_file():

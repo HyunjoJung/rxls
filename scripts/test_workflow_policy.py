@@ -5126,6 +5126,28 @@ steps:
                 self.assertNotEqual(changed, workflow)
                 self.assertTrue(self.policy.audit_ci_package_versions(Path("ci.yml"), changed))
 
+    def test_python_package_release_keeps_pypi_oidc_tag_gate(self) -> None:
+        release_path = ROOT / ".github" / "workflows" / "python-package-release.yml"
+        workflow = release_path.read_text(encoding="utf-8")
+        self.assertEqual(
+            self.policy.audit_python_package_release_workflow(Path("python-package-release.yml"), workflow),
+            [],
+        )
+        for old, new in (
+            ("id-token: write", "contents: write"),
+            ("startsWith(github.ref_name, 'python-v')", "startsWith(github.ref_name, 'v')"),
+            ('echo "should_publish=false" >> "$GITHUB_OUTPUT"', 'echo "should_publish=true" >> "$GITHUB_OUTPUT"'),
+            ("github.repository == 'HyunjoJung/rxls'", "github.repository != ''"),
+        ):
+            with self.subTest(mutation=old):
+                changed = workflow.replace(old, new, 1)
+                self.assertNotEqual(changed, workflow)
+                self.assertTrue(
+                    self.policy.audit_python_package_release_workflow(
+                        Path("python-package-release.yml"), changed
+                    )
+                )
+
 
 if __name__ == "__main__":
     unittest.main()
