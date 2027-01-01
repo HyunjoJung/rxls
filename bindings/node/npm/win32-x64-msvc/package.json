@@ -1,0 +1,36 @@
+{
+  "name": "@rxls/node-win32-x64-msvc",
+  "version": "0.1.0",
+  "description": "Prebuilt Windows x64 (MSVC) native addon for rxls",
+  "author": {
+    "name": "Hyunjo Jung",
+    "url": "https://github.com/HyunjoJung"
+  },
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/HyunjoJung/rxls.git",
+    "directory": "bindings/node/npm/win32-x64-msvc"
+  },
+  "homepage": "https://hyunjojung.github.io/rxls/",
+  "os": [
+    "win32"
+  ],
+  "cpu": [
+    "x64"
+  ],
+  "main": "rxls.win32-x64-msvc.node",
+  "files": [
+    "rxls.win32-x64-msvc.node",
+    "README.md",
+    "LICENSE",
+    "THIRD_PARTY_NOTICES.txt"
+  ],
+  "engines": {
+    "node": ">=20"
+  },
+  "publishConfig": {
+    "access": "public",
+    "provenance": true
+  }
+}

@@ -40,6 +40,12 @@
       "rust_floor": "core",
       "publish": false,
       "dependencies": ["rxls"]
+    },
+    "rxls-node": {
+      "manifest": "bindings/node/Cargo.toml",
+      "rust_floor": "core",
+      "publish": false,
+      "dependencies": ["rxls"]
     }
   },
   "npm": {
@@ -58,6 +64,30 @@
     "rxls-spreadsheet-preview": {
       "manifest": "extensions/vscode/package.json",
       "lockfile": "extensions/vscode/package-lock.json"
+    },
+    "rxls": {
+      "manifest": "bindings/node/package.json",
+      "version_from": "rxls-node"
+    },
+    "@rxls/node-linux-x64-gnu": {
+      "manifest": "bindings/node/npm/linux-x64-gnu/package.json",
+      "version_from": "rxls-node"
+    },
+    "@rxls/node-linux-arm64-gnu": {
+      "manifest": "bindings/node/npm/linux-arm64-gnu/package.json",
+      "version_from": "rxls-node"
+    },
+    "@rxls/node-darwin-x64": {
+      "manifest": "bindings/node/npm/darwin-x64/package.json",
+      "version_from": "rxls-node"
+    },
+    "@rxls/node-darwin-arm64": {
+      "manifest": "bindings/node/npm/darwin-arm64/package.json",
+      "version_from": "rxls-node"
+    },
+    "@rxls/node-win32-x64-msvc": {
+      "manifest": "bindings/node/npm/win32-x64-msvc/package.json",
+      "version_from": "rxls-node"
     }
   },
   "wasm_toolchain": {

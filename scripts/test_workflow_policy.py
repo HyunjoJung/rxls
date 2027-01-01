@@ -5150,6 +5150,34 @@ steps:
                     )
                 )
 
+    def test_node_package_release_keeps_npm_oidc_tag_gate(self) -> None:
+        release_path = ROOT / ".github" / "workflows" / "node-package-release.yml"
+        workflow = release_path.read_text(encoding="utf-8")
+        self.assertEqual(
+            self.policy.audit_node_package_release_workflow(
+                Path("node-package-release.yml"), workflow
+            ),
+            [],
+        )
+        for old, new in (
+            ("id-token: write", "contents: write"),
+            ("startsWith(github.ref_name, 'node-v')", "startsWith(github.ref_name, 'v')"),
+            ('echo "should_publish=false" >> "$GITHUB_OUTPUT"', 'echo "should_publish=true" >> "$GITHUB_OUTPUT"'),
+            ("github.repository == 'HyunjoJung/rxls'", "github.repository != ''"),
+            ("checksums/SHA256SUMS.txt", "dist/SHA256SUMS.txt"),
+            ('--target "${{ matrix.target }}.2.28"', '--target "${{ matrix.target }}"'),
+            ("check-glibc-version.py --max 2.28", "check-glibc-version.py --max 2.39"),
+            ("--provenance --access public --ignore-scripts", "--access public"),
+        ):
+            with self.subTest(mutation=old):
+                changed = workflow.replace(old, new, 1)
+                self.assertNotEqual(changed, workflow)
+                self.assertTrue(
+                    self.policy.audit_node_package_release_workflow(
+                        Path("node-package-release.yml"), changed
+                    )
+                )
+
 
 if __name__ == "__main__":
     unittest.main()

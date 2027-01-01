@@ -1,0 +1,36 @@
+{
+  "name": "@rxls/node-darwin-x64",
+  "version": "0.1.0",
+  "description": "Prebuilt macOS x64 native addon for rxls",
+  "author": {
+    "name": "Hyunjo Jung",
+    "url": "https://github.com/HyunjoJung"
+  },
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/HyunjoJung/rxls.git",
+    "directory": "bindings/node/npm/darwin-x64"
+  },
+  "homepage": "https://hyunjojung.github.io/rxls/",
+  "os": [
+    "darwin"
+  ],
+  "cpu": [
+    "x64"
+  ],
+  "main": "rxls.darwin-x64.node",
+  "files": [
+    "rxls.darwin-x64.node",
+    "README.md",
+    "LICENSE",
+    "THIRD_PARTY_NOTICES.txt"
+  ],
+  "engines": {
+    "node": ">=20"
+  },
+  "publishConfig": {
+    "access": "public",
+    "provenance": true
+  }
+}

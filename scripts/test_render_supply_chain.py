@@ -101,6 +101,21 @@ class RenderSupplyChainTests(unittest.TestCase):
             ),
         )
 
+    def test_node_profile_covers_supported_native_targets(self) -> None:
+        profile = self.supply.PROFILE_CONFIGS["node"]
+        self.assertEqual(profile["crate_name"], "rxls-node")
+        self.assertEqual(profile["manifest"], Path("bindings/node/Cargo.toml"))
+        self.assertEqual(
+            profile["target"],
+            (
+                "x86_64-unknown-linux-gnu",
+                "aarch64-unknown-linux-gnu",
+                "x86_64-apple-darwin",
+                "aarch64-apple-darwin",
+                "x86_64-pc-windows-msvc",
+            ),
+        )
+
     def test_mcp_legal_overrides_are_exactly_pinned(self) -> None:
         expected = {
             "name": "UPSTREAM-LICENSE-rust-sdk-79437f29",
@@ -114,6 +129,23 @@ class RenderSupplyChainTests(unittest.TestCase):
         self.assertEqual(
             self.supply.LEGAL_URL_OVERRIDES[("rmcp-macros", "3.5.1")], expected
         )
+
+    def test_node_legal_overrides_are_exactly_pinned(self) -> None:
+        sha256 = "3f1ce66533302df3a32edbfdfc0b78f0dd34659e4c1f5817162e5ea3c2297215"
+        for identity, commit in (
+            (("napi", "3.18.0"), "9536901304ccc7bbaa9f5efb6dd68072edf8aeb0"),
+            (("napi-derive", "3.9.0"), "9536901304ccc7bbaa9f5efb6dd68072edf8aeb0"),
+            (("napi-derive-backend", "9.0.0"), "3aec61ffbbb72d9da45dbd2a7b84dfb8aef3836b"),
+            (("napi-sys", "3.4.1"), "d9cb526c15e63ba30e06b4d169068c9854180595"),
+        ):
+            self.assertEqual(
+                self.supply.LEGAL_URL_OVERRIDES[identity],
+                {
+                    "name": f"UPSTREAM-LICENSE-napi-rs-{commit[:8]}",
+                    "url": f"https://raw.githubusercontent.com/napi-rs/napi-rs/{commit}/LICENSE",
+                    "sha256": sha256,
+                },
+            )
 
     def test_native_metadata_merge_unions_target_filtered_edges(self) -> None:
         linux = {

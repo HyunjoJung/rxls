@@ -281,10 +281,11 @@ API documentation is published on [docs.rs](https://docs.rs/rxls). The
   `WorkbookReport` JSON with sheet/cell/formula counts, properties, feature
   inventory, and parse provenance.
 - **Portable interfaces:** the native CLI, isolated Node/browser WASM adapter,
-  Python bindings (`rxls-py` / `import rxls`), local stdio MCP server, and
-  read-only VS Code preview expose the same core model. MCP sessions are
-  path-scoped, return structured output, and preserve XLSX/XLSM package parts;
-  workbook bytes never enter protocol messages or a network listener.
+  Python bindings (`rxls-py` / `import rxls`), Node.js native bindings (`rxls` /
+  `napi-rs`), local stdio MCP server, and read-only VS Code preview expose the
+  same core model. MCP sessions are path-scoped, return structured output, and
+  preserve XLSX/XLSM package parts; workbook bytes never enter protocol messages
+  or a network listener.
 
 ```sh
 cargo install rxls --version =0.3.1 --locked
@@ -294,17 +295,20 @@ rxls csv book.xlsx --sheet 0 --max-output-bytes 1048576
 ```
 
 The source workspace also provides the separately versioned Python bindings
-(`bindings/python`, PyPI package `rxls-py`, import `rxls`) and the currently
-unpublished local MCP server:
+(`bindings/python`, PyPI package `rxls-py`, import `rxls`), Node.js native
+bindings (`bindings/node`, npm package `rxls` with platform optional packages
+`@rxls/node-*`), and the currently unpublished local MCP server:
 
 ```sh
 maturin build --manifest-path bindings/python/Cargo.toml --release --locked
+cargo build --release --manifest-path bindings/node/Cargo.toml --locked
 cargo build --release --manifest-path bindings/mcp/Cargo.toml --locked
 bindings/mcp/target/release/rxls-mcp --root /path/to/spreadsheets
 ```
 
-See the [Python bindings guide](bindings/python/README.md) for wheel builds,
-typed reading, styled authoring, lossless editing, and error contracts, and the
+See the [Python bindings guide](bindings/python/README.md) and the
+[Node.js bindings guide](bindings/node/README.md) for wheel/addon builds, typed
+reading, styled authoring, lossless editing, and error contracts, and the
 [MCP server guide](bindings/mcp/README.md) for its nine tools, client
 configuration, filesystem boundary, and resource limits.
 
@@ -315,9 +319,9 @@ historical corpus results above describe 0.1.3. See the
 [0.3.1 changelog](CHANGELOG.md#031---2027-01-01) and
 [compatibility boundaries](docs/compatibility.md#release-and-source-boundaries).
 The renderer,
-`@rxls/render-worker`, Python bindings (`rxls-py`), local MCP server, and VS
-Code preview are separately gated workspace surfaces and are not part of the
-published core crate contract.
+`@rxls/render-worker`, Python bindings (`rxls-py`), Node.js native bindings
+(`rxls`), local MCP server, and VS Code preview are separately gated workspace
+surfaces and are not part of the published core crate contract.
 
 ## Contributing
 

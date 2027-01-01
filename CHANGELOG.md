@@ -18,6 +18,22 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   structured `RxlsError` exceptions, PEP 561 `.pyi` stubs, native Rust parity
   tests, and dedicated CI/Trusted Publishing workflows (#245). The core `rxls`
   crate and CLI remain unchanged and free of Python/PyO3 dependencies.
+- Node.js native bindings (`bindings/node`, npm package `rxls` with prebuilt
+  platform optional packages `@rxls/node-linux-x64-gnu`,
+  `@rxls/node-linux-arm64-gnu`, `@rxls/node-darwin-x64`,
+  `@rxls/node-darwin-arm64`, `@rxls/node-win32-x64-msvc`): added a standalone
+  napi-rs binding crate targeting Node.js 20+ (CommonJS, ESM, and strict
+  TypeScript declarations) exposing non-blocking libuv `AsyncTask` APIs and
+  32 MiB-bounded `*Sync` APIs across five-format reading (`.xls` including
+  CP949, `.xlsx`, `.xlsm`, `.xlsb`, `.ods`), `OpenOptions` budgets, lazy
+  `WorkbookReader` streaming, bounded CSV/HTML/Markdown export (including
+  `sheetName` and A1 `range`), styled `.xlsx` authoring, lossless
+  `.xlsx`/`.xlsm` editing with atomic `Spreadsheet.transaction()` rollbacks,
+  source-overwrite and broken-symlink guards, structured `RxlsError` errors,
+  native Rust parity tests, Rust-free consumer verification, glibc 2.28 Linux
+  builds, and dedicated CI/npm Trusted Publishing (`node-v*`) workflows (#245).
+  The core `rxls` crate, CLI, and `rxls-wasm` remain unchanged and free of
+  napi-rs dependencies.
 
 ## [0.3.1] - 2027-01-01
 

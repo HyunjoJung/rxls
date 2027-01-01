@@ -1,0 +1,39 @@
+{
+  "name": "@rxls/node-linux-x64-gnu",
+  "version": "0.1.0",
+  "description": "Prebuilt Linux x64 (glibc >= 2.28) native addon for rxls",
+  "author": {
+    "name": "Hyunjo Jung",
+    "url": "https://github.com/HyunjoJung"
+  },
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/HyunjoJung/rxls.git",
+    "directory": "bindings/node/npm/linux-x64-gnu"
+  },
+  "homepage": "https://hyunjojung.github.io/rxls/",
+  "os": [
+    "linux"
+  ],
+  "cpu": [
+    "x64"
+  ],
+  "libc": [
+    "glibc"
+  ],
+  "main": "rxls.linux-x64-gnu.node",
+  "files": [
+    "rxls.linux-x64-gnu.node",
+    "README.md",
+    "LICENSE",
+    "THIRD_PARTY_NOTICES.txt"
+  ],
+  "engines": {
+    "node": ">=20"
+  },
+  "publishConfig": {
+    "access": "public",
+    "provenance": true
+  }
+}

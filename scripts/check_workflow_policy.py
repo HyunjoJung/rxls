@@ -7199,6 +7199,61 @@ def audit_python_package_release_workflow(path: Path, text: str) -> list[str]:
     return errors
 
 
+def audit_node_package_release_workflow(path: Path, text: str) -> list[str]:
+    """Keep Node.js npm Trusted Publishing strictly gated on node-v* tags."""
+
+    active = _without_commented_lines(text)
+    errors: list[str] = []
+    triggers, trigger_errors = _workflow_trigger_names(active)
+    errors.extend(f"{path}: {error}" for error in trigger_errors)
+    if triggers != {"push", "workflow_dispatch"}:
+        errors.append(
+            f"{path}: Node.js package release must trigger only on push tags and workflow_dispatch"
+        )
+    if '- "node-v*"' not in active:
+        errors.append(f"{path}: Node.js package release must gate push triggers on node-v* tags")
+
+    jobs = _single_yaml_block(path, active, "jobs:", 0, "jobs section", errors)
+    publish = _single_yaml_block(path, jobs, "publish:", 2, "publish job", errors)
+    permissions = _single_yaml_block(path, publish, "permissions:", 4, "publish permissions", errors)
+    if _yaml_mapping_entries_at_indent(permissions, 6) != [("id-token", "write")]:
+        errors.append(f"{path}: npm publish job must request only id-token: write permission")
+    required = (
+        "needs.verify-source.outputs.should_publish == 'true'",
+        "github.event_name == 'push'",
+        "github.ref_type == 'tag'",
+        "startsWith(github.ref_name, 'node-v')",
+        "github.repository == 'HyunjoJung/rxls'",
+        "name: npm",
+        'registry-url: "https://registry.npmjs.org"',
+    )
+    for snippet in required:
+        if publish.count(snippet) != 1:
+            errors.append(f"{path}: npm publish job missing required guard {snippet!r}")
+    if publish.count("--provenance --access public --ignore-scripts") != 2:
+        errors.append(
+            f"{path}: every npm publish invocation (platform + main) must pass "
+            "'--provenance --access public --ignore-scripts'"
+        )
+    if len(re.findall(r"^\s*npm publish\b", active, re.MULTILINE)) != 2:
+        errors.append(
+            f"{path}: expected exactly two npm publish invocations (platform loop + main package)"
+        )
+    for forbidden in ("NODE_AUTH_TOKEN", "secrets.NPM_TOKEN", "_authToken"):
+        if forbidden in active:
+            errors.append(f"{path}: trusted npm publication must not expose {forbidden}")
+    if 'echo "should_publish=false" >> "$GITHUB_OUTPUT"' not in active:
+        errors.append(f"{path}: workflow_dispatch must stay verification-only (should_publish=false)")
+    if "dist/SHA256SUMS.txt" in active:
+        errors.append(f"{path}: checksums must be written outside dist/")
+    if (
+        '--target "${{ matrix.target }}.2.28"' not in active
+        or "check-glibc-version.py --max 2.28" not in active
+    ):
+        errors.append(f"{path}: Linux native addons must enforce glibc <= 2.28 compatibility")
+    return errors
+
+
 def _audit_oracle_build_storage_helper(root: Path) -> list[str]:
     relative = Path("scripts/render-oracle-build-storage.sh")
     helper = root / relative
@@ -7258,6 +7313,8 @@ def audit_repository(root: Path) -> list[str]:
             errors.extend(audit_viewer_release_boundary(relative, text))
         elif path.name == "python-package-release.yml":
             errors.extend(audit_python_package_release_workflow(relative, text))
+        elif path.name == "node-package-release.yml":
+            errors.extend(audit_node_package_release_workflow(relative, text))
 
     release = workflow_root / "release.yml"
     if not release.is_file():

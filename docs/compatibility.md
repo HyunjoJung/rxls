@@ -20,6 +20,7 @@ Adapter versions below refer to the 2026-10-13 registry snapshot.
 | Render worker | [0.3.0](https://www.npmjs.com/package/@rxls/render-worker/v/0.3.0) | `npm install @rxls/render-worker@0.3.0`; protocol `rxls.render-worker.v2` |
 | Local MCP server | Unpublished | Build `bindings/mcp` from a reviewed source revision; see the [walkthrough](../bindings/mcp/README.md#open-read-edit-and-save-a-copy) |
 | Python bindings (`rxls-py`) | Unpublished (0.1.0 source) | Separate PyPI package boundary (`import rxls`, Python 3.9+ `abi3-py39`); build from `bindings/python` via `maturin` until published via `python-v*` |
+| Node.js native bindings (`rxls`) | Unpublished (0.1.0 source) | Separate npm package boundary (`npm install rxls`, Node.js 20+, CJS/ESM/TypeScript, prebuilt `@rxls/node-*` platform packages); build from `bindings/node` until published via `node-v*` |
 | VS Code preview | [0.1.0](https://github.com/HyunjoJung/rxls/releases/tag/vscode-v0.1.0) | Marketplace, Open VSX, or the checksum-verified release VSIX |
 
 The general WASM API and rendering worker are separate packages. Their
@@ -269,6 +270,21 @@ CSV/HTML/Markdown export (including sheet-name and A1 range selection), styled
 targets Python 3.9+ via `abi3-py39` wheels, releases the GIL across heavy
 operations, and maps every failure to a structured `RxlsError`. `rxls-py` has an
 independent package and release boundary from the core `rxls` Rust crate and CLI.
+
+The isolated `bindings/node` crate (`rxls` on npm with prebuilt platform
+optional packages `@rxls/node-linux-x64-gnu`, `@rxls/node-linux-arm64-gnu`,
+`@rxls/node-darwin-x64`, `@rxls/node-darwin-arm64`, and
+`@rxls/node-win32-x64-msvc`) exposes the same five-format reading,
+`OpenOptions` budgets, lazy `WorkbookReader` streaming, bounded
+CSV/HTML/Markdown export, styled `.xlsx` authoring, and lossless `.xlsx`/`.xlsm`
+editing with atomic `Spreadsheet.transaction()` rollbacks to Node.js 20+ via
+CommonJS, ESM, and strict TypeScript declarations. Heavy operations run
+asynchronously on Node.js's libuv threadpool (`AsyncTask`) without blocking the
+event loop, while bounded `*Sync` variants enforce a 32 MiB input ceiling
+(`DEFAULT_SYNC_MAX_INPUT_BYTES`). Linux binaries target glibc 2.28 or newer.
+Browser/WebAssembly callers continue to use `rxls-wasm`. `rxls` (Node.js) has
+an independent package and release boundary from the core `rxls` Rust crate and
+CLI.
 
 The isolated `bindings/mcp` crate exposes nine local stdio tools for opening,
 inspecting, reading, exporting, preservation-editing, save-copying, and closing

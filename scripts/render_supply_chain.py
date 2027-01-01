@@ -68,6 +68,19 @@ PROFILE_CONFIGS = {
         ),
         "target_label": "Linux, macOS, and Windows (x86_64/aarch64)",
     },
+    "node": {
+        "crate_name": "rxls-node",
+        "manifest": Path("bindings/node/Cargo.toml"),
+        "notice_title": "RXLS NODE THIRD-PARTY NOTICES",
+        "target": (
+            "x86_64-unknown-linux-gnu",
+            "aarch64-unknown-linux-gnu",
+            "x86_64-apple-darwin",
+            "aarch64-apple-darwin",
+            "x86_64-pc-windows-msvc",
+        ),
+        "target_label": "Linux, macOS, and Windows (x86_64/aarch64)",
+    },
 }
 LEGAL_FILE_PREFIXES = (
     "license",
@@ -99,6 +112,40 @@ LEGAL_URL_OVERRIDES = {
             "79437f291b2c44053d00dcd5db969fd0cca7c887/LICENSE"
         ),
         "sha256": "0382b0057770ca05e9c350a50aa3b1c1fea84da0bc81d723bf00b9aa841be58a",
+    },
+    # napi-rs workspace crates declare MIT but their crates.io archives omit the
+    # workspace-root LICENSE file. Pin each exact release commit and hash.
+    ("napi", "3.18.0"): {
+        "name": "UPSTREAM-LICENSE-napi-rs-95369013",
+        "url": (
+            "https://raw.githubusercontent.com/napi-rs/napi-rs/"
+            "9536901304ccc7bbaa9f5efb6dd68072edf8aeb0/LICENSE"
+        ),
+        "sha256": "3f1ce66533302df3a32edbfdfc0b78f0dd34659e4c1f5817162e5ea3c2297215",
+    },
+    ("napi-derive", "3.9.0"): {
+        "name": "UPSTREAM-LICENSE-napi-rs-95369013",
+        "url": (
+            "https://raw.githubusercontent.com/napi-rs/napi-rs/"
+            "9536901304ccc7bbaa9f5efb6dd68072edf8aeb0/LICENSE"
+        ),
+        "sha256": "3f1ce66533302df3a32edbfdfc0b78f0dd34659e4c1f5817162e5ea3c2297215",
+    },
+    ("napi-derive-backend", "9.0.0"): {
+        "name": "UPSTREAM-LICENSE-napi-rs-3aec61ff",
+        "url": (
+            "https://raw.githubusercontent.com/napi-rs/napi-rs/"
+            "3aec61ffbbb72d9da45dbd2a7b84dfb8aef3836b/LICENSE"
+        ),
+        "sha256": "3f1ce66533302df3a32edbfdfc0b78f0dd34659e4c1f5817162e5ea3c2297215",
+    },
+    ("napi-sys", "3.4.1"): {
+        "name": "UPSTREAM-LICENSE-napi-rs-d9cb526c",
+        "url": (
+            "https://raw.githubusercontent.com/napi-rs/napi-rs/"
+            "d9cb526c15e63ba30e06b4d169068c9854180595/LICENSE"
+        ),
+        "sha256": "3f1ce66533302df3a32edbfdfc0b78f0dd34659e4c1f5817162e5ea3c2297215",
     },
 }
 
