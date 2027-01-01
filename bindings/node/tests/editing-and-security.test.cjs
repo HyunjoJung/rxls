@@ -1,0 +1,477 @@
+"use strict";
+
+const test = require("node:test");
+const assert = require("node:assert/strict");
+const fs = require("node:fs");
+const path = require("node:path");
+
+const {
+  FIXTURES_DIR,
+  loadRxls,
+  materializeXlsmFixture,
+  makeTempDir,
+  readZipParts,
+} = require("./helpers.cjs");
+
+const rxls = loadRxls();
+
+test("lossless .xlsx edit preserves untouched ZIP parts byte-for-byte", async () => {
+  const tmpDir = makeTempDir();
+  try {
+    const src = path.join(FIXTURES_DIR, "xlsx", "reader-structural.xlsx");
+    const origBytes = fs.readFileSync(src);
+    const origParts = readZipParts(origBytes);
+
+    const sp = await rxls.openEditable(origBytes);
+    assert.equal(sp.canEdit, true);
+    assert.equal(sp.editCapability(), "read_write");
+    assert.equal(sp.readOnlyReason, null);
+
+    const sheetName = sp.workbook().sheetNames()[0];
+    sp.setCell(sheetName, 0, 0, "Preserved Edit");
+    const editedParts = new Set(sp.editedParts());
+    assert.ok(editedParts.size >= 1);
+
+    const savedBytes = await sp.save();
+    const savedParts = readZipParts(savedBytes);
+
+    for (const [name, origPayload] of origParts.entries()) {
+      if (editedParts.has(name) || name === "xl/calcChain.xml") continue;
+      assert.ok(savedParts.has(name), `missing preserved part ${name}`);
+      assert.deepEqual(
+        savedParts.get(name),
+        origPayload,
+        `untouched part ${name} changed`
+      );
+    }
+
+    const reopened = await rxls.open(savedBytes);
+    assert.equal(reopened.sheet(sheetName).cell(0, 0).value, "Preserved Edit");
+
+    const outPath = path.join(tmpDir, "edited.xlsx");
+    await sp.saveTo(outPath);
+    assert.deepEqual(fs.readFileSync(outPath), savedBytes);
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("lossless .xlsm edit preserves xl/vbaProject.bin byte-for-byte", async () => {
+  const tmpDir = makeTempDir();
+  try {
+    const xlsmPath = materializeXlsmFixture(tmpDir);
+    const origParts = readZipParts(fs.readFileSync(xlsmPath));
+    assert.ok(origParts.has("xl/vbaProject.bin"));
+
+    const sp = await rxls.openEditablePath(xlsmPath);
+    assert.equal(sp.format, "xlsm");
+    assert.equal(sp.canEdit, true);
+
+    const sheetName = sp.workbook().sheetNames()[0];
+    sp.setCell(sheetName, 0, 0, "Macro Workbook Edited");
+    const savedBytes = await sp.save();
+    const savedParts = readZipParts(savedBytes);
+
+    assert.deepEqual(
+      savedParts.get("xl/vbaProject.bin"),
+      origParts.get("xl/vbaProject.bin")
+    );
+
+    const reopened = await rxls.open(savedBytes);
+    const report = await reopened.report();
+    assert.equal(report.features.vba_project, true);
+    assert.equal(
+      reopened.sheet(sheetName).cell(0, 0).value,
+      "Macro Workbook Edited"
+    );
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("transaction rollback, save-during-tx refusal, nesting refusal, and partial setDocumentProperties", async () => {
+  const tmpDir = makeTempDir();
+  try {
+    const wb = rxls.createWorkbook();
+    wb.setProperties({
+      title: "Initial Title",
+      creator: "Alice",
+      company: "Acme",
+    });
+    const s = wb.addSheet("Data");
+    s.write(0, 0, "Item");
+    s.write(0, 1, "Qty");
+    s.write(1, 0, "Bolt");
+    s.write(1, 1, 10);
+    s.writeFormula(2, 1, "B2*2", 20.0);
+
+    const sp = await rxls.openEditable(await wb.toXlsxChecked());
+
+    // Async rejection rolls back mutations & document properties
+    await assert.rejects(
+      () =>
+        sp.transaction(async (tx) => {
+          tx.setCell("Data", 1, 0, "Temporary");
+          tx.setDocumentProperties({ title: "Rolled Back" });
+          assert.ok(tx.editedParts().length > 0);
+          await new Promise((resolve) => setTimeout(resolve, 10));
+          throw new Error("abort-async");
+        }),
+      /abort-async/
+    );
+    assert.deepEqual(sp.editedParts(), []);
+    const afterRollback = await rxls.open(await sp.save());
+    assert.equal(afterRollback.sheet("Data").cell(1, 0).value, "Bolt");
+    assert.equal(afterRollback.properties().title, "Initial Title");
+
+    // Save/saveTo refused while transaction is active; nested transaction refused
+    await sp.transaction(async (tx) => {
+      tx.setCellRange("Data", 1, 0, [["Nut", 15]]);
+      tx.setFormulaCachedValues([["Data", 2, 1, 30.0]]);
+      const appendedRow = tx.appendRow("Data", ["Washer", 5]);
+      assert.equal(appendedRow, 3);
+      tx.setFormula("Data", 0, 2, "B2+1"); // optional cached omitted
+      tx.setDocumentProperties({ title: "Updated Title" }); // partial patch
+
+      await assert.rejects(
+        () => tx.save(),
+        (err) => err instanceof rxls.RxlsError && err.kind === "invalid_argument"
+      );
+      await assert.rejects(
+        () => tx.saveTo(path.join(tmpDir, "dirty.xlsx")),
+        (err) => err instanceof rxls.RxlsError && err.kind === "invalid_argument"
+      );
+      assert.throws(
+        () => tx.saveSync(),
+        (err) => err instanceof rxls.RxlsError && err.kind === "invalid_argument"
+      );
+      await assert.rejects(
+        () => tx.transaction(() => {}),
+        (err) => err instanceof rxls.RxlsError && err.kind === "invalid_argument"
+      );
+    });
+    assert.equal(fs.existsSync(path.join(tmpDir, "dirty.xlsx")), false);
+
+    // Sync transaction rejects returning a Promise and rolls back
+    assert.throws(
+      () =>
+        sp.transactionSync((tx) => {
+          tx.setCell("Data", 1, 0, "ShouldRollback");
+          return Promise.resolve();
+        }),
+      (err) => err instanceof rxls.RxlsError && err.kind === "invalid_argument"
+    );
+
+    const committed = await rxls.open(await sp.save());
+    const ds = committed.sheet("Data");
+    assert.equal(ds.cell(1, 0).value, "Nut");
+    assert.equal(ds.cell(1, 1).value, 15);
+    assert.equal(ds.cell(2, 1).formula, "B2*2");
+    assert.equal(ds.cell(2, 1).cachedValue, 30);
+    assert.equal(ds.cell(3, 0).value, "Washer");
+    assert.equal(ds.cell(0, 2).formula, "B2+1");
+
+    // Partial setDocumentProperties preserved creator & company!
+    const props = committed.properties();
+    assert.equal(props.title, "Updated Title");
+    assert.equal(props.creator, "Alice");
+    assert.equal(props.company, "Acme");
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("source overwrite guard survives process.chdir() and refuses broken symlinks", async () => {
+  const tmpDir = makeTempDir();
+  const prevCwd = process.cwd();
+  try {
+    const d1 = path.join(tmpDir, "dir1");
+    const d2 = path.join(tmpDir, "dir2");
+    fs.mkdirSync(d1);
+    fs.mkdirSync(d2);
+
+    const wb = rxls.createWorkbook();
+    wb.addSheet("S").write(0, 0, "original");
+    const src = path.join(d1, "source.xlsx");
+    await wb.saveXlsx(src);
+
+    process.chdir(d1);
+    const sp = await rxls.openEditablePath("source.xlsx");
+    sp.setCell("S", 0, 0, "MUTATED");
+    process.chdir(d2);
+
+    for (const overwrite of [false, true]) {
+      await assert.rejects(
+        () => sp.saveTo(src, { overwrite }),
+        (err) =>
+          err instanceof rxls.RxlsError &&
+          err.kind === "overwrite_refused" &&
+          err.location === "path"
+      );
+    }
+
+    assert.equal(
+      (await rxls.openPath(src)).sheet("S").cell(0, 0).value,
+      "original"
+    );
+
+    // Non-source copy works; overwriting existing non-source requires overwrite: true
+    const dest = path.join(d2, "copy.xlsx");
+    await sp.saveTo(dest);
+    await assert.rejects(
+      () => sp.saveTo(dest),
+      (err) => err instanceof rxls.RxlsError && err.kind === "overwrite_refused"
+    );
+    await sp.saveTo(dest, { overwrite: true });
+    assert.equal(
+      (await rxls.openPath(dest)).sheet("S").cell(0, 0).value,
+      "MUTATED"
+    );
+
+    // Broken symlink must not be overwritten when overwrite: false
+    const broken = path.join(d2, "broken.xlsx");
+    let symlinkCreated = false;
+    try {
+      fs.symlinkSync(path.join(d2, "nonexistent-target.xlsx"), broken);
+      symlinkCreated = true;
+    } catch {
+      // Unprivileged Windows environments may disallow symlinks.
+    }
+    if (symlinkCreated) {
+      await assert.rejects(
+        () => sp.saveTo(broken, { overwrite: false }),
+        (err) =>
+          err instanceof rxls.RxlsError && err.kind === "overwrite_refused"
+      );
+      await assert.rejects(
+        () => wb.saveXlsx(broken, { overwrite: false }),
+        (err) =>
+          err instanceof rxls.RxlsError && err.kind === "overwrite_refused"
+      );
+    }
+  } finally {
+    process.chdir(prevCwd);
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("read-only formats (.xls, .xlsb, .ods) reject edits, transactions, and saves", async () => {
+  const tmpDir = makeTempDir();
+  try {
+    const cases = [
+      [path.join(FIXTURES_DIR, "xls", "reader-basic.xls"), "legacy_biff"],
+      [path.join(FIXTURES_DIR, "xlsb", "reader-basic.xlsb"), "binary_package"],
+      [path.join(FIXTURES_DIR, "ods", "repeated-hidden.ods"), "open_document"],
+    ];
+
+    for (const [filePath, expectedReason] of cases) {
+      const sp = await rxls.openEditablePath(filePath);
+      assert.equal(sp.canEdit, false);
+      assert.equal(sp.readOnlyReason, expectedReason);
+      assert.equal(sp.editCapability(), `read_only:${expectedReason}`);
+
+      const sheetName = sp.workbook().sheetNames()[0];
+      assert.throws(
+        () => sp.setCell(sheetName, 0, 0, "nope"),
+        (err) =>
+          err instanceof rxls.RxlsError &&
+          err.kind === "read_only" &&
+          err.location === "edit" &&
+          err.cause === expectedReason
+      );
+
+      await assert.rejects(
+        () => sp.transaction(() => {}),
+        (err) => err instanceof rxls.RxlsError && err.kind === "read_only"
+      );
+
+      await assert.rejects(
+        () => sp.save(),
+        (err) => err instanceof rxls.RxlsError && err.kind === "read_only"
+      );
+
+      await assert.rejects(
+        () => sp.saveTo(path.join(tmpDir, `out-${expectedReason}.xlsx`)),
+        (err) => err instanceof rxls.RxlsError && err.kind === "read_only"
+      );
+    }
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("openEditable fails closed on unsupported OpenOptions and enforces tighter limits", async () => {
+  const wb = rxls.createWorkbook();
+  const s = wb.addSheet("Data");
+  for (let r = 0; r < 100; r += 1) {
+    s.write(r, 0, `row-${r}-payload`);
+  }
+  const raw = await wb.toXlsxChecked();
+
+  for (const opts of [
+    { maxRetainedBytes: 100 },
+    { maxStyleBytes: 100 },
+    { maxImageBytes: 100 },
+    { codepage: 949 },
+    { sheetNames: ["Data"] },
+    { maxInflatedBytes: 1024 * 1024 * 1024 },
+    { maxSheets: 5000 },
+  ]) {
+    await assert.rejects(
+      () => rxls.openEditable(raw, opts),
+      (err) =>
+        err instanceof rxls.RxlsError &&
+        err.kind === "invalid_argument" &&
+        err.location === "options"
+    );
+  }
+
+  await assert.rejects(
+    () => rxls.openEditable(raw, { maxInflatedBytes: 16 }),
+    (err) =>
+      err instanceof rxls.RxlsError &&
+      ["input_too_large", "zip"].includes(err.kind)
+  );
+
+  await assert.rejects(
+    () => rxls.openEditable(raw, { maxSheets: 0 }),
+    (err) => err instanceof rxls.RxlsError && err.kind === "zip"
+  );
+});
+
+test("security regressions: UTF-8 colors, strict sheet selectors, and corrupt payloads never panic", async () => {
+  // Malformed and multi-byte UTF-8 hex colors
+  const wb = rxls.createWorkbook();
+  const sheet = wb.addSheet("S");
+  for (const badColor of [
+    "🔥abcd",
+    "가a나b",
+    "####FF0000",
+    "#+00001",
+    "#-00001",
+    "ZZZZZZ",
+    "#12345",
+  ]) {
+    for (const fn of [
+      () => new rxls.Format({ color: badColor }),
+      () => new rxls.Format({ fill: badColor }),
+      () => new rxls.Format().withColor(badColor),
+      () => new rxls.Format().withFill(badColor),
+      () => sheet.setTabColor(badColor),
+    ]) {
+      assert.throws(
+        fn,
+        (err) =>
+          err instanceof Error &&
+          err instanceof rxls.RxlsError &&
+          err.kind === "invalid_argument" &&
+          err.location === "format"
+      );
+    }
+  }
+
+  // Strict sheet selectors: boolean, NaN, Infinity, non-integer, negative
+  const loaded = await rxls.openPath(
+    path.join(FIXTURES_DIR, "xlsx", "reader-structural.xlsx")
+  );
+  const reader = await rxls.openReaderPath(
+    path.join(FIXTURES_DIR, "xlsx", "reader-structural.xlsx")
+  );
+
+  for (const bad of [true, false, NaN, Infinity, -Infinity, 1.5, {}]) {
+    assert.throws(
+      () => loaded.sheet(bad),
+      (err) => err instanceof rxls.RxlsError && err.kind === "invalid_argument"
+    );
+    await assert.rejects(
+      () => loaded.toCsv({ sheet: bad }),
+      (err) => err instanceof rxls.RxlsError && err.kind === "invalid_argument"
+    );
+    await assert.rejects(
+      () => reader.readWorksheetCells({ sheet: bad }),
+      (err) => err instanceof rxls.RxlsError && err.kind === "invalid_argument"
+    );
+  }
+
+  for (const outOfRange of [-1, 999, Number.MAX_SAFE_INTEGER]) {
+    assert.throws(
+      () => loaded.sheet(outOfRange),
+      (err) =>
+        err instanceof rxls.RxlsError && err.kind === "sheet_out_of_range"
+    );
+  }
+
+  // Corrupt payloads return typed RxlsError without panicking
+  const corruptCases = [
+    [Buffer.alloc(0), ["not_ole2"]],
+    [Buffer.from("not a spreadsheet"), ["not_ole2"]],
+    [
+      Buffer.concat([
+        Buffer.from([0xd0, 0xcf, 0x11, 0xe0, 0xa1, 0xb1, 0x1a, 0xe1]),
+        Buffer.from("truncated"),
+      ]),
+      ["invalid_cfb", "cfb"],
+    ],
+    [Buffer.from("PK\x03\x04truncated zip"), ["zip", "not_ole2"]],
+  ];
+  for (const [payload, expectedKinds] of corruptCases) {
+    for (const fn of [
+      () => rxls.open(payload),
+      () => rxls.extractText(payload),
+      () => rxls.openEditable(payload),
+    ]) {
+      await assert.rejects(fn, (err) => {
+        assert.ok(err instanceof Error);
+        assert.ok(err instanceof rxls.RxlsError);
+        assert.ok(
+          expectedKinds.includes(err.kind),
+          `unexpected kind ${err.kind}`
+        );
+        assert.ok(typeof err.message === "string" && err.message.length > 0);
+        return true;
+      });
+    }
+  }
+});
+
+test("async APIs run on libuv threadpool without blocking the Node.js event loop", async () => {
+  // Build a non-trivial workbook (~2,500 rows) so async serialization/parsing does real CPU work
+  const wb = rxls.createWorkbook();
+  const s = wb.addSheet("Load");
+  for (let r = 0; r < 2500; r += 1) {
+    s.write(r, 0, `row-label-${r}`);
+    s.write(r, 1, r * 1.25);
+    s.write(r, 2, r % 2 === 0);
+  }
+  const payload = await wb.toXlsxChecked();
+
+  let ticks = 0;
+  const timer = setInterval(() => {
+    ticks += 1;
+  }, 5);
+
+  try {
+    // Launch 8 concurrent heavy async parse + CSV export + editable roundtrip pipelines
+    const jobs = Array.from({ length: 8 }, async (_, idx) => {
+      const opened = await rxls.open(payload);
+      const csv = await opened.toCsv({ sheet: 0 });
+      const sp = await rxls.openEditable(payload);
+      sp.setCell("Load", 0, 0, `updated-${idx}`);
+      const saved = await sp.save();
+      assert.ok(csv.length > 1000);
+      assert.ok(saved.length > 1000);
+      return idx;
+    });
+
+    const results = await Promise.all(jobs);
+    assert.deepEqual(results, [0, 1, 2, 3, 4, 5, 6, 7]);
+  } finally {
+    clearInterval(timer);
+  }
+
+  // Timers must have progressed on the event loop while libuv worker threads executed Rust code.
+  assert.ok(
+    ticks >= 1,
+    `expected Node.js event-loop timer ticks during concurrent async work, got ${ticks}`
+  );
+});
