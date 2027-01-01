@@ -5,9 +5,9 @@ Scope:
 - Manifest: bindings/render-wasm/Cargo.toml
 - Target: wasm32-unknown-unknown
 - Dependency edges: Cargo normal edges for the production target
-- Cargo lock SHA-256: 72824f390fc4d4acb135f1dd92a221b0bc077dbe507a20a8d592aa4fb1bce09b
-- Third-party packages: 83
-- Unique legal texts: 82
+- Cargo lock SHA-256: d6045d9989beab6cfb766ce76b9bc12ee35bf7b255f75cc3eb98158f49b68692
+- Third-party packages: 85
+- Unique legal texts: 84
 
 The npm package has no npm runtime dependencies. This notice conservatively
 covers every third-party crate reachable through normal Cargo edges used to
@@ -25,6 +25,15 @@ Legal files:
 - LICENSE-0BSD: 861399f8c21c042b110517e76dc6b63a2b334276c8cf17412fc3c8908ca8dc17
 - LICENSE-APACHE: 8ada45cd9f843acf64e4722ae262c622a2b3b3007c7310ef36ac1061a30f6adb
 - LICENSE-MIT: 23f18e03dc49df91622fe2a76176497404e46ced8a715d9d2b67a7446571cca3
+
+===============================================================================
+PACKAGE: adler32furious 0.1.3
+Cargo source: registry+https://github.com/rust-lang/crates.io-index
+Declared license expression: MIT OR Apache-2.0
+Registry archive SHA-256: 50728490b66730cd4c31f60e94bcc7e28cbbecd088a0896fa4356eae549dbcaf
+Legal files:
+- LICENSE-APACHE: c6596eb7be8581c18be736c846fb9173b69eccf6ef94c5135893ec56bd92ba08
+- LICENSE-MIT: 3f4bdfb84e8b969fc8ee24ddfbc9429f1c8ac2f7563dab9dd4aaf3d0d2e88df5
 
 ===============================================================================
 PACKAGE: arrayref 0.3.9
@@ -125,10 +134,10 @@ Legal files:
 - LICENSE: 9ebf8c4cc0b735ca13a766451f7b8097db3185975ceb2ba94b5abf439156a91f
 
 ===============================================================================
-PACKAGE: crc32fast 1.5.0
+PACKAGE: crc32fast 1.5.6
 Cargo source: registry+https://github.com/rust-lang/crates.io-index
 Declared license expression: MIT OR Apache-2.0
-Registry archive SHA-256: 9481c1c90cbf2ac953f07c8d4a58aa3945c425b7185c9154d67a65e4230da511
+Registry archive SHA-256: fd9ae8fcb3ea71b0b26338b4ffb13006bb175de8fd07921089a906ce7e5e6945
 Legal files:
 - LICENSE-APACHE: c6596eb7be8581c18be736c846fb9173b69eccf6ef94c5135893ec56bd92ba08
 - LICENSE-MIT: 61d383b05b87d78f94d2937e2580cce47226d17823c0430fbcad09596537efcf
@@ -181,10 +190,10 @@ Legal files:
 - LICENSE-MIT: c77a4cf9da729987d0fe7ccd811e3bd27393914ddf3d23467c18cc22954513b3
 
 ===============================================================================
-PACKAGE: flate2 1.1.10
+PACKAGE: flate2 1.2.0
 Cargo source: registry+https://github.com/rust-lang/crates.io-index
 Declared license expression: MIT OR Apache-2.0
-Registry archive SHA-256: 6e634e2e0ebac1ee034020da1ca582e17ffe4e0f5e985823721e168928136dcb
+Registry archive SHA-256: 975a0ab832310b6b56696e262b2e54af2f39ef6bdf51a5b82a2f559d5e3986c7
 Legal files:
 - LICENSE-APACHE: a60eea817514531668d7e00765731449fe14d059d3249e0bc93b36de45f759f2
 - LICENSE-MIT: 025436edff4cfcdde17a5811fdea78892d8482efd1abdec5a17872d07a4f2112
@@ -479,6 +488,15 @@ Legal files:
 - LICENSE.md: 42a35170233e83e18856792e748de4c1ce4a63b2afce9a370c89ef3fe23f9f2d
 
 ===============================================================================
+PACKAGE: sirocco 0.4.3
+Cargo source: registry+https://github.com/rust-lang/crates.io-index
+Declared license expression: MIT OR Apache-2.0
+Registry archive SHA-256: fe0bb60b4d32f2b470fe03345e9595395ea33f6ae1e41d2b2d83a8d7efe03fab
+Legal files:
+- LICENSE-APACHE: c6596eb7be8581c18be736c846fb9173b69eccf6ef94c5135893ec56bd92ba08
+- LICENSE-MIT: b3186a91d30027fb495760062df05ed97853de2d1a00208b5e3e4f8f42f16adf
+
+===============================================================================
 PACKAGE: slab 0.4.12
 Cargo source: registry+https://github.com/rust-lang/crates.io-index
 Declared license expression: MIT
@@ -650,19 +668,19 @@ Legal files:
 - LICENSE-MIT: 7b63ecd5f1902af1b63729947373683c32745c16a10e8e6292e2e2dcd7e90ae0
 
 ===============================================================================
-PACKAGE: unicode-script 0.5.8
+PACKAGE: unicode-script 0.5.9
 Cargo source: registry+https://github.com/rust-lang/crates.io-index
 Declared license expression: MIT OR Apache-2.0
-Registry archive SHA-256: 383ad40bb927465ec0ce7720e033cb4ca06912855fc35db31b5755d0de75b1ee
+Registry archive SHA-256: aa04c955db05429d464c74d495c1ee677e1866e783a4c3747f9c0cef7756cabf
 Legal files:
 - LICENSE-APACHE: 7cbb56d1b5d83d735056b363ab20958524120afafc4ad8206e6be98cdec5d737
 - LICENSE-MIT: 7ad3ea8ca3caf894db98c3f31d5d4949173ffa93c883ef19a9e529ad48960f8c
 
 ===============================================================================
-PACKAGE: unicode-segmentation 1.13.3
+PACKAGE: unicode-segmentation 1.14.0
 Cargo source: registry+https://github.com/rust-lang/crates.io-index
 Declared license expression: MIT OR Apache-2.0
-Registry archive SHA-256: c6f5d3c3b1bf09027a88a6bc961fc00497d651009560b5463668dc81b0fa87a8
+Registry archive SHA-256: 8d309bcbf7a8c8c9b320728bfe9b8c49c0f177e26fd5bff47528db4cb7df8ddc
 Legal files:
 - COPYRIGHT: 23860c2a7b5d96b21569afedf033469bab9fe14a1b24a35068b8641c578ce24d
 - LICENSE-APACHE: a60eea817514531668d7e00765731449fe14d059d3249e0bc93b36de45f759f2
@@ -780,7 +798,7 @@ You may use this code under the terms of either license.
 ===============================================================================
 LEGAL TEXT SHA-256: 025436edff4cfcdde17a5811fdea78892d8482efd1abdec5a17872d07a4f2112
 Referenced by:
-- flate2 1.1.10/LICENSE-MIT
+- flate2 1.2.0/LICENSE-MIT
 ----- BEGIN LEGAL TEXT -----
 Copyright (c) 2014-2026 Alex Crichton
 
@@ -1167,7 +1185,7 @@ SOFTWARE.
 LEGAL TEXT SHA-256: 23860c2a7b5d96b21569afedf033469bab9fe14a1b24a35068b8641c578ce24d
 Referenced by:
 - unicode-properties 0.1.4/COPYRIGHT
-- unicode-segmentation 1.13.3/COPYRIGHT
+- unicode-segmentation 1.14.0/COPYRIGHT
 ----- BEGIN LEGAL TEXT -----
 Licensed under the Apache License, Version 2.0
 <LICENSE-APACHE or
@@ -1818,6 +1836,38 @@ FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
 AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
 LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+----- END LEGAL TEXT -----
+
+===============================================================================
+LEGAL TEXT SHA-256: 3f4bdfb84e8b969fc8ee24ddfbc9429f1c8ac2f7563dab9dd4aaf3d0d2e88df5
+Referenced by:
+- adler32furious 0.1.3/LICENSE-MIT
+----- BEGIN LEGAL TEXT -----
+MIT License
+
+Copyright 2026 adler32furious contributors
+Copyright 2016 Eric Biggers
+Copyright 2024 Google LLC
+
+Permission is hereby granted, free of charge, to any person
+obtaining a copy of this software and associated documentation files
+(the "Software"), to deal in the Software without restriction,
+including without limitation the rights to use, copy, modify, merge,
+publish, distribute, sublicense, and/or sell copies of the Software,
+and to permit persons to whom the Software is furnished to do so,
+subject to the following conditions:
+
+The above copyright notice and this permission notice shall be
+included in all copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND,
+EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF
+MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND
+NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS
+BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN
+ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN
+CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 ----- END LEGAL TEXT -----
 
@@ -2546,7 +2596,7 @@ THE SOFTWARE.
 ===============================================================================
 LEGAL TEXT SHA-256: 61d383b05b87d78f94d2937e2580cce47226d17823c0430fbcad09596537efcf
 Referenced by:
-- crc32fast 1.5.0/LICENSE-MIT
+- crc32fast 1.5.6/LICENSE-MIT
 ----- BEGIN LEGAL TEXT -----
 MIT License
 
@@ -3608,7 +3658,7 @@ SOFTWARE.
 ===============================================================================
 LEGAL TEXT SHA-256: 7ad3ea8ca3caf894db98c3f31d5d4949173ffa93c883ef19a9e529ad48960f8c
 Referenced by:
-- unicode-script 0.5.8/LICENSE-MIT
+- unicode-script 0.5.9/LICENSE-MIT
 ----- BEGIN LEGAL TEXT -----
 MIT License
 
@@ -3644,7 +3694,7 @@ LEGAL TEXT SHA-256: 7b63ecd5f1902af1b63729947373683c32745c16a10e8e6292e2e2dcd7e9
 Referenced by:
 - unicode-bidi 0.3.18/LICENSE-MIT
 - unicode-properties 0.1.4/LICENSE-MIT
-- unicode-segmentation 1.13.3/LICENSE-MIT
+- unicode-segmentation 1.14.0/LICENSE-MIT
 ----- BEGIN LEGAL TEXT -----
 Copyright (c) 2015 The Rust Project Developers
 
@@ -3676,7 +3726,7 @@ DEALINGS IN THE SOFTWARE.
 ===============================================================================
 LEGAL TEXT SHA-256: 7cbb56d1b5d83d735056b363ab20958524120afafc4ad8206e6be98cdec5d737
 Referenced by:
-- unicode-script 0.5.8/LICENSE-APACHE
+- unicode-script 0.5.9/LICENSE-APACHE
 ----- BEGIN LEGAL TEXT -----
                               Apache License
                         Version 2.0, January 2004
@@ -4705,7 +4755,7 @@ Referenced by:
 - bumpalo 3.20.3/LICENSE-APACHE
 - cfg-if 1.0.4/LICENSE-APACHE
 - equivalent 1.0.2/LICENSE-APACHE
-- flate2 1.1.10/LICENSE-APACHE
+- flate2 1.2.0/LICENSE-APACHE
 - fnv 1.0.7/LICENSE-APACHE
 - hashbrown 0.17.1/LICENSE-APACHE
 - indexmap 2.14.0/LICENSE-APACHE
@@ -4720,7 +4770,7 @@ Referenced by:
 - unicode-bidi-mirroring 0.4.0/LICENSE-APACHE
 - unicode-ccc 0.4.0/LICENSE-APACHE
 - unicode-properties 0.1.4/LICENSE-APACHE
-- unicode-segmentation 1.13.3/LICENSE-APACHE
+- unicode-segmentation 1.14.0/LICENSE-APACHE
 - uuid 1.26.1/LICENSE-APACHE
 - wasm-bindgen 0.2.131/LICENSE-APACHE
 - wasm-bindgen-macro 0.2.131/LICENSE-APACHE
@@ -5413,6 +5463,39 @@ DEALINGS IN THE SOFTWARE.
 ----- END LEGAL TEXT -----
 
 ===============================================================================
+LEGAL TEXT SHA-256: b3186a91d30027fb495760062df05ed97853de2d1a00208b5e3e4f8f42f16adf
+Referenced by:
+- sirocco 0.4.3/LICENSE-MIT
+----- BEGIN LEGAL TEXT -----
+MIT License
+
+Copyright 2016 Eric Biggers
+Copyright 2024 Google LLC
+Copyright 2026 sirocco contributors
+(the first two from libdeflate, from which parts of this are derived)
+
+Permission is hereby granted, free of charge, to any person
+obtaining a copy of this software and associated documentation files
+(the "Software"), to deal in the Software without restriction,
+including without limitation the rights to use, copy, modify, merge,
+publish, distribute, sublicense, and/or sell copies of the Software,
+and to permit persons to whom the Software is furnished to do so,
+subject to the following conditions:
+
+The above copyright notice and this permission notice shall be
+included in all copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND,
+EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF
+MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND
+NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS
+BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN
+ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN
+CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+----- END LEGAL TEXT -----
+
+===============================================================================
 LEGAL TEXT SHA-256: b8c6939380a400f53e11923d50fcc4dd2fa1ba8339fd9d04cda38a0251b6c9b0
 Referenced by:
 - zeroize_derive 1.5.0/LICENSE-MIT
@@ -5447,7 +5530,9 @@ DEALINGS IN THE SOFTWARE.
 ===============================================================================
 LEGAL TEXT SHA-256: c6596eb7be8581c18be736c846fb9173b69eccf6ef94c5135893ec56bd92ba08
 Referenced by:
-- crc32fast 1.5.0/LICENSE-APACHE
+- adler32furious 0.1.3/LICENSE-APACHE
+- crc32fast 1.5.6/LICENSE-APACHE
+- sirocco 0.4.3/LICENSE-APACHE
 ----- BEGIN LEGAL TEXT -----
                                  Apache License
                            Version 2.0, January 2004
