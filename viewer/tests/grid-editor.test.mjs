@@ -650,6 +650,22 @@ test("Safari/WebKit and Linux IME Enter immediately after compositionend does no
   // keyCode 229 is also ignored without committing.
   await input.fire("keydown", { key: "Enter", keyCode: 229 });
   assert.equal(calls.commits.length, 1);
+  // Modified Enter (Ctrl/Alt/Meta+Enter) right after compositionend is not swallowed by the IME guard.
+  await input.fire("compositionstart");
+  input.value = "단축";
+  await input.fire("input");
+  await input.fire("compositionend");
+  for (const mod of [{ ctrlKey: true }, { altKey: true }, { metaKey: true }]) {
+    const ev = await input.fire("keydown", { key: "Enter", ...mod });
+    assert.equal(ev.prevented, false, JSON.stringify(mod));
+    assert.equal(grid.hasDraft(), true, JSON.stringify(mod));
+  }
+  // Plain Enter within 50ms is still absorbed because modified Enter did not clear the guard.
+  const stillGuarded = await input.fire("keydown", { key: "Enter" });
+  assert.equal(stillGuarded.prevented, true);
+  assert.equal(grid.hasDraft(), true);
+  assert.equal(calls.commits.length, 1);
+
   // Typing a non-Enter key clears any guard and allows immediate Enter commit.
   await input.fire("compositionstart");
   input.value = "완료";
@@ -661,6 +677,48 @@ test("Safari/WebKit and Linux IME Enter immediately after compositionend does no
   await input.fire("keydown", { key: "Enter" });
   assert.equal(calls.commits.length, 2);
   assert.deepEqual(calls.commits[1][1], { kind: "text", value: "완료a" });
+});
+
+test("transient readCell failure clears readPromise so beginEdit, cancel, and re-select recover", async () => {
+  let fail = true;
+  const env = setup({
+    readCell: async () => {
+      if (fail) throw new Error("Transient worker hiccup");
+      return { value: { kind: "number", value: 42 }, formatted: "42" };
+    },
+  });
+  await flush();
+  // Initial mount read failed on A1.
+  assert.equal(env.calls.reads.length, 1);
+  assert.equal(env.calls.errors.length, 1);
+
+  // Recover: beginEdit() must retry readCell instead of reusing the failed settled promise.
+  fail = false;
+  const started = await env.grid.beginEdit();
+  assert.equal(started, true);
+  assert.equal(env.calls.reads.length, 2);
+  assert.equal(env.input.disabled, false);
+  assert.equal(env.input.value, "42");
+  env.grid.cancel();
+
+  // Failure during beginEdit followed by recovery on cancel() and re-select.
+  fail = true;
+  await env.grid.select(0, 2);
+  assert.equal(env.calls.reads.length, 3);
+  const failedEdit = await env.grid.beginEdit();
+  assert.equal(failedEdit, false);
+  assert.equal(env.calls.reads.length, 4);
+  assert.equal(env.input.disabled, true);
+
+  fail = false;
+  env.grid.cancel();
+  await flush();
+  assert.equal(env.calls.reads.length, 5);
+  assert.equal(env.input.disabled, false);
+  // Now editing C1 succeeds immediately from cached recovered read.
+  assert.equal(await env.grid.beginEdit(), true);
+  assert.equal(env.input.disabled, false);
+  assert.equal(env.input.value, "42");
 });
 
 test("an out-of-order read never replaces the selected cell or typed draft", async () => {
@@ -980,6 +1038,18 @@ test("inline editing escapes ambiguous text cells and preserves Excel error lite
       "'#VALUE!",
       { kind: "text", value: "#VALUE!" },
     ],
+    [
+      { kind: "error", value: "#DATA!" },
+      "#DATA!",
+      "#data!",
+      { kind: "error", value: "#DATA!" },
+    ],
+    [
+      { kind: "text", value: "#DATA!" },
+      "'#DATA!",
+      "'#DATA! ",
+      { kind: "text", value: "#DATA! " },
+    ],
   ]) {
     assert.equal(inlineEditText(cell), expectedEdit);
     assert.deepEqual(inlineCellValue(inlineEditText(cell), cell), cell);
@@ -1003,6 +1073,7 @@ test("inline editing escapes ambiguous text cells and preserves Excel error lite
     "#NUM!",
     "#N/A",
     "#GETTING_DATA",
+    "#DATA!",
     "#SPILL!",
     "#CALC!",
   ]) {

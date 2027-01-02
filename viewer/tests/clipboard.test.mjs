@@ -3,11 +3,13 @@ import assert from "node:assert/strict";
 import {
   parseClipboardRange,
   rangePasteRequest,
+  classifyClipboardPaste,
   isRangePasteCandidate,
   MAX_PASTE_BYTES,
   MAX_EDIT_REQUEST_BYTES,
 } from "../src/clipboard.js";
 import { createRangePasteController } from "../src/range-paste.js";
+import { setup as setupGrid, flush } from "./support/grid-editor.mjs";
 
 test("clipboard TSV keeps quoted separators, blank cells and CRLF rows", () => {
   assert.deepEqual(
@@ -197,10 +199,15 @@ test("range paste controller bypasses single-cell and in-cell multiline pastes a
   );
   let hasDraft = false;
   const errors = [];
+  const edits = [];
   const controller = createRangePasteController({
     grid: {
       hasDraft: () => hasDraft,
       getPasteTarget: () => ({ row: 0, col: 0, sheetIndex: 0 }),
+      beginEdit: async (value) => {
+        edits.push(value);
+        return true;
+      },
       applyRange: async () => true,
     },
     elements,
@@ -219,14 +226,16 @@ test("range paste controller bypasses single-cell and in-cell multiline pastes a
     return event;
   };
 
-  // Excel single-cell "foo\r\n" bypasses modal.
-  assert.equal(paste("foo\r\n").defaultPrevented, false);
+  // Excel single-cell "foo\r\n" intercepts raw paste, skips modal, and decodes into inline edit.
+  assert.equal(paste("foo\r\n").defaultPrevented, true);
   assert.equal(elements["paste-dialog"].open, false);
+  assert.deepEqual(edits, ["foo"]);
 
-  // In-cell multiline paste without tab bypasses modal.
+  // In-cell multiline paste without tab stays native and skips modal.
   hasDraft = true;
   assert.equal(paste("line1\nline2").defaultPrevented, false);
   assert.equal(elements["paste-dialog"].open, false);
+  assert.deepEqual(edits, ["foo"]);
 
   // Multi-cell TSV with 2x100KiB cells: range apply enabled, paste-as-text disabled (>128 KiB single cell).
   hasDraft = false;
@@ -245,4 +254,85 @@ test("range paste controller bypasses single-cell and in-cell multiline pastes a
   assert.match(elements["paste-status"].textContent, /128 KiB/i);
   controller.cancel();
   assert.deepEqual(errors, []);
+});
+
+test("single-cell spreadsheet paste decodes trailing newlines and RFC-4180 quotes cleanly into inline edits", async () => {
+  const makeDialogEl = () => {
+    const listeners = new Map();
+    return {
+      open: false,
+      disabled: false,
+      textContent: "",
+      addEventListener(type, fn) {
+        listeners.set(type, fn);
+      },
+      replaceChildren() {},
+      append() {},
+      showModal() {
+        this.open = true;
+      },
+      close() {
+        this.open = false;
+      },
+      focus() {},
+    };
+  };
+  for (const [raw, expectedInput, expectedCommit] of [
+    ["100\r\n", "100", { kind: "number", value: 100 }],
+    ["hello\r\n", "hello", { kind: "text", value: "hello" }],
+    ["TRUE\r\n", "TRUE", { kind: "boolean", value: true }],
+    ["#N/A\r\n", "#N/A", { kind: "error", value: "#N/A" }],
+    ["\r\n", "", { kind: "blank" }],
+    [
+      '"line1\r\nline2"\r\n',
+      "line1\nline2",
+      { kind: "text", value: "line1\nline2" },
+    ],
+    [
+      '"say ""hi""\r\nnow"\r\n',
+      'say "hi"\nnow',
+      { kind: "text", value: 'say "hi"\nnow' },
+    ],
+  ]) {
+    assert.deepEqual(classifyClipboardPaste(raw, { hasDraft: false }), {
+      kind: "single-cell",
+      value: expectedInput,
+    });
+    const env = setupGrid({
+      readCell: async () => ({
+        value: { kind: "text", value: "initial" },
+        formatted: "initial",
+      }),
+    });
+    await flush();
+    const pasteElements = {
+      "document-surface": env.surface,
+      "paste-dialog": makeDialogEl(),
+      "paste-status": makeDialogEl(),
+      "paste-summary": makeDialogEl(),
+      "paste-preview": makeDialogEl(),
+      "apply-range-paste": makeDialogEl(),
+      "paste-as-text": makeDialogEl(),
+      "cancel-range-paste": makeDialogEl(),
+    };
+    createRangePasteController({
+      grid: env.grid,
+      elements: pasteElements,
+      showError: (error) => env.calls.errors.push(error),
+    });
+
+    const event = await env.surface.fire("paste", {
+      isComposing: false,
+      clipboardData: { getData: () => raw },
+    });
+    assert.equal(event.prevented, true, raw);
+    assert.equal(pasteElements["paste-dialog"].open, false, raw);
+    assert.equal(env.grid.hasDraft(), true, raw);
+    assert.equal(env.input.value, expectedInput, raw);
+
+    await env.input.fire("keydown", { key: "Enter" });
+    assert.equal(env.calls.commits.length, 1, raw);
+    assert.deepEqual(env.calls.commits[0][1], expectedCommit, raw);
+    assert.deepEqual(env.calls.errors, [], raw);
+  }
 });

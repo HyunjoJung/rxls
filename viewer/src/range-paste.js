@@ -1,6 +1,6 @@
 import {
   MAX_PASTE_BYTES,
-  isRangePasteCandidate,
+  classifyClipboardPaste,
   rangePasteRequest,
 } from "./clipboard.js";
 import { describeError } from "./core.js";
@@ -65,9 +65,15 @@ export function createRangePasteController({ grid, elements, showError, onChange
     const target = grid.getPasteTarget();
     if (!target || event.isComposing) return;
     const text = event.clipboardData?.getData("text/plain");
-    if (!isRangePasteCandidate(text, { hasDraft: Boolean(grid.hasDraft?.()) }))
-      return;
+    const paste = classifyClipboardPaste(text, {
+      hasDraft: Boolean(grid.hasDraft?.()),
+    });
+    if (paste.kind === "native") return;
     event.preventDefault();
+    if (paste.kind === "single-cell") {
+      if (typeof grid.beginEdit === "function") void grid.beginEdit(paste.value);
+      return;
+    }
     if (
       text.length > MAX_PASTE_BYTES ||
       new TextEncoder().encode(text).length > MAX_PASTE_BYTES

@@ -13,6 +13,7 @@ const EXCEL_ERROR_LITERALS = new Set([
   "#NUM!",
   "#N/A",
   "#GETTING_DATA",
+  "#DATA!",
   "#SPILL!",
   "#CALC!",
 ]);
@@ -456,6 +457,7 @@ export function createGridEditor({
       if (!same) {
         selected = null;
         loaded = null;
+        readPromise = null;
         request += 1;
       }
       selected = cells[cellIndices.get(selected?.key)] ?? null;
@@ -674,6 +676,7 @@ export function createGridEditor({
     }
     selected = next;
     loaded = null;
+    readPromise = null;
     input.value = "";
     update();
     if (focus) {
@@ -711,7 +714,9 @@ export function createGridEditor({
       key: selected.key,
       openGeneration: state.openGeneration,
     };
-    const promise = (async () => {
+    let settled = false;
+    let promise;
+    promise = (async () => {
       try {
         const result = await target.client.readCell(
           target.documentId,
@@ -755,9 +760,12 @@ export function createGridEditor({
           return { error };
         }
         return null;
+      } finally {
+        settled = true;
+        if (readPromise === promise) readPromise = null;
       }
     })();
-    readPromise = promise;
+    if (!settled) readPromise = promise;
     return promise;
   }
 
@@ -868,6 +876,7 @@ export function createGridEditor({
       draft = null;
       input.value = "";
       loaded = null;
+      readPromise = null;
       notifyDraft({ refresh: false });
       announce("Pasted range updated. Undo restores the entire range.");
       return true;
@@ -941,6 +950,7 @@ export function createGridEditor({
       draft = null;
       input.value = "";
       loaded = null;
+      readPromise = null;
       notifyDraft({ refresh: false });
       announce(`${selected?.reference ?? "Cell"} updated.`);
       return true;
@@ -1136,6 +1146,9 @@ export function createGridEditor({
     if (composing || event.isComposing || event.keyCode === 229) return;
     if (
       event.key === "Enter" &&
+      !event.altKey &&
+      !event.ctrlKey &&
+      !event.metaKey &&
       now() - lastCompositionEndAt <= COMPOSITION_END_ENTER_GUARD_MS
     ) {
       // Safari/WebKit and some Linux IBus/Fcitx engines emit keydown("Enter") right after

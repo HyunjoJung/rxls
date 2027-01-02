@@ -24,17 +24,28 @@ function checkCellSize(cell, row, col) {
     );
 }
 
-/** Return true only when clipboard text represents a multi-cell or malformed range paste. */
-export function isRangePasteCandidate(text, { hasDraft = false } = {}) {
-  if (typeof text !== "string" || !/[\t\r\n]/.test(text)) return false;
-  if (hasDraft && !text.includes("\t")) return false;
-  if (text.length > MAX_PASTE_BYTES) return true;
+/** Classify clipboard text as native paste, decoded single-cell paste, or multi-cell range modal. */
+export function classifyClipboardPaste(text, { hasDraft = false } = {}) {
+  if (typeof text !== "string" || !/[\t\r\n]/.test(text))
+    return { kind: "native" };
+  if (hasDraft && !text.includes("\t")) return { kind: "native" };
+  if (text.length > MAX_PASTE_BYTES) return { kind: "range" };
   try {
     const rows = parseClipboardRange(text);
-    return rows.length > 1 || rows[0].length > 1;
+    if (rows.length === 1 && rows[0].length === 1) {
+      return hasDraft
+        ? { kind: "native" }
+        : { kind: "single-cell", value: rows[0][0] };
+    }
+    return { kind: "range" };
   } catch {
-    return true;
+    return { kind: "range" };
   }
+}
+
+/** Return true only when clipboard text represents a multi-cell or malformed range paste. */
+export function isRangePasteCandidate(text, options = {}) {
+  return classifyClipboardPaste(text, options).kind === "range";
 }
 
 /** Decode spreadsheet TSV without interpreting HTML or requesting clipboard access. */
