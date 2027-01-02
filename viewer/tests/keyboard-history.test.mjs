@@ -107,3 +107,30 @@ test("Y redo still works at empty undo history and guards retain native text beh
     }
   }
 });
+
+test("read-only host and read-only format ignore save, edit-dialog, and history shortcuts", async () => {
+  for (const mode of ["vscode", "format"]) {
+    for (const modifier of ["ctrlKey", "metaKey"]) {
+      for (const [key, shiftKey] of [
+        ["s", false],
+        ["e", false],
+        ["z", false],
+        ["z", true],
+        ["y", false],
+      ]) {
+        const env = await fixture(true, true);
+        let saves = 0;
+        let dialogs = 0;
+        env.sandbox.saveWorkbookCopy = () => { saves += 1; };
+        env.sandbox.openCellEditor = () => { dialogs += 1; };
+        if (mode === "vscode") env.sandbox.vscodeHost = {};
+        if (mode === "format") env.state.editState.capability = "read-only";
+        const event = await dispatch(env, { key, shiftKey, [modifier]: true });
+        assert.deepEqual(env.calls, [], `${mode}/${modifier}/${key}`);
+        assert.equal(saves, 0, `${mode}/${modifier}/${key}`);
+        assert.equal(dialogs, 0, `${mode}/${modifier}/${key}`);
+        assert.equal(event.prevented, false, `${mode}/${modifier}/${key}`);
+      }
+    }
+  }
+});

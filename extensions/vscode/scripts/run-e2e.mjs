@@ -1,5 +1,6 @@
 import { copyFile, mkdir, open, readFile, readdir, rm, writeFile } from "node:fs/promises";
 import { spawn } from "node:child_process";
+import net from "node:net";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -134,6 +135,7 @@ for (const mode of modes) {
     )}\n`,
     "utf8"
   );
+  const cdpPort = await freeLoopbackPort();
   const launchArgs = [
     launchWorkspace,
     "--no-sandbox",
@@ -142,6 +144,7 @@ for (const mode of modes) {
     "--skip-release-notes",
     "--skip-welcome",
     "--no-cached-data",
+    `--remote-debugging-port=${cdpPort}`,
     `--extensionDevelopmentPath=${testHarness}`,
     `--extensionTestsPath=${path.join(extensionRoot, "dist", "test", "e2e", "index.js")}`,
     "--user-data-dir",
@@ -160,6 +163,7 @@ for (const mode of modes) {
   }
   const representativeOnly = mode === "virtual" || mode === "installed";
   await runVSCode(executable, launchArgs, {
+    RXLS_E2E_CDP_PORT: String(cdpPort),
     RXLS_E2E_FIXTURES: JSON.stringify({ ...fixtures, invalidFile, oversizedFile, longExportFile: longExport.fileName }),
     RXLS_E2E_FORMATS: JSON.stringify(
       representativeOnly ? ["xlsx"] : ["xls", "xlsx", "xlsm", "xlsb", "ods"]
@@ -206,6 +210,19 @@ async function verifyInstalledExtension(extensions, manifest) {
     throw new Error("clean VSIX install produced the wrong extension identity");
   }
   return installedRoot;
+}
+
+function freeLoopbackPort() {
+  return new Promise((resolve, reject) => {
+    const server = net.createServer();
+    server.unref();
+    server.once("error", reject);
+    server.listen(0, "127.0.0.1", () => {
+      const address = server.address();
+      const port = typeof address === "object" && address ? address.port : 0;
+      server.close((error) => (error ? reject(error) : resolve(port)));
+    });
+  });
 }
 
 function runVSCode(executable, args, testEnvironment) {

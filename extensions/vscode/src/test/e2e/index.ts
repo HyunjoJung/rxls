@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
 import * as path from "node:path";
 import * as vscode from "vscode";
 
@@ -8,6 +9,7 @@ import {
   TEST_CRASH_COMMAND,
   VIEW_TYPE
 } from "../../provider";
+import { exerciseWebviewCellInspection } from "./webview-cdp";
 
 const EXTENSION_ID = "HyunjoJung.rxls-spreadsheet-preview";
 const VIRTUAL_SCHEME = "rxls-e2e-memory";
@@ -21,6 +23,7 @@ export async function run(): Promise<void> {
   const failureBoundaries = process.env.RXLS_E2E_FAILURE_BOUNDARIES === "true";
   const expectedVirtual = process.env.RXLS_E2E_VIRTUAL === "true";
   const expectedPackaged = process.env.RXLS_EXPECT_PACKAGED === "true";
+  const cdpPort = Number(process.env.RXLS_E2E_CDP_PORT || 0);
   const disposables: vscode.Disposable[] = [];
   const workspace = vscode.workspace.workspaceFolders?.[0];
   assert.ok(workspace, "E2E workspace is missing");
@@ -76,6 +79,9 @@ export async function run(): Promise<void> {
       assertVirtualWorkspace();
       assert.equal(uri.scheme, VIRTUAL_SCHEME, "preview URI must use the virtual provider");
     }
+    const bytesBefore =
+      format === "xlsx" ? Uint8Array.from(await vscode.workspace.fs.readFile(uri)) : null;
+    const sha256Before = bytesBefore ? sha256Hex(bytesBefore) : null;
     const loadedPromise = waitForPreview(api, uri, 0);
     await vscode.commands.executeCommand("vscode.openWith", uri, VIEW_TYPE);
     const loaded = await loadedPromise;
@@ -86,6 +92,17 @@ export async function run(): Promise<void> {
     assert.ok(Number(loaded.preview?.sheetCount) > 0, `${format} has no rendered sheets`);
 
     if (format === "xlsx" && expectedTrust) {
+      assert.ok(Number.isInteger(cdpPort) && cdpPort > 0, "RXLS_E2E_CDP_PORT is required for webview inspection E2E");
+      await exerciseWebviewCellInspection(cdpPort);
+
+      const bytesAfterInspect = Uint8Array.from(await vscode.workspace.fs.readFile(uri));
+      assert.equal(
+        sha256Hex(bytesAfterInspect),
+        sha256Before,
+        "opening and inspecting XLSX must leave source bytes unchanged"
+      );
+      assert.deepEqual(bytesAfterInspect, bytesBefore);
+
       const svg = await api.requestExport(uri, "svg");
       assert.equal(svg.kind, "svg");
       assert.match(new TextDecoder().decode(svg.bytes.subarray(0, 512)), /<svg/i);
@@ -105,6 +122,15 @@ export async function run(): Promise<void> {
 
     await vscode.commands.executeCommand("workbench.action.closeActiveEditor");
     await delay(100);
+    if (format === "xlsx" && bytesBefore && sha256Before) {
+      const bytesAfterClose = Uint8Array.from(await vscode.workspace.fs.readFile(uri));
+      assert.equal(
+        sha256Hex(bytesAfterClose),
+        sha256Before,
+        "XLSX bytes must remain unchanged after closing the preview"
+      );
+      assert.deepEqual(bytesAfterClose, bytesBefore);
+    }
   }
 
   if (formats.includes("xlsx") && expectedTrust) {
@@ -414,6 +440,10 @@ class MemoryFileSystemProvider implements vscode.FileSystemProvider, vscode.Disp
       { type: vscode.FileChangeType.Created, uri: newUri }
     ]);
   }
+}
+
+function sha256Hex(bytes: Uint8Array): string {
+  return createHash("sha256").update(bytes).digest("hex");
 }
 
 function delay(milliseconds: number): Promise<void> {

@@ -917,6 +917,34 @@ function readyForViewChange() {
   return true;
 }
 
+function plainSvgFallbackError(error) {
+  return (
+    (error?.code === "limit_exceeded" &&
+      ["outputBytes", "maxCells"].includes(error.resource)) ||
+    ["wasm_api_mismatch", "unknown_operation", "serialization_failed"].includes(
+      error?.code,
+    )
+  );
+}
+
+async function renderSheetWithInteraction(client, documentId, sheetIndex, isCurrent) {
+  if (typeof client.renderSheetInteractive !== "function") {
+    return client.renderSheet(documentId, sheetIndex);
+  }
+  try {
+    return await client.renderSheetInteractive(documentId, sheetIndex);
+  } catch (error) {
+    if (!isCurrent()) throw error;
+    if (
+      !plainSvgFallbackError(error) ||
+      typeof client.renderSheet !== "function"
+    ) {
+      throw error;
+    }
+    return client.renderSheet(documentId, sheetIndex);
+  }
+}
+
 async function renderCurrent({ fit }) {
   if (!state.client || !state.workbook) return { status: "empty" };
   resetViewport();
@@ -945,10 +973,12 @@ async function renderCurrent({ fit }) {
       rendered = await client.renderPage(documentId, sheetIndex, state.pageIndex);
     } else {
       try {
-        rendered = !vscodeHost && state.editState?.capability === "read-write" &&
-          typeof client.renderSheetInteractive === "function"
-          ? await client.renderSheetInteractive(documentId, sheetIndex)
-          : await client.renderSheet(documentId, sheetIndex);
+        rendered = await renderSheetWithInteraction(
+          client,
+          documentId,
+          sheetIndex,
+          isCurrent,
+        );
       } catch (error) {
         if (!isCurrent()) return { status: "stale" };
         if (!viewportFallbackError(error) ||
@@ -1556,7 +1586,7 @@ function onKeyDown(event) {
     chooseFile();
     return;
   }
-  if (key === "s" && state.editState?.capability === "read-write") {
+  if (key === "s" && !vscodeHost && state.editState?.capability === "read-write") {
     event.preventDefault();
     void saveWorkbookCopy();
     return;
@@ -1564,6 +1594,7 @@ function onKeyDown(event) {
   if (
     !editingText &&
     key === "e" &&
+    !vscodeHost &&
     state.displayKind !== "tiled" &&
     state.editState?.capability === "read-write"
   ) {
@@ -1574,14 +1605,23 @@ function onKeyDown(event) {
   if (
     !editingText &&
     key === "z" &&
+    !vscodeHost &&
     state.displayKind !== "tiled" &&
+    state.editState?.capability === "read-write" &&
     (event.shiftKey ? state.editState?.canRedo : state.editState?.canUndo)
   ) {
     event.preventDefault();
     void applyHistoryEdit(event.shiftKey ? "redo" : "undo");
     return;
   }
-  if (!editingText && state.displayKind !== "tiled" && key === "y" && state.editState?.canRedo) {
+  if (
+    !editingText &&
+    !vscodeHost &&
+    state.displayKind !== "tiled" &&
+    state.editState?.capability === "read-write" &&
+    key === "y" &&
+    state.editState?.canRedo
+  ) {
     event.preventDefault();
     void applyHistoryEdit("redo");
     return;

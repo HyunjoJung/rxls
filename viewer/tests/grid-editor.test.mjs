@@ -715,3 +715,127 @@ test("clicking another cell while drafting does not save or discard that draft",
   assert.equal(input.value, "do not lose");
   assert.deepEqual(calls.commits, []);
 });
+
+test("read-only host and format select cells via pointer, merged interior, and arrows without editing", async () => {
+  for (const mode of ["host", "format"]) {
+    const env = setup({
+      readOnly: mode === "host",
+      readCell: async (_id, _sheet, row, col) =>
+        row === 2 && col === 2
+          ? {
+              value: {
+                kind: "formula",
+                formula: "SUM(A1:A2)",
+                cached: { kind: "number", value: 30 },
+              },
+              formatted: "30",
+            }
+          : { value: { kind: "text", value: `${row}:${col}` }, formatted: `${row}:${col}` },
+    });
+    if (mode === "format") {
+      env.state.editState.capability = "read-only";
+      env.grid.update();
+    }
+    await flush();
+    const doc = { activeElement: null, body: element() };
+    env.surface.ownerDocument = doc;
+    env.input.ownerDocument = doc;
+
+    assert.equal(env.layer.hidden, false, mode);
+    assert.equal(env.layer.classList.contains("is-readonly"), true, mode);
+    assert.equal(env.outline.hidden, false, mode);
+    assert.equal(env.outline.dataset.reference, "A1", mode);
+    assert.equal(env.input.hidden, true, mode);
+    assert.equal(env.input.disabled, true, mode);
+    assert.equal(env.surface.classList.contains("grid-active"), true, mode);
+
+    // Click C1 (x=100..150 -> clientX=300..400, y=0..20 -> clientY=50..90).
+    await env.surface.fire("pointerdown", { clientX: 320, clientY: 60, button: 0 });
+    assert.equal(env.outline.dataset.reference, "C1", mode);
+    assert.equal(doc.activeElement, env.surface, mode);
+    assert.equal(env.grid.hasDraft(), false, mode);
+    assert.equal(env.input.hidden, true, mode);
+    assert.equal(env.calls.selections.at(-1)?.reference, "C1", mode);
+
+    // Click interior of merged A1:B1 (x=75 -> clientX=250, y=10 -> clientY=70) selects anchor A1.
+    await env.surface.fire("pointerdown", { clientX: 250, clientY: 70, button: 0 });
+    assert.equal(env.outline.dataset.reference, "A1", mode);
+    assert.equal(env.calls.selections.at(-1)?.reference, "A1", mode);
+
+    // Arrow keys navigate while surface has focus.
+    const right = await env.surface.fire("keydown", { key: "ArrowRight" });
+    assert.equal(right.prevented, true, mode);
+    assert.equal(env.outline.dataset.reference, "C1", mode);
+    const down = await env.surface.fire("keydown", { key: "ArrowDown" });
+    assert.equal(down.prevented, true, mode);
+    assert.equal(env.outline.dataset.reference, "C3", mode);
+    const left = await env.surface.fire("keydown", { key: "ArrowLeft" });
+    assert.equal(left.prevented, true, mode);
+    assert.equal(env.outline.dataset.reference, "A3", mode);
+    const up = await env.surface.fire("keydown", { key: "ArrowUp" });
+    assert.equal(up.prevented, true, mode);
+    assert.equal(env.outline.dataset.reference, "A1", mode);
+    assert.equal(env.grid.hasDraft(), false, mode);
+    assert.deepEqual(env.calls.commits, [], mode);
+  }
+});
+
+test("read-only grid leaves Tab/Shift+Tab to native focus and blocks edit triggers and paste", async () => {
+  const env = setup({ readOnly: true });
+  await flush();
+  await env.grid.select(0, 2);
+  for (const eventDetails of [
+    { key: "Tab" },
+    { key: "Tab", shiftKey: true },
+    { key: "Enter" },
+    { key: "F2" },
+    { key: "Backspace" },
+    { key: "Delete" },
+    { key: "a" },
+    { key: "=" },
+    { key: "ArrowRight", ctrlKey: true },
+  ]) {
+    const event = await env.surface.fire("keydown", eventDetails);
+    assert.equal(event.prevented, false, JSON.stringify(eventDetails));
+    assert.equal(env.grid.hasDraft(), false, JSON.stringify(eventDetails));
+    assert.equal(env.input.hidden, true, JSON.stringify(eventDetails));
+    assert.equal(env.input.disabled, true, JSON.stringify(eventDetails));
+  }
+  await env.input.fire("compositionstart");
+  await env.input.fire("input");
+  assert.equal(env.grid.hasDraft(), false);
+  assert.equal(env.grid.getPasteTarget(), null);
+  assert.equal(await env.grid.beginEdit("blocked"), false);
+  assert.deepEqual(env.calls.commits, []);
+  assert.deepEqual(env.calls.ranges, []);
+  assert.equal(env.outline.dataset.reference, "C1");
+});
+
+test("focused re-click on the active anchor notifies selection while focus:false does not recurse", async () => {
+  const env = setup({ readOnly: true });
+  await flush();
+  const initialCount = env.calls.selections.length;
+  await env.grid.select(0, 0, { focus: false });
+  assert.equal(env.calls.selections.length, initialCount);
+  await env.surface.fire("pointerdown", { clientX: 250, clientY: 70, button: 0 });
+  assert.equal(env.calls.selections.length, initialCount + 1);
+  assert.equal(env.calls.selections.at(-1)?.reference, "A1");
+});
+
+test("invalidate clears read-only overlay cleanly for plain-SVG fallback", async () => {
+  const env = setup({ readOnly: true });
+  await flush();
+  assert.equal(env.surface.getAttribute("aria-describedby"), "grid-status");
+  env.grid.invalidate();
+  assert.equal(env.layer.hidden, true);
+  assert.equal(env.layer.classList.contains("is-readonly"), false);
+  assert.equal(env.outline.hidden, true);
+  assert.equal(env.input.hidden, true);
+  assert.equal(env.surface.classList.contains("grid-active"), false);
+  assert.equal(env.surface.getAttribute("aria-describedby"), "grid-status");
+  const count = env.calls.selections.length;
+  await env.surface.fire("pointerdown", { clientX: 320, clientY: 60, button: 0 });
+  await env.surface.fire("keydown", { key: "ArrowRight" });
+  assert.equal(env.calls.selections.length, count);
+  assert.deepEqual(env.calls.errors, []);
+});

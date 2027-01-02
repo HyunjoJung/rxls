@@ -540,6 +540,14 @@ button:disabled {
 .grid-layer.is-editing .grid-selection {
   z-index: 1;
 }
+.grid-layer.is-readonly .grid-selection {
+  background: rgb(16 124 65 / 8%);
+}
+.document-surface:focus-visible .grid-layer.is-readonly .grid-selection {
+  box-shadow:
+    0 0 0 1px #fff,
+    0 0 0 3px var(--focus);
+}
 .sheet-strip {
   display: flex;
   align-items: stretch;

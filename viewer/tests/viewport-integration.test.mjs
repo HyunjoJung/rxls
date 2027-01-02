@@ -498,3 +498,101 @@ test("reset clears the exact mounted old tile before a failed subsequent render 
     env.dispose();
   }
 });
+
+test("read-only and VS Code full sheets request bounded hit geometry and fall back to plain SVG when geometry limits fail", async () => {
+  const interaction = {
+    schemaVersion: 1,
+    width: 100,
+    height: 40,
+    cells: [[0, 0, 0, 0, 100, 40]],
+  };
+  for (const host of ["browser-readonly", "vscode"]) {
+    const mounted = [];
+    const env = fixture({ fullError: null });
+    env.state.editState.capability = host === "vscode" ? "read-write" : "read-only";
+    env.sandbox.vscodeHost = host === "vscode" ? {} : null;
+    env.grid.mount = (value) => mounted.push(value);
+    env.state.client.renderSheetInteractive = async () => ({ svg: "<svg/>", interaction });
+    const outcome = await env.sandbox.renderCurrent({ fit: false });
+    assert.equal(outcome.status, "ready", host);
+    assert.deepEqual(mounted, [interaction], host);
+    assert.deepEqual(env.calls.errors, [], host);
+    env.dispose();
+  }
+
+  for (const error of [
+    Object.assign(new Error("interactive output exceeded"), {
+      code: "limit_exceeded",
+      resource: "outputBytes",
+      limit: 100,
+      actual: 120,
+    }),
+    Object.assign(new Error("missing interactive export"), {
+      code: "wasm_api_mismatch",
+    }),
+    Object.assign(new Error("unknown op"), {
+      code: "unknown_operation",
+    }),
+  ]) {
+    let invalidated = 0;
+    let plainCalls = 0;
+    const env = fixture({ fullError: error });
+    env.state.editState.capability = "read-only";
+    env.grid.invalidate = () => { invalidated += 1; };
+    env.state.client.renderSheet = async () => {
+      plainCalls += 1;
+      return { svg: "<svg>plain</svg>" };
+    };
+    const outcome = await env.sandbox.renderCurrent({ fit: false });
+    assert.equal(outcome.status, "ready", error.code);
+    assert.equal(plainCalls, 1, error.code);
+    assert.equal(env.state.svgText, "<svg>plain</svg>", error.code);
+    assert.equal(env.state.displayKind, "full", error.code);
+    assert.equal(env.calls.prepare, 0, error.code);
+    assert.ok(invalidated >= 1, error.code);
+    assert.deepEqual(env.calls.errors, [], error.code);
+    env.dispose();
+  }
+
+  // If plain SVG fallback also hits an output limit, tiled viewport fallback still runs.
+  const outputLimit = Object.assign(new Error("svg output too large"), {
+    code: "limit_exceeded",
+    resource: "outputBytes",
+    limit: 100,
+    actual: 200,
+  });
+  const env = fixture({ fullError: outputLimit });
+  let plainCalls = 0;
+  env.state.client.renderSheet = async () => {
+    plainCalls += 1;
+    throw outputLimit;
+  };
+  const opening = env.sandbox.renderCurrent({ fit: true });
+  await env.runFrames();
+  assert.equal((await opening).status, "ready");
+  assert.equal(plainCalls, 1);
+  assert.equal(env.calls.prepare, 1);
+  assert.equal(env.state.displayKind, "tiled");
+  env.dispose();
+
+  // Raw SVG output_bytes failure skips redundant plain-SVG retry and goes straight to tiled view.
+  const rawSvgLimit = Object.assign(new Error("raw svg too large"), {
+    code: "limit_exceeded",
+    resource: "output_bytes",
+    limit: 100,
+    actual: 200,
+  });
+  const direct = fixture({ fullError: rawSvgLimit });
+  let redundantPlainCalls = 0;
+  direct.state.client.renderSheet = async () => {
+    redundantPlainCalls += 1;
+    return { svg: "<svg/>" };
+  };
+  const directOpening = direct.sandbox.renderCurrent({ fit: true });
+  await direct.runFrames();
+  assert.equal((await directOpening).status, "ready");
+  assert.equal(redundantPlainCalls, 0);
+  assert.equal(direct.calls.prepare, 1);
+  assert.equal(direct.state.displayKind, "tiled");
+  direct.dispose();
+});
