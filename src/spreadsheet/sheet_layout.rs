@@ -750,7 +750,7 @@ fn absolute_a1(row: u32, col: u16) -> String {
     format!("${}${}", &cell[..split], &cell[split..])
 }
 
-fn workbook_child_rank(name: &[u8]) -> u8 {
+pub(super) fn workbook_child_rank(name: &[u8]) -> u8 {
     match local(name) {
         b"fileVersion" => 0,
         b"fileSharing" => 1,

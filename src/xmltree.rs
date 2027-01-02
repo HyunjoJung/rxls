@@ -533,6 +533,9 @@ impl XmlTree {
                         "simulated commit-time allocation failure (test seam)",
                     ));
                 }
+                if self.nodes.len() >= node_budget() {
+                    return Err(Error::Xml("edit would exceed the node budget"));
+                }
                 self.nodes
                     .try_reserve(1)
                     .map_err(|_| Error::Xml("xml: out of memory growing node arena"))?;
@@ -1828,5 +1831,25 @@ mod tests {
             xml,
             "prolog/epilog Raw text must round-trip verbatim, invalid UTF-8 included"
         );
+    }
+
+    #[test]
+    fn set_element_text_respects_node_budget_before_clearing_children() {
+        let mut tree = XmlTree::parse(b"<a><child/></a>").unwrap();
+        let root = tree.root_element().unwrap();
+        let before = tree.serialize();
+        let before_count = tree.node_count();
+        set_test_node_budget(before_count);
+        let rejected = tree.set_element_text(root, "new");
+        reset_test_node_budget();
+        assert!(rejected.is_err());
+        assert_eq!(tree.serialize(), before);
+        assert_eq!(tree.node_count(), before_count);
+
+        set_test_node_budget(before_count + 1);
+        let accepted = tree.set_element_text(root, "new");
+        reset_test_node_budget();
+        assert!(accepted.is_ok());
+        assert_eq!(tree.serialize(), b"<a>new</a>");
     }
 }

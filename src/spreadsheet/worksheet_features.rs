@@ -87,17 +87,13 @@ impl Spreadsheet {
             }
             None => {
                 let path = next_comment_part_name(package)?;
-                let comment = Comment {
-                    row,
-                    col,
-                    text: text.to_string(),
-                    author: author.map(str::to_string),
-                };
                 package.set_part(
                     &path,
-                    crate::write::editable_comments_xml(&[comment]).into_bytes(),
+                    crate::write::editable_comments_xml(&[]).into_bytes(),
                     Some(CT_COMMENTS),
                 );
+                let tree = package.part_tree_mut(&path)?;
+                sml_set_comment(tree, row, col, text, author)?;
                 let target = Package::rel_target(&worksheet_path, &path);
                 package.add_relationship(&worksheet_path, REL_COMMENTS, &target, false)?;
             }
@@ -783,9 +779,11 @@ fn sml_set_comment(
     if existing.len() > 1 {
         return Err(Error::Zip("duplicate comments at one cell are unsupported"));
     }
+    // ECMA-376 Part 1 §18.7.6 (CT_Comment) / §18.4.8 (CT_Rst): comment `<t>`
+    // is `ST_Xstring`, so escape literal `_xHHHH_` sequences with `xstring`.
     let text_fragment = format!(
         r#"<text><t xml:space="preserve">{}</t></text>"#,
-        esc_text(text)
+        crate::xstring::escape_xml(text)
     );
     if let Some(comment) = existing.first().copied() {
         tree.set_attr(comment, b"authorId", author_id.to_string().as_bytes())?;

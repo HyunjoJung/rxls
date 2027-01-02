@@ -1,6 +1,5 @@
 //! Retained-package serialization and atomic filesystem persistence.
 
-use std::ffi::OsString;
 use std::fs::{self, File, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -36,7 +35,7 @@ impl Spreadsheet {
 }
 
 fn atomic_write_sibling(path: &Path, bytes: &[u8]) -> Result<()> {
-    let file_name = path
+    let _file_name = path
         .file_name()
         .ok_or(Error::Zip("atomic save destination has no file name"))?;
     let parent = path
@@ -46,9 +45,9 @@ fn atomic_write_sibling(path: &Path, bytes: &[u8]) -> Result<()> {
     let mut opened: Option<(PathBuf, File)> = None;
     for _ in 0..128 {
         let ordinal = SAVE_TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
-        let mut temp_name = OsString::from(".");
-        temp_name.push(file_name);
-        temp_name.push(format!(".rxls-tmp-{}-{ordinal}", std::process::id()));
+        // Keep the sibling temporary filename short and fixed-length so long
+        // destination names near `NAME_MAX` (255 bytes) never fail creation.
+        let temp_name = format!(".rxls-tmp-{}-{ordinal}.tmp", std::process::id());
         let temp_path = parent.join(temp_name);
         match OpenOptions::new()
             .write(true)

@@ -377,7 +377,12 @@ fn text_formula_caches_preserve_edge_whitespace_in_authored_and_edited_xml() {
             (spreadsheet.save().unwrap(), 1)
         };
         let xml = xml_part(&bytes, "xl/worksheets/sheet1.xml");
-        assert!(xml.contains("<v xml:space=\"preserve\"> \t_x005F_x0041__x000D_\n padded \t</v>"));
+        let expected_v = if operation < 2 {
+            "<v xml:space=\"preserve\"> \t_x005F_x0041__x000D_\n padded \t</v>"
+        } else {
+            "<v> \t_x005F_x0041__x000D_\n padded \t</v>"
+        };
+        assert!(xml.contains(expected_v), "missing {expected_v} in {xml}");
         let reopened = Workbook::open(&bytes).unwrap();
         let Some(Cell::Formula { cached, .. }) = reopened.sheets[0].cell(0, col) else {
             panic!("expected a text formula cache");

@@ -278,8 +278,8 @@ fn validate_global_defined_name_target(tree: &XmlTree, name: &str) -> Result<()>
 /// Insert-or-replace-by-name a workbook-global defined name: if a global
 /// `<definedName name="X">` already exists, only its text is replaced
 /// (preserving any other attribute it carries); otherwise a new element is
-/// appended to `<definedNames>` (creating that element, as the workbook's
-/// last child, if it doesn't exist yet either).
+/// appended to `<definedNames>` (creating that element at its ECMA-376
+/// Part 1 §18.2.28 `CT_Workbook` slot before `<calcPr>` if it doesn't exist yet).
 fn sml_set_global_defined_name(tree: &mut XmlTree, name: &str, refers_to: &str) -> Result<()> {
     let workbook = tree.root_element().ok_or(Error::MissingWorkbook)?;
     if let Some(existing) = sml_defined_name_node(tree, workbook, name) {
@@ -295,7 +295,17 @@ fn sml_set_global_defined_name(tree: &mut XmlTree, name: &str, refers_to: &str) 
         tree.insert_fragment_at(defined_names, idx, frag.as_bytes())?;
         return Ok(());
     }
-    let idx = tree.children_of(workbook).len();
+    // ECMA-376 Part 1 §18.2.28 (CT_Workbook): <definedNames> (rank 8) must
+    // appear after <sheets>/<functionGroups>/<externalReferences> and before
+    // <calcPr> (rank 9) and later children.
+    let idx = tree
+        .children_of(workbook)
+        .iter()
+        .position(|&node| {
+            tree.element_name(node)
+                .is_some_and(|name| super::sheet_layout::workbook_child_rank(name) > 8)
+        })
+        .unwrap_or_else(|| tree.children_of(workbook).len());
     let wrapped = format!("<definedNames>{frag}</definedNames>");
     tree.insert_fragment_at(workbook, idx, wrapped.as_bytes())?;
     Ok(())

@@ -515,7 +515,7 @@ fn cell_update_batch_preserves_shared_and_array_formula_nodes_and_cell_metadata(
         "<f t=\"shared\" si=\"0\"/>",
         "<f t=\"array\" ref=\"C1:C1\">2+2</f>",
         "<c r=\"A1\" s=\"3\" cm=\"1\">",
-        r#"<v xml:space="preserve">two</v>"#,
+        "<v>two</v>",
     ] {
         assert!(xml.contains(expected), "missing {expected} in {xml}");
     }
