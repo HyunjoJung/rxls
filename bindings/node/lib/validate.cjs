@@ -486,6 +486,26 @@ function normalizeCellScalar(value, { allowNull = false, location = "cell" } = {
   );
 }
 
+function assertValidDate(value, field, location = "cell") {
+  if (!types.isDate(value)) {
+    throw new RxlsError(`${field} must be a Date instance`, {
+      kind: "invalid_argument",
+      location,
+    });
+  }
+  if (Number.isNaN(value.getTime())) {
+    throw new RxlsError(`${field} must be a valid Date (received Invalid Date)`, {
+      kind: "invalid_argument",
+      location,
+    });
+  }
+  return value;
+}
+
+function isDateValue(value) {
+  return types.isDate(value);
+}
+
 function normalizeDocPropertiesPatch(patch, location = "edit") {
   if (!isPlainObject(patch)) {
     throw new RxlsError(
@@ -533,5 +553,7 @@ module.exports = {
   normalizeColor,
   normalizeFormatOptions,
   normalizeCellScalar,
+  assertValidDate,
+  isDateValue,
   normalizeDocPropertiesPatch,
 };

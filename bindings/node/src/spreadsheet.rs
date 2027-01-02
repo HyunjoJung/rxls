@@ -9,7 +9,48 @@ use napi_derive::napi;
 use crate::error::{
     normalized_path, paths_refer_to_same_file, read_only_reason_code, ErrorDetails,
 };
-use crate::workbook::{js_input_to_cell, parse_col, JsCellInput, JsDocProperties, WorkbookHandle};
+use crate::export::parse_a1_range;
+use crate::format::parse_raw_color;
+use crate::workbook::{
+    js_input_to_cell, parse_col, parse_js_color, JsCellInput, JsDocProperties, WorkbookHandle,
+};
+
+const MAX_XLSX_ROW: u32 = 1_048_575;
+const MAX_XLSX_COL: u16 = 16_383;
+
+fn parse_range_input(
+    a1: Option<&str>,
+    coords: Option<&[u32]>,
+) -> std::result::Result<(u32, u16, u32, u16), ErrorDetails> {
+    match (a1, coords) {
+        (Some(raw), None) => parse_a1_range(raw).ok_or_else(|| {
+            ErrorDetails::invalid_argument(format!("invalid A1 range {raw:?}"), "edit")
+        }),
+        (None, Some(v)) if v.len() == 4 => {
+            let r0 = v[0];
+            let c0 = parse_col(v[1], "edit")?;
+            let r1 = v[2];
+            let c1 = parse_col(v[3], "edit")?;
+            if r0 > MAX_XLSX_ROW || r1 > MAX_XLSX_ROW || c0 > MAX_XLSX_COL || c1 > MAX_XLSX_COL {
+                return Err(ErrorDetails::invalid_argument(
+                    "range coordinates exceed Excel grid bounds",
+                    "edit",
+                ));
+            }
+            if r0 > r1 || c0 > c1 {
+                return Err(ErrorDetails::invalid_argument(
+                    "range start must not exceed range end",
+                    "edit",
+                ));
+            }
+            Ok((r0, c0, r1, c1))
+        }
+        _ => Err(ErrorDetails::invalid_argument(
+            "range must be an A1 range string or [firstRow, firstCol, lastRow, lastCol] tuple",
+            "edit",
+        )),
+    }
+}
 
 /// Formula cached-value update record passed from JS.
 #[allow(unsafe_code)]
@@ -262,6 +303,17 @@ impl Task for SpreadsheetSaveToTask {
     fn resolve(&mut self, _env: Env, _output: Self::Output) -> Result<Self::JsValue> {
         Ok(())
     }
+}
+
+/// True when the underlying workbook uses the 1904 date epoch.
+#[allow(unsafe_code)]
+#[napi]
+pub fn spreadsheet_date1904(handle: &External<SpreadsheetHandle>) -> Result<bool> {
+    let guard = handle
+        .inner
+        .lock()
+        .map_err(|_| ErrorDetails::internal_lock().into_napi_err())?;
+    Ok(guard.spreadsheet.workbook().date1904)
 }
 
 /// Detected source format (`"xls"`, `"xlsx"`, `"xlsm"`, `"xlsb"`, or `"ods"`).
@@ -783,6 +835,183 @@ pub fn spreadsheet_set_defined_name(
     handle.run_edit(tx_id, move |sp| {
         sp.set_defined_name(&name, &refers_to)
             .map_err(|e| ErrorDetails::from_rxls_error(&e))
+    })
+}
+
+/// Create or replace a legacy cell comment (Excel note) atomically.
+#[allow(unsafe_code, clippy::too_many_arguments)]
+#[napi]
+pub fn spreadsheet_set_comment(
+    handle: &External<SpreadsheetHandle>,
+    sheet_name: String,
+    row: u32,
+    col: u32,
+    text: String,
+    author: Option<String>,
+    tx_id: Option<f64>,
+) -> Result<()> {
+    let col = parse_col(col, "edit").map_err(ErrorDetails::into_napi_err)?;
+    handle.run_edit(tx_id, move |sp| {
+        sp.set_comment(&sheet_name, row, col, &text, author.as_deref())
+            .map_err(|e| {
+                ErrorDetails::from_rxls_error(&e)
+                    .with_sheet(sheet_name)
+                    .with_coord(row, col)
+            })
+    })
+}
+
+/// Delete a legacy cell comment (Excel note) atomically.
+#[allow(unsafe_code)]
+#[napi]
+pub fn spreadsheet_delete_comment(
+    handle: &External<SpreadsheetHandle>,
+    sheet_name: String,
+    row: u32,
+    col: u32,
+    tx_id: Option<f64>,
+) -> Result<()> {
+    let col = parse_col(col, "edit").map_err(ErrorDetails::into_napi_err)?;
+    handle.run_edit(tx_id, move |sp| {
+        sp.delete_comment(&sheet_name, row, col).map_err(|e| {
+            ErrorDetails::from_rxls_error(&e)
+                .with_sheet(sheet_name)
+                .with_coord(row, col)
+        })
+    })
+}
+
+/// Create or replace an external hyperlink on a cell atomically.
+#[allow(unsafe_code, clippy::too_many_arguments)]
+#[napi]
+pub fn spreadsheet_set_external_hyperlink(
+    handle: &External<SpreadsheetHandle>,
+    sheet_name: String,
+    row: u32,
+    col: u32,
+    target: String,
+    tx_id: Option<f64>,
+) -> Result<()> {
+    let col = parse_col(col, "edit").map_err(ErrorDetails::into_napi_err)?;
+    handle.run_edit(tx_id, move |sp| {
+        sp.set_external_hyperlink(&sheet_name, row, col, &target)
+            .map_err(|e| {
+                ErrorDetails::from_rxls_error(&e)
+                    .with_sheet(sheet_name)
+                    .with_coord(row, col)
+            })
+    })
+}
+
+/// Create or replace an internal workbook hyperlink on a cell atomically.
+#[allow(unsafe_code, clippy::too_many_arguments)]
+#[napi]
+pub fn spreadsheet_set_internal_hyperlink(
+    handle: &External<SpreadsheetHandle>,
+    sheet_name: String,
+    row: u32,
+    col: u32,
+    location: String,
+    tx_id: Option<f64>,
+) -> Result<()> {
+    let col = parse_col(col, "edit").map_err(ErrorDetails::into_napi_err)?;
+    handle.run_edit(tx_id, move |sp| {
+        sp.set_internal_hyperlink(&sheet_name, row, col, &location)
+            .map_err(|e| {
+                ErrorDetails::from_rxls_error(&e)
+                    .with_sheet(sheet_name)
+                    .with_coord(row, col)
+            })
+    })
+}
+
+/// Delete an external or internal hyperlink from a cell atomically.
+#[allow(unsafe_code)]
+#[napi]
+pub fn spreadsheet_delete_hyperlink(
+    handle: &External<SpreadsheetHandle>,
+    sheet_name: String,
+    row: u32,
+    col: u32,
+    tx_id: Option<f64>,
+) -> Result<()> {
+    let col = parse_col(col, "edit").map_err(ErrorDetails::into_napi_err)?;
+    handle.run_edit(tx_id, move |sp| {
+        sp.delete_hyperlink(&sheet_name, row, col).map_err(|e| {
+            ErrorDetails::from_rxls_error(&e)
+                .with_sheet(sheet_name)
+                .with_coord(row, col)
+        })
+    })
+}
+
+/// Set the worksheet tab color atomically.
+#[allow(unsafe_code)]
+#[napi]
+pub fn spreadsheet_set_sheet_tab_color(
+    handle: &External<SpreadsheetHandle>,
+    sheet_name: String,
+    color_hex: Option<String>,
+    color_rgb: Option<Vec<u32>>,
+    tx_id: Option<f64>,
+) -> Result<()> {
+    let raw_color = parse_js_color(color_hex.as_deref(), color_rgb.as_deref(), "tabColor")
+        .map_err(ErrorDetails::into_napi_err)?
+        .ok_or_else(|| {
+            ErrorDetails::invalid_argument(
+                "color must be a hex string '#RRGGBB' or [r, g, b] tuple",
+                "edit",
+            )
+            .into_napi_err()
+        })?;
+    let parsed = parse_raw_color(&raw_color).map_err(ErrorDetails::into_napi_err)?;
+    handle.run_edit(tx_id, move |sp| {
+        sp.set_sheet_tab_color(&sheet_name, parsed)
+            .map_err(|e| ErrorDetails::from_rxls_error(&e).with_sheet(sheet_name))
+    })
+}
+
+/// Set or clear a worksheet print area atomically.
+#[allow(unsafe_code)]
+#[napi]
+pub fn spreadsheet_set_print_area(
+    handle: &External<SpreadsheetHandle>,
+    sheet_name: String,
+    clear: bool,
+    a1_range: Option<String>,
+    coords: Option<Vec<u32>>,
+    tx_id: Option<f64>,
+) -> Result<()> {
+    let area = if clear {
+        None
+    } else {
+        Some(
+            parse_range_input(a1_range.as_deref(), coords.as_deref())
+                .map_err(ErrorDetails::into_napi_err)?,
+        )
+    };
+    handle.run_edit(tx_id, move |sp| {
+        sp.set_print_area(&sheet_name, area)
+            .map_err(|e| ErrorDetails::from_rxls_error(&e).with_sheet(sheet_name))
+    })
+}
+
+/// Resize or move an existing worksheet table atomically.
+#[allow(unsafe_code, clippy::too_many_arguments)]
+#[napi]
+pub fn spreadsheet_set_table_range(
+    handle: &External<SpreadsheetHandle>,
+    sheet_name: String,
+    table_name: String,
+    a1_range: Option<String>,
+    coords: Option<Vec<u32>>,
+    tx_id: Option<f64>,
+) -> Result<()> {
+    let range = parse_range_input(a1_range.as_deref(), coords.as_deref())
+        .map_err(ErrorDetails::into_napi_err)?;
+    handle.run_edit(tx_id, move |sp| {
+        sp.set_table_range(&sheet_name, &table_name, range)
+            .map_err(|e| ErrorDetails::from_rxls_error(&e).with_sheet(sheet_name))
     })
 }
 

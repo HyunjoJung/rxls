@@ -19,6 +19,8 @@ const {
   normalizeColor,
   normalizeFormatOptions,
   normalizeCellScalar,
+  assertValidDate,
+  isDateValue,
   normalizeDocPropertiesPatch,
 } = require("./lib/validate.cjs");
 
@@ -64,6 +66,85 @@ const SAVE_XLSX_OPTION_KEYS = new Set(["checked", "overwrite"]);
 const SAVE_TO_OPTION_KEYS = new Set(["overwrite"]);
 const READER_CELLS_OPTION_KEYS = new Set(["sheet", "sheetName", "limit"]);
 const READER_CELLS_LIMIT_ONLY_KEYS = new Set(["limit"]);
+const SHEET_ROWS_OPTION_KEYS = new Set([
+  "dense",
+  "valuesOnly",
+  "minRow",
+  "maxRow",
+  "minCol",
+  "maxCol",
+]);
+const SHEET_TO_OBJECTS_OPTION_KEYS = new Set([
+  "headerRow",
+  "raw",
+  "defval",
+  "duplicateHeaders",
+]);
+
+function tupleToUtcDate(tuple) {
+  const [y, mo, day, h, min, s] = tuple;
+  const d = new Date(Date.UTC(y, mo - 1, day, h, min, s));
+  d.setUTCFullYear(y);
+  return d;
+}
+
+function dateToExcelSerialImpl(date, date1904) {
+  assertValidDate(date, "date", "cell");
+  const is1904 =
+    date1904 !== undefined ? assertBool(date1904, "date1904", "cell") : false;
+  return wrapSync(() =>
+    native.datetimePartsToExcelSerialNative(
+      date.getUTCFullYear(),
+      date.getUTCMonth() + 1,
+      date.getUTCDate(),
+      date.getUTCHours(),
+      date.getUTCMinutes(),
+      date.getUTCSeconds(),
+      date.getUTCMilliseconds(),
+      is1904
+    )
+  );
+}
+
+function excelSerialToDatetimeImpl(serial, date1904) {
+  if (typeof serial !== "number") {
+    throw new RxlsError("serial must be a number", {
+      kind: "invalid_argument",
+      location: "cell",
+    });
+  }
+  const is1904 =
+    date1904 !== undefined ? assertBool(date1904, "date1904", "cell") : false;
+  const tuple = wrapSync(() => native.excelSerialToDatetime(serial, is1904));
+  return tuple ? tupleToUtcDate(tuple) : null;
+}
+
+function normalizeCellWriteValue(value, { allowNull = false, location = "cell", getDate1904 } = {}) {
+  if (isDateValue(value)) {
+    assertValidDate(value, "value", location);
+    const is1904 = typeof getDate1904 === "function" ? getDate1904() : false;
+    const serial = dateToExcelSerialImpl(value, is1904);
+    return { kind: "date", number: serial };
+  }
+  return normalizeCellScalar(value, { allowNull, location });
+}
+
+function parseRangeArgForEdit(range, fieldName) {
+  if (typeof range === "string") {
+    return { a1: range, coords: undefined };
+  }
+  if (Array.isArray(range) && range.length === 4) {
+    const r0 = assertU32(range[0], `${fieldName}[0]`, "edit");
+    const c0 = assertCol(range[1], `${fieldName}[1]`, "edit");
+    const r1 = assertU32(range[2], `${fieldName}[2]`, "edit");
+    const c1 = assertCol(range[3], `${fieldName}[3]`, "edit");
+    return { a1: undefined, coords: [r0, c0, r1, c1] };
+  }
+  throw new RxlsError(
+    `${fieldName} must be an A1 range string or [firstRow, firstCol, lastRow, lastCol] tuple`,
+    { kind: "invalid_argument", location: "edit" }
+  );
+}
 
 function cleanFormatSpec(spec) {
   /** @type {Record<string, unknown>} */
@@ -257,6 +338,15 @@ class Cell {
     );
     return result ? /** @type {[number, number, number, number, number, number]} */ (result) : null;
   }
+
+  /**
+   * Decode an Excel date serial into a UTC `Date`, or `null`.
+   * @returns {Date | null}
+   */
+  asDate() {
+    const tuple = this.asDatetimeTuple();
+    return tuple ? tupleToUtcDate(tuple) : null;
+  }
 }
 
 function toDocProperties(raw) {
@@ -269,6 +359,23 @@ function toDocProperties(raw) {
     lastModifiedBy: raw.lastModifiedBy ?? null,
     company: raw.company ?? null,
     created: raw.created ?? null,
+  };
+}
+
+function formatFormulaEvaluation(res) {
+  let value = null;
+  if (res.kind === "text" || res.kind === "error") {
+    value = res.valueStr ?? "";
+  } else if (res.kind === "number" || res.kind === "date") {
+    value = res.valueNum ?? 0;
+  } else if (res.kind === "boolean") {
+    value = res.valueBool ?? false;
+  }
+  return {
+    status: res.status,
+    kind: res.kind,
+    value,
+    reason: res.reason ?? null,
   };
 }
 
@@ -428,12 +535,81 @@ class Sheet {
     return raw.map((c) => new Cell(c));
   }
 
-  rows() {
-    const cells = this.cells();
+  rows(options) {
+    if (options === undefined) {
+      const cells = this.cells();
+      const grouped = [];
+      let currentRow = -1;
+      let bucket = null;
+      for (const cell of cells) {
+        if (cell.row !== currentRow) {
+          currentRow = cell.row;
+          bucket = [cell];
+          grouped.push(bucket);
+        } else {
+          bucket.push(cell);
+        }
+      }
+      return grouped;
+    }
+    if (!isPlainObject(options)) {
+      throw new RxlsError("rows options must be a plain object", {
+        kind: "invalid_argument",
+        location: "cell",
+      });
+    }
+    assertAllowedKeys(options, SHEET_ROWS_OPTION_KEYS, "rows options", "cell");
+    const dense =
+      options.dense !== undefined
+        ? assertBool(options.dense, "dense", "cell")
+        : false;
+    const valuesOnly =
+      options.valuesOnly !== undefined
+        ? assertBool(options.valuesOnly, "valuesOnly", "cell")
+        : false;
+    const query = { dense };
+    if (options.minRow !== undefined) {
+      query.minRow = assertU32(options.minRow, "minRow", "cell");
+    }
+    if (options.maxRow !== undefined) {
+      query.maxRow = assertU32(options.maxRow, "maxRow", "cell");
+    }
+    if (options.minCol !== undefined) {
+      query.minCol = assertCol(options.minCol, "minCol", "cell");
+    }
+    if (options.maxCol !== undefined) {
+      query.maxCol = assertCol(options.maxCol, "maxCol", "cell");
+    }
+
+    if (valuesOnly) {
+      return wrapSync(() =>
+        native.workbookSheetRowsValuesAt(this[NATIVE_HANDLE], this._index, query)
+      );
+    }
+
+    const res = wrapSync(() =>
+      native.workbookSheetRowsCellsAt(this[NATIVE_HANDLE], this._index, query)
+    );
+    if (dense) {
+      const grid = new Array(res.rowCount);
+      for (let r = 0; r < res.rowCount; r += 1) {
+        grid[r] = new Array(res.colCount).fill(null);
+      }
+      for (const rawCell of res.cells) {
+        const rIdx = rawCell.row - res.startRow;
+        const cIdx = rawCell.col - res.startCol;
+        if (rIdx >= 0 && rIdx < res.rowCount && cIdx >= 0 && cIdx < res.colCount) {
+          grid[rIdx][cIdx] = new Cell(rawCell);
+        }
+      }
+      return grid;
+    }
+
     const grouped = [];
     let currentRow = -1;
     let bucket = null;
-    for (const cell of cells) {
+    for (const rawCell of res.cells) {
+      const cell = new Cell(rawCell);
       if (cell.row !== currentRow) {
         currentRow = cell.row;
         bucket = [cell];
@@ -445,13 +621,197 @@ class Sheet {
     return grouped;
   }
 
-  cell(row, col) {
-    const r = assertU32(row, "row", "cell");
+  toObjects(options) {
+    if (options !== undefined && !isPlainObject(options)) {
+      throw new RxlsError("toObjects options must be a plain object", {
+        kind: "invalid_argument",
+        location: "sheet",
+      });
+    }
+    const opts = options || {};
+    assertAllowedKeys(
+      opts,
+      SHEET_TO_OBJECTS_OPTION_KEYS,
+      "toObjects options",
+      "sheet"
+    );
+    const headerRow =
+      opts.headerRow !== undefined
+        ? assertU32(opts.headerRow, "headerRow", "sheet")
+        : 0;
+    const raw =
+      opts.raw !== undefined ? assertBool(opts.raw, "raw", "sheet") : true;
+    const duplicateHeaders =
+      opts.duplicateHeaders !== undefined
+        ? assertString(opts.duplicateHeaders, "duplicateHeaders", "sheet")
+        : "suffix";
+    let defval = null;
+    if (opts.defval !== undefined) {
+      if (opts.defval === null) {
+        defval = null;
+      } else if (
+        typeof opts.defval === "string" ||
+        typeof opts.defval === "boolean"
+      ) {
+        defval = opts.defval;
+      } else if (typeof opts.defval === "number" && Number.isFinite(opts.defval)) {
+        defval = opts.defval;
+      } else {
+        throw new RxlsError(
+          "defval must be a string, finite number, boolean, or null",
+          { kind: "invalid_argument", location: "sheet" }
+        );
+      }
+    }
+
+    const payload = wrapSync(() =>
+      native.workbookSheetToObjectsDataAt(
+        this[NATIVE_HANDLE],
+        this._index,
+        headerRow,
+        raw,
+        duplicateHeaders
+      )
+    );
+    const { headers, rows } = payload;
+    const colCount = headers.length;
+    const out = new Array(rows.length);
+    for (let i = 0; i < rows.length; i += 1) {
+      const row = rows[i];
+      /** @type {Record<string, string | number | boolean | null>} */
+      const obj = {};
+      for (let c = 0; c < colCount; c += 1) {
+        const val = row[c];
+        obj[headers[c]] = val === null ? defval : val;
+      }
+      out[i] = obj;
+    }
+    return out;
+  }
+
+  toJson(options) {
+    return this.toObjects(options);
+  }
+
+  cell(rowOrAddress, col) {
+    if (typeof rowOrAddress === "string") {
+      if (col !== undefined) {
+        throw new RxlsError(
+          "cell() accepts either an A1 address string or (row, col) integers",
+          { kind: "invalid_argument", location: "cell" }
+        );
+      }
+      const raw = wrapSync(() =>
+        native.workbookSheetCellA1At(
+          this[NATIVE_HANDLE],
+          this._index,
+          rowOrAddress
+        )
+      );
+      return raw ? new Cell(raw) : null;
+    }
+    const r = assertU32(rowOrAddress, "row", "cell");
     const c = assertCol(col, "col", "cell");
     const raw = wrapSync(() =>
       native.workbookSheetCellAt(this[NATIVE_HANDLE], this._index, r, c)
     );
     return raw ? new Cell(raw) : null;
+  }
+
+  range(a1Range) {
+    assertString(a1Range, "a1Range", "cell");
+    const res = wrapSync(() =>
+      native.workbookSheetRangeAt(this[NATIVE_HANDLE], this._index, a1Range)
+    );
+    const grid = new Array(res.rowCount);
+    for (let r = 0; r < res.rowCount; r += 1) {
+      grid[r] = new Array(res.colCount).fill(null);
+    }
+    for (const rawCell of res.cells) {
+      const rIdx = rawCell.row - res.startRow;
+      const cIdx = rawCell.col - res.startCol;
+      if (rIdx >= 0 && rIdx < res.rowCount && cIdx >= 0 && cIdx < res.colCount) {
+        grid[rIdx][cIdx] = new Cell(rawCell);
+      }
+    }
+    return grid;
+  }
+
+  [Symbol.iterator]() {
+    return this.rows()[Symbol.iterator]();
+  }
+
+  comments() {
+    const raw = wrapSync(() =>
+      native.workbookSheetCommentsAt(this[NATIVE_HANDLE], this._index)
+    );
+    return raw.map((c) => ({
+      row: c.row,
+      col: c.col,
+      text: c.text,
+      author: c.author ?? null,
+    }));
+  }
+
+  tables() {
+    const raw = wrapSync(() =>
+      native.workbookSheetTablesAt(this[NATIVE_HANDLE], this._index)
+    );
+    return raw.map((t) => ({
+      name: t.name,
+      range: [t.firstRow, t.firstCol, t.lastRow, t.lastCol],
+      columns: t.columns,
+      style: t.style ?? null,
+    }));
+  }
+
+  columnWidths() {
+    const raw = wrapSync(() =>
+      native.workbookSheetColumnWidthsAt(this[NATIVE_HANDLE], this._index)
+    );
+    /** @type {Record<number, number>} */
+    const out = {};
+    for (const entry of raw) {
+      out[entry.index] = entry.size;
+    }
+    return out;
+  }
+
+  rowHeights() {
+    const raw = wrapSync(() =>
+      native.workbookSheetRowHeightsAt(this[NATIVE_HANDLE], this._index)
+    );
+    /** @type {Record<number, number>} */
+    const out = {};
+    for (const entry of raw) {
+      out[entry.index] = entry.size;
+    }
+    return out;
+  }
+
+  hiddenRows() {
+    return wrapSync(() =>
+      native.workbookSheetHiddenRowsAt(this[NATIVE_HANDLE], this._index)
+    );
+  }
+
+  hiddenColumns() {
+    return wrapSync(() =>
+      native.workbookSheetHiddenColumnsAt(this[NATIVE_HANDLE], this._index)
+    );
+  }
+
+  autofilterRange() {
+    const raw = wrapSync(() =>
+      native.workbookSheetAutofilterRangeAt(this[NATIVE_HANDLE], this._index)
+    );
+    return raw ? [raw.firstRow, raw.firstCol, raw.lastRow, raw.lastCol] : null;
+  }
+
+  tabColor() {
+    return wrapSync(
+      () => native.workbookSheetTabColorAt(this[NATIVE_HANDLE], this._index) ?? null
+    );
   }
 
   mergedRanges() {
@@ -525,7 +885,12 @@ class Sheet {
   write(row, col, value, format) {
     const r = assertU32(row, "row", "cell");
     const c = assertCol(col, "col", "cell");
-    const input = normalizeCellScalar(value, { allowNull: false, location: "cell" });
+    const input = normalizeCellWriteValue(value, {
+      allowNull: false,
+      location: "cell",
+      getDate1904: () =>
+        wrapSync(() => native.workbookDate1904(this[NATIVE_HANDLE])),
+    });
     const spec = resolveFormatSpec(format);
     wrapSync(() =>
       native.workbookSheetWrite(this[NATIVE_HANDLE], this._index, r, c, input, spec)
@@ -792,6 +1157,10 @@ class Workbook {
     return new Sheet(this[NATIVE_HANDLE], index);
   }
 
+  [Symbol.iterator]() {
+    return this.sheets()[Symbol.iterator]();
+  }
+
   text() {
     return wrapAsync(() => native.workbookTextAsync(this[NATIVE_HANDLE]));
   }
@@ -839,6 +1208,10 @@ class Workbook {
     return raw.map((d) => [d.sheet, d.name, d.refersTo]);
   }
 
+  tableNames() {
+    return wrapSync(() => native.workbookTableNames(this[NATIVE_HANDLE]));
+  }
+
   evaluateCell(sheetName, row, col) {
     assertString(sheetName, "sheetName", "workbook");
     const r = assertU32(row, "row", "cell");
@@ -846,20 +1219,32 @@ class Workbook {
     const res = wrapSync(() =>
       native.workbookEvaluateCell(this[NATIVE_HANDLE], sheetName, r, c)
     );
-    let value = null;
-    if (res.kind === "text" || res.kind === "error") {
-      value = res.valueStr ?? "";
-    } else if (res.kind === "number" || res.kind === "date") {
-      value = res.valueNum ?? 0;
-    } else if (res.kind === "boolean") {
-      value = res.valueBool ?? false;
+    return formatFormulaEvaluation(res);
+  }
+
+  evaluateCells(targets) {
+    if (!Array.isArray(targets)) {
+      throw new RxlsError(
+        "targets must be an array of [sheetName, row, col] tuples",
+        { kind: "invalid_argument", location: "workbook" }
+      );
     }
-    return {
-      status: res.status,
-      kind: res.kind,
-      value,
-      reason: res.reason ?? null,
-    };
+    const converted = targets.map((entry, idx) => {
+      if (!Array.isArray(entry) || entry.length !== 3) {
+        throw new RxlsError(
+          `targets[${idx}] must be a [sheetName, row, col] tuple`,
+          { kind: "invalid_argument", location: "workbook" }
+        );
+      }
+      assertString(entry[0], `targets[${idx}][0]`, "workbook");
+      const r = assertU32(entry[1], `targets[${idx}][1]`, "cell");
+      const c = assertCol(entry[2], `targets[${idx}][2]`, "cell");
+      return { sheet: entry[0], row: r, col: c };
+    });
+    const results = wrapSync(() =>
+      native.workbookEvaluateCells(this[NATIVE_HANDLE], converted)
+    );
+    return results.map(formatFormulaEvaluation);
   }
 
   toCsv(options) {
@@ -1094,7 +1479,12 @@ class Spreadsheet {
         { kind: "invalid_argument", location: "edit", sheet: sheetName, row: r, col: c }
       );
     }
-    const input = normalizeCellScalar(value, { allowNull: false, location: "edit" });
+    const input = normalizeCellWriteValue(value, {
+      allowNull: false,
+      location: "edit",
+      getDate1904: () =>
+        wrapSync(() => native.spreadsheetDate1904(this[NATIVE_HANDLE])),
+    });
     wrapSync(() =>
       native.spreadsheetSetCell(
         this[NATIVE_HANDLE],
@@ -1154,6 +1544,15 @@ class Spreadsheet {
         location: "edit",
       });
     }
+    let cachedDate1904;
+    const getDate1904 = () => {
+      if (cachedDate1904 === undefined) {
+        cachedDate1904 = wrapSync(() =>
+          native.spreadsheetDate1904(this[NATIVE_HANDLE])
+        );
+      }
+      return cachedDate1904;
+    };
     const grid = values.map((rowArr, rIdx) => {
       if (!Array.isArray(rowArr)) {
         throw new RxlsError(`values[${rIdx}] must be an array`, {
@@ -1162,7 +1561,11 @@ class Spreadsheet {
         });
       }
       return rowArr.map((cellVal) =>
-        normalizeCellScalar(cellVal, { allowNull: true, location: "edit" })
+        normalizeCellWriteValue(cellVal, {
+          allowNull: true,
+          location: "edit",
+          getDate1904,
+        })
       );
     });
     wrapSync(() =>
@@ -1275,8 +1678,21 @@ class Spreadsheet {
         location: "edit",
       });
     }
+    let cachedDate1904;
+    const getDate1904 = () => {
+      if (cachedDate1904 === undefined) {
+        cachedDate1904 = wrapSync(() =>
+          native.spreadsheetDate1904(this[NATIVE_HANDLE])
+        );
+      }
+      return cachedDate1904;
+    };
     const cells = values.map((v) =>
-      normalizeCellScalar(v, { allowNull: false, location: "edit" })
+      normalizeCellWriteValue(v, {
+        allowNull: false,
+        location: "edit",
+        getDate1904,
+      })
     );
     return wrapSync(() =>
       native.spreadsheetAppendRow(
@@ -1485,6 +1901,158 @@ class Spreadsheet {
         this[NATIVE_HANDLE],
         name,
         refersTo,
+        this[TX_TOKEN]
+      )
+    );
+  }
+
+  setComment(sheetName, row, col, text, author) {
+    this._assertCanMutate();
+    assertString(sheetName, "sheetName", "edit");
+    const r = assertU32(row, "row", "edit");
+    const c = assertCol(col, "col", "edit");
+    assertString(text, "text", "edit");
+    let authorArg;
+    if (author !== undefined && author !== null) {
+      authorArg = assertString(author, "author", "edit");
+    }
+    wrapSync(() =>
+      native.spreadsheetSetComment(
+        this[NATIVE_HANDLE],
+        sheetName,
+        r,
+        c,
+        text,
+        authorArg,
+        this[TX_TOKEN]
+      )
+    );
+  }
+
+  deleteComment(sheetName, row, col) {
+    this._assertCanMutate();
+    assertString(sheetName, "sheetName", "edit");
+    const r = assertU32(row, "row", "edit");
+    const c = assertCol(col, "col", "edit");
+    wrapSync(() =>
+      native.spreadsheetDeleteComment(
+        this[NATIVE_HANDLE],
+        sheetName,
+        r,
+        c,
+        this[TX_TOKEN]
+      )
+    );
+  }
+
+  setExternalHyperlink(sheetName, row, col, target) {
+    this._assertCanMutate();
+    assertString(sheetName, "sheetName", "edit");
+    const r = assertU32(row, "row", "edit");
+    const c = assertCol(col, "col", "edit");
+    assertString(target, "target", "edit");
+    wrapSync(() =>
+      native.spreadsheetSetExternalHyperlink(
+        this[NATIVE_HANDLE],
+        sheetName,
+        r,
+        c,
+        target,
+        this[TX_TOKEN]
+      )
+    );
+  }
+
+  setInternalHyperlink(sheetName, row, col, location) {
+    this._assertCanMutate();
+    assertString(sheetName, "sheetName", "edit");
+    const r = assertU32(row, "row", "edit");
+    const c = assertCol(col, "col", "edit");
+    assertString(location, "location", "edit");
+    wrapSync(() =>
+      native.spreadsheetSetInternalHyperlink(
+        this[NATIVE_HANDLE],
+        sheetName,
+        r,
+        c,
+        location,
+        this[TX_TOKEN]
+      )
+    );
+  }
+
+  deleteHyperlink(sheetName, row, col) {
+    this._assertCanMutate();
+    assertString(sheetName, "sheetName", "edit");
+    const r = assertU32(row, "row", "edit");
+    const c = assertCol(col, "col", "edit");
+    wrapSync(() =>
+      native.spreadsheetDeleteHyperlink(
+        this[NATIVE_HANDLE],
+        sheetName,
+        r,
+        c,
+        this[TX_TOKEN]
+      )
+    );
+  }
+
+  setSheetTabColor(sheetName, color) {
+    this._assertCanMutate();
+    assertString(sheetName, "sheetName", "edit");
+    const parsed = normalizeColor(color, "color");
+    wrapSync(() =>
+      native.spreadsheetSetSheetTabColor(
+        this[NATIVE_HANDLE],
+        sheetName,
+        parsed.hex,
+        parsed.rgb,
+        this[TX_TOKEN]
+      )
+    );
+  }
+
+  setPrintArea(sheetName, area) {
+    this._assertCanMutate();
+    assertString(sheetName, "sheetName", "edit");
+    if (area === null || area === undefined) {
+      wrapSync(() =>
+        native.spreadsheetSetPrintArea(
+          this[NATIVE_HANDLE],
+          sheetName,
+          true,
+          undefined,
+          undefined,
+          this[TX_TOKEN]
+        )
+      );
+      return;
+    }
+    const { a1, coords } = parseRangeArgForEdit(area, "area");
+    wrapSync(() =>
+      native.spreadsheetSetPrintArea(
+        this[NATIVE_HANDLE],
+        sheetName,
+        false,
+        a1,
+        coords,
+        this[TX_TOKEN]
+      )
+    );
+  }
+
+  setTableRange(sheetName, tableName, range) {
+    this._assertCanMutate();
+    assertString(sheetName, "sheetName", "edit");
+    assertString(tableName, "tableName", "edit");
+    const { a1, coords } = parseRangeArgForEdit(range, "range");
+    wrapSync(() =>
+      native.spreadsheetSetTableRange(
+        this[NATIVE_HANDLE],
+        sheetName,
+        tableName,
+        a1,
+        coords,
         this[TX_TOKEN]
       )
     );
@@ -1818,6 +2386,30 @@ function extractTextSync(data, options) {
   });
 }
 
+async function extractTextPath(filePath, options) {
+  return wrapAsync(async () => {
+    const resolved = assertPath(filePath, "extractTextPath");
+    const opts = normalizeOpenOptions(options);
+    return await native.extractTextPathAsync(resolved, opts);
+  });
+}
+
+function extractTextPathSync(filePath, options) {
+  return wrapSync(() => {
+    const resolved = assertPath(filePath, "extractTextPathSync");
+    const opts = normalizeOpenOptions(options);
+    return native.extractTextPathSync(resolved, opts);
+  });
+}
+
+function excelSerialToDatetime(serial, date1904) {
+  return excelSerialToDatetimeImpl(serial, date1904);
+}
+
+function dateToExcelSerial(date, date1904) {
+  return dateToExcelSerialImpl(date, date1904);
+}
+
 async function openEditable(data, options) {
   return wrapAsync(async () => {
     const bytes = assertBytes(data, "openEditable");
@@ -1907,6 +2499,10 @@ module.exports = {
   openPathSync,
   extractText,
   extractTextSync,
+  extractTextPath,
+  extractTextPathSync,
+  excelSerialToDatetime,
+  dateToExcelSerial,
   openEditable,
   openEditableSync,
   openEditablePath,

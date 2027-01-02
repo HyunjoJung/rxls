@@ -687,3 +687,102 @@ test("index.d.cts and index.d.mts stay structurally synchronized and Spreadsheet
   const reopened = await rxls.open(await sp.save());
   assert.equal(reopened.sheet("Snap").cell(0, 0).value, "after-edit");
 });
+
+test("P1-6 & P1-7 Wave 1: Spreadsheet Date writes, comments, hyperlinks, tabColor, printArea, tableRange, and rollback", async () => {
+  const wb = rxls.createWorkbook();
+  const s1 = wb.addSheet("Main");
+  s1.write(0, 0, "Name");
+  s1.write(0, 1, "Date");
+  s1.write(1, 0, "Alice");
+  wb.addSheet("Target").write(0, 0, "Landing");
+  const baseBytes = await wb.toXlsxChecked();
+
+  const dt = new Date(Date.UTC(2025, 5, 1, 8, 15, 0));
+  const sp = await rxls.openEditable(baseBytes);
+  sp.setCell("Main", 1, 1, dt);
+  assert.throws(
+    () => sp.setCell("Main", 1, 1, new Date(Number.NaN)),
+    (err) => err instanceof rxls.RxlsError && err.kind === "invalid_argument"
+  );
+  sp.setComment("Main", 0, 0, "Header note", "Reviewer");
+  sp.setExternalHyperlink("Main", 1, 0, "https://example.com");
+  sp.setInternalHyperlink("Main", 0, 1, "Target!A1");
+  sp.setSheetTabColor("Main", "#228B22");
+  sp.setPrintArea("Main", "A1:B2");
+
+  const saved1 = await sp.save();
+  const r1 = await rxls.open(saved1);
+  const m1 = r1.sheet("Main");
+  assert.equal(m1.cell(1, 1).asDate().toISOString(), dt.toISOString());
+  assert.deepEqual(m1.comments(), [
+    { row: 0, col: 0, text: "Header note", author: "Reviewer" },
+  ]);
+  assert.ok(
+    m1.hyperlinks().some(([r, c, url]) => r === 1 && c === 0 && url === "https://example.com")
+  );
+  assert.equal(m1.tabColor(), "#228B22");
+  assert.equal((await r1.report()).features.page_setup, 1);
+  assert.ok(
+    readZipParts(saved1).get("xl/workbook.xml").toString("utf-8").includes("_xlnm.Print_Area")
+  );
+
+  // Delete comment, delete hyperlink, clear print area, and verify transaction rollback
+  const sp2 = await rxls.openEditable(saved1);
+  await sp2.transaction(async (tx) => {
+    tx.deleteComment("Main", 0, 0);
+    tx.deleteHyperlink("Main", 1, 0);
+    tx.setPrintArea("Main", null);
+  });
+
+  await assert.rejects(
+    () =>
+      sp2.transaction(async (tx) => {
+        tx.setSheetTabColor("Main", "#FF0000");
+        throw new Error("rollback-test");
+      }),
+    /rollback-test/
+  );
+
+  const saved2 = await sp2.save();
+  const r2 = await rxls.open(saved2);
+  const m2 = r2.sheet("Main");
+  assert.deepEqual(m2.comments(), []);
+  assert.ok(!m2.hyperlinks().some(([, , url]) => url === "https://example.com"));
+  assert.equal(m2.tabColor(), "#228B22");
+  assert.equal((await r2.report()).features.page_setup, 0);
+  assert.ok(
+    !readZipParts(saved2).get("xl/workbook.xml").toString("utf-8").includes("_xlnm.Print_Area")
+  );
+
+  // setTableRange unconditionally on reader-structural.xlsx (contains table1.xml)
+  const structSrc = path.join(FIXTURES_DIR, "xlsx", "reader-structural.xlsx");
+  const structWb = await rxls.openPath(structSrc);
+  assert.ok(structWb.tableNames().length > 0);
+  let tableHit = null;
+  for (const s of structWb) {
+    for (const t of s.tables()) {
+      tableHit = { sheetName: s.name, table: t };
+      break;
+    }
+    if (tableHit) break;
+  }
+  assert.ok(tableHit !== null, "expected table in reader-structural.xlsx");
+  const [tr0, tc0, tr1, tc1] = tableHit.table.range;
+  const spTbl = await rxls.openEditablePath(structSrc);
+  spTbl.setTableRange(tableHit.sheetName, tableHit.table.name, [tr0, tc0, tr1 + 1, tc1]);
+  const reopenedTbl = await rxls.open(await spTbl.save());
+  const updatedTbl = reopenedTbl
+    .sheet(tableHit.sheetName)
+    .tables()
+    .find((t) => t.name === tableHit.table.name);
+  assert.deepEqual(updatedTbl.range, [tr0, tc0, tr1 + 1, tc1]);
+
+  // Read-only .xls rejects new edit methods
+  const spRo = await rxls.openEditablePath(
+    path.join(FIXTURES_DIR, "xls", "reader-basic.xls")
+  );
+  assert.throws(
+    () => spRo.setComment(spRo.workbook().sheetNames()[0], 0, 0, "nope"),
+    (err) => err instanceof rxls.RxlsError && err.kind === "read_only"
+  );
+});

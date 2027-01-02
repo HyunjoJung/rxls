@@ -7,6 +7,10 @@ import {
   createWorkbook,
   open,
   openSync,
+  extractTextPath,
+  extractTextPathSync,
+  excelSerialToDatetime,
+  dateToExcelSerial,
   openEditable,
   openReader,
   type CsvNewline,
@@ -24,8 +28,16 @@ async function main(): Promise<void> {
   const fmt = new Format({ color: "#FF0000" }).merge({ color: [0, 255, 0] });
   const sheet = wb.addSheet("CjsStrict");
   sheet.write(0, 0, "CJS-TS-OK", fmt);
+  sheet.write(0, 3, new Date(Date.UTC(2024, 2, 15)));
   sheet.writeFormula(0, 1, "1+1", fmt);
   sheet.writeUrl(0, 2, "https://example.com", fmt);
+  const serial: number = dateToExcelSerial(new Date(Date.UTC(2024, 2, 15)));
+  const roundtripDate: Date | null = excelSerialToDatetime(serial);
+  if (!roundtripDate) {
+    throw new Error("expected roundtrip date");
+  }
+  void extractTextPath;
+  void extractTextPathSync;
   const newline: CsvNewline = "\r\n";
   const csvOut: string = await wb.toCsv({ sheet: 0, newline });
   if (!csvOut.includes("CJS-TS-OK")) {
@@ -34,8 +46,19 @@ async function main(): Promise<void> {
   const xlsxBuf: Buffer = await wb.toXlsxChecked();
 
   const opened: Workbook = await open(xlsxBuf);
-  if (opened.sheet("CjsStrict").cell(0, 0)?.value !== "CJS-TS-OK") {
+  if (opened.sheet("CjsStrict").cell("A1")?.value !== "CJS-TS-OK") {
     throw new Error("unexpected cell value in CJS TS runtime smoke");
+  }
+  const denseVals = opened.sheet("CjsStrict").rows({ dense: true, valuesOnly: true });
+  if (denseVals[0][0] !== "CJS-TS-OK") {
+    throw new Error("unexpected dense valuesOnly output");
+  }
+  const objects = opened.sheet("CjsStrict").toObjects();
+  void objects;
+  for (const s of opened) {
+    for (const row of s) {
+      void row;
+    }
   }
   const openedSync: Workbook = openSync(xlsxBuf);
   if (openedSync.sheetNames()[0] !== "CjsStrict") {

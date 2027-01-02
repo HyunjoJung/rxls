@@ -1,17 +1,208 @@
 //! N-API wrappers for `rxls::Workbook`, sheets, cells, authoring, and bounded exports.
 
+use std::collections::HashSet;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
 use napi::bindgen_prelude::*;
 use napi_derive::napi;
 
-use crate::error::{atomic_write_file, normalized_path, ErrorDetails};
+use crate::error::{atomic_write_file, normalized_path, ErrorDetails, PackageInventory};
 use crate::export::{
-    build_csv_options, export_sheet_csv, export_sheet_html, export_sheet_markdown,
-    resolve_sheet_index, resolve_worksheet, SheetSelector,
+    build_csv_options, export_sheet_csv, export_sheet_html, export_sheet_markdown, parse_a1_cell,
+    parse_a1_range, resolve_sheet_index, resolve_worksheet, SheetSelector,
 };
 use crate::format::{build_format, parse_raw_color, RawColor, RawFormatSpec};
+
+const MAX_XLSX_ROW: u32 = 1_048_575;
+const MAX_XLSX_COL: u16 = 16_383;
+const MAX_DENSE_CELLS: u64 = 10_000_000;
+
+/// Primitive JS value (`string | number | boolean | null`) returned directly
+/// across N-API for `valuesOnly` / `toObjects` without `JsCellData` or `Cell`.
+pub type JsPrimitiveValue = Either4<String, f64, bool, Null>;
+
+fn cell_to_primitive(cell: &rxls::Cell) -> JsPrimitiveValue {
+    match cell {
+        rxls::Cell::Text(s) | rxls::Cell::Error(s) => Either4::A(s.clone()),
+        rxls::Cell::Number(n) | rxls::Cell::Date(n) => Either4::B(*n),
+        rxls::Cell::Bool(b) => Either4::C(*b),
+        rxls::Cell::Formula { cached, .. } => cell_to_primitive(cached),
+    }
+}
+
+fn check_dense_cell_budget(rows: u64, cols: u64) -> std::result::Result<(), ErrorDetails> {
+    let total = rows.checked_mul(cols).ok_or_else(|| {
+        ErrorDetails::simple(
+            "work_limit_exceeded",
+            format!("dense extraction exceeds maximum {MAX_DENSE_CELLS} cells"),
+            "output",
+            Some(format!("dense cell limit is {MAX_DENSE_CELLS}")),
+        )
+    })?;
+    if total > MAX_DENSE_CELLS {
+        return Err(ErrorDetails::simple(
+            "work_limit_exceeded",
+            format!(
+                "dense extraction of {total} cells exceeds maximum {MAX_DENSE_CELLS} cells; narrow bounds or pass dense: false"
+            ),
+            "output",
+            Some(format!("dense cell limit is {MAX_DENSE_CELLS}")),
+        ));
+    }
+    Ok(())
+}
+
+fn resolve_duplicate_headers(
+    raw_headers: Vec<String>,
+    policy: &str,
+) -> std::result::Result<Vec<String>, ErrorDetails> {
+    match policy {
+        "last" => Ok(raw_headers),
+        "error" => {
+            let mut seen = HashSet::with_capacity(raw_headers.len());
+            for name in &raw_headers {
+                if !seen.insert(name.as_str()) {
+                    return Err(ErrorDetails::invalid_argument(
+                        format!("duplicate header {name:?} in header row"),
+                        "sheet",
+                    ));
+                }
+            }
+            Ok(raw_headers)
+        }
+        "suffix" => {
+            let mut used = HashSet::with_capacity(raw_headers.len());
+            let mut out = Vec::with_capacity(raw_headers.len());
+            for base in raw_headers {
+                if used.insert(base.clone()) {
+                    out.push(base);
+                } else {
+                    let mut suffix: usize = 2;
+                    loop {
+                        let candidate = format!("{base}_{suffix}");
+                        if used.insert(candidate.clone()) {
+                            out.push(candidate);
+                            break;
+                        }
+                        suffix += 1;
+                    }
+                }
+            }
+            Ok(out)
+        }
+        other => Err(ErrorDetails::invalid_argument(
+            format!(
+                "unsupported duplicateHeaders policy {other:?}; expected 'suffix', 'last', or 'error'"
+            ),
+            "sheet",
+        )),
+    }
+}
+
+/// Target cell specification for batch `evaluateCells`.
+#[allow(unsafe_code)]
+#[napi(object)]
+#[derive(Debug, Clone)]
+pub struct JsEvalTarget {
+    /// Worksheet name.
+    pub sheet: String,
+    /// Zero-based row index.
+    pub row: u32,
+    /// Zero-based column index.
+    pub col: u32,
+}
+
+/// Legacy cell comment transferred from Rust to JS.
+#[allow(unsafe_code)]
+#[napi(object)]
+#[derive(Debug, Clone)]
+pub struct JsComment {
+    /// Zero-based row index.
+    pub row: u32,
+    /// Zero-based column index.
+    pub col: u32,
+    /// Comment text body.
+    pub text: String,
+    /// Optional author name.
+    pub author: Option<String>,
+}
+
+/// Worksheet table metadata transferred from Rust to JS.
+#[allow(unsafe_code)]
+#[napi(object)]
+#[derive(Debug, Clone)]
+pub struct JsTableInfo {
+    /// Table name.
+    pub name: String,
+    /// Zero-based first row.
+    pub first_row: u32,
+    /// Zero-based first column.
+    pub first_col: u32,
+    /// Zero-based last row.
+    pub last_row: u32,
+    /// Zero-based last column.
+    pub last_col: u32,
+    /// Header column names in order.
+    pub columns: Vec<String>,
+    /// Optional Excel table style name.
+    pub style: Option<String>,
+}
+
+/// Explicit row height or column width entry transferred from Rust to JS.
+#[allow(unsafe_code)]
+#[napi(object)]
+#[derive(Debug, Clone)]
+pub struct JsAxisMeasure {
+    /// Zero-based row or column index.
+    pub index: u32,
+    /// Explicit size (width in characters or height in points).
+    pub size: f64,
+}
+
+/// Bounded dense range cell data returned for `Sheet.range(a1Range)`.
+#[allow(unsafe_code)]
+#[napi(object)]
+#[derive(Debug, Clone)]
+pub struct JsRangeResult {
+    /// Zero-based start row of the parsed A1 range.
+    pub start_row: u32,
+    /// Zero-based start column of the parsed A1 range.
+    pub start_col: u32,
+    /// Total rows in the dense rectangle.
+    pub row_count: u32,
+    /// Total columns in the dense rectangle.
+    pub col_count: u32,
+    /// Populated cells within the rectangle.
+    pub cells: Vec<JsCellData>,
+}
+
+/// Bounded dense row-cell query options for `Sheet.rows(options)`.
+#[allow(unsafe_code)]
+#[napi(object)]
+#[derive(Debug, Clone, Default)]
+pub struct JsRowQueryOptions {
+    /// Optional inclusive start row.
+    pub min_row: Option<u32>,
+    /// Optional inclusive end row.
+    pub max_row: Option<u32>,
+    /// Optional inclusive start column.
+    pub min_col: Option<u32>,
+    /// Optional inclusive end column.
+    pub max_col: Option<u32>,
+    /// Whether to emit dense rectangular rows padded with `null`.
+    pub dense: bool,
+}
+
+/// Fast row-object payload bypassing `Cell` construction for `Sheet.toObjects()`.
+#[allow(unsafe_code)]
+#[napi(object)]
+pub struct JsToObjectsData {
+    /// Resolved header column names.
+    pub headers: Vec<String>,
+    /// Row values aligned to `headers` (`null` for missing cells).
+    pub rows: Vec<Vec<JsPrimitiveValue>>,
+}
 
 /// Raw cell input passed from the JS wrapper to Rust authoring and editing methods.
 #[allow(unsafe_code)]
@@ -459,7 +650,7 @@ pub(crate) fn cell_to_js_data(
 pub(crate) struct WorkbookInner {
     pub(crate) workbook: rxls::Workbook,
     pub(crate) format: String,
-    pub(crate) source_bytes: Option<Vec<u8>>,
+    pub(crate) package_inventory: Option<PackageInventory>,
 }
 
 /// Opaque native handle for a workbook stored inside a JS `External`.
@@ -471,13 +662,13 @@ impl WorkbookHandle {
     pub(crate) fn from_parts(
         workbook: rxls::Workbook,
         format: impl Into<String>,
-        source_bytes: Option<Vec<u8>>,
+        package_inventory: Option<PackageInventory>,
     ) -> Self {
         Self {
             inner: Arc::new(Mutex::new(WorkbookInner {
                 workbook,
                 format: format.into(),
-                source_bytes,
+                package_inventory,
             })),
         }
     }
@@ -521,14 +712,11 @@ impl Task for WorkbookReportTask {
             .inner
             .lock()
             .map_err(|_| ErrorDetails::internal_lock().into_napi_err())?;
-        let report = match guard.source_bytes.as_deref() {
-            Some(bytes) => rxls::WorkbookReport::from_workbook_with_package(
-                guard.format.as_str(),
-                &guard.workbook,
-                bytes,
-            ),
-            None => rxls::WorkbookReport::from_workbook(guard.format.as_str(), &guard.workbook),
-        };
+        let mut report =
+            rxls::WorkbookReport::from_workbook(guard.format.as_str(), &guard.workbook);
+        if let Some(inv) = guard.package_inventory {
+            inv.apply_to_report(&mut report);
+        }
         Ok(report.to_json())
     }
 
@@ -831,14 +1019,10 @@ pub fn workbook_report_json_sync(handle: &External<WorkbookHandle>) -> Result<St
         .inner
         .lock()
         .map_err(|_| ErrorDetails::internal_lock().into_napi_err())?;
-    let report = match guard.source_bytes.as_deref() {
-        Some(bytes) => rxls::WorkbookReport::from_workbook_with_package(
-            guard.format.as_str(),
-            &guard.workbook,
-            bytes,
-        ),
-        None => rxls::WorkbookReport::from_workbook(guard.format.as_str(), &guard.workbook),
-    };
+    let mut report = rxls::WorkbookReport::from_workbook(guard.format.as_str(), &guard.workbook);
+    if let Some(inv) = guard.package_inventory {
+        inv.apply_to_report(&mut report);
+    }
     Ok(report.to_json())
 }
 
@@ -899,7 +1083,7 @@ pub fn workbook_set_properties(
     if patch.created.is_some() {
         props.created = patch.created;
     }
-    guard.source_bytes = None;
+    guard.package_inventory = None;
     Ok(())
 }
 
@@ -944,24 +1128,15 @@ pub fn workbook_local_defined_names(
         .collect())
 }
 
-/// Evaluate a single cell with the deterministic formula evaluator.
-#[allow(unsafe_code)]
-#[napi]
-pub fn workbook_evaluate_cell(
-    handle: &External<WorkbookHandle>,
-    sheet_name: String,
+fn formula_eval_to_js(
+    eval: rxls::FormulaEvaluation,
     row: u32,
-    col: u32,
-) -> Result<JsFormulaEvaluation> {
-    let col = parse_col(col, "cell").map_err(ErrorDetails::into_napi_err)?;
-    let guard = handle
-        .inner
-        .lock()
-        .map_err(|_| ErrorDetails::internal_lock().into_napi_err())?;
-    let eval = guard.workbook.evaluate_cell(&sheet_name, row, col);
-    Ok(match eval {
+    col: u16,
+    date1904: bool,
+) -> JsFormulaEvaluation {
+    match eval {
         rxls::FormulaEvaluation::Computed(cell) => {
-            let d = cell_to_js_data(row, col, &cell, String::new(), guard.workbook.date1904);
+            let d = cell_to_js_data(row, col, &cell, String::new(), date1904);
             JsFormulaEvaluation {
                 status: "computed".to_string(),
                 kind: d.kind,
@@ -972,7 +1147,7 @@ pub fn workbook_evaluate_cell(
             }
         }
         rxls::FormulaEvaluation::Fallback { cached, reason } => {
-            let d = cell_to_js_data(row, col, &cached, String::new(), guard.workbook.date1904);
+            let d = cell_to_js_data(row, col, &cached, String::new(), date1904);
             JsFormulaEvaluation {
                 status: "fallback".to_string(),
                 kind: d.kind,
@@ -990,7 +1165,92 @@ pub fn workbook_evaluate_cell(
             value_bool: None,
             reason: Some("unknown".to_string()),
         },
-    })
+    }
+}
+
+/// Return all worksheet table names across the workbook.
+#[allow(unsafe_code)]
+#[napi]
+pub fn workbook_table_names(handle: &External<WorkbookHandle>) -> Result<Vec<String>> {
+    let guard = handle
+        .inner
+        .lock()
+        .map_err(|_| ErrorDetails::internal_lock().into_napi_err())?;
+    Ok(guard
+        .workbook
+        .table_names()
+        .into_iter()
+        .map(str::to_string)
+        .collect())
+}
+
+/// Evaluate a single cell with the deterministic formula evaluator.
+#[allow(unsafe_code)]
+#[napi]
+pub fn workbook_evaluate_cell(
+    handle: &External<WorkbookHandle>,
+    sheet_name: String,
+    row: u32,
+    col: u32,
+) -> Result<JsFormulaEvaluation> {
+    let col = parse_col(col, "cell").map_err(ErrorDetails::into_napi_err)?;
+    let guard = handle
+        .inner
+        .lock()
+        .map_err(|_| ErrorDetails::internal_lock().into_napi_err())?;
+    let eval = guard.workbook.evaluate_cell(&sheet_name, row, col);
+    Ok(formula_eval_to_js(eval, row, col, guard.workbook.date1904))
+}
+
+/// Evaluate a batch of cells with one shared evaluator budget.
+#[allow(unsafe_code)]
+#[napi]
+pub fn workbook_evaluate_cells(
+    handle: &External<WorkbookHandle>,
+    targets: Vec<JsEvalTarget>,
+) -> Result<Vec<JsFormulaEvaluation>> {
+    let mut parsed: Vec<(String, u32, u16)> = Vec::with_capacity(targets.len());
+    for t in targets {
+        if t.row > MAX_XLSX_ROW {
+            return Err(ErrorDetails::invalid_argument(
+                format!("row must be between 0 and {MAX_XLSX_ROW}"),
+                "cell",
+            )
+            .into_napi_err());
+        }
+        let col = parse_col(t.col, "cell").map_err(ErrorDetails::into_napi_err)?;
+        if col > MAX_XLSX_COL {
+            return Err(ErrorDetails::invalid_argument(
+                format!("col must be between 0 and {MAX_XLSX_COL}"),
+                "cell",
+            )
+            .into_napi_err());
+        }
+        parsed.push((t.sheet, t.row, col));
+    }
+    let guard = handle
+        .inner
+        .lock()
+        .map_err(|_| ErrorDetails::internal_lock().into_napi_err())?;
+    let refs: Vec<(&str, u32, u16)> = parsed
+        .iter()
+        .map(|(s, r, c)| (s.as_str(), *r, *c))
+        .collect();
+    let evals = guard.workbook.evaluate_cells(&refs).map_err(|reason| {
+        ErrorDetails::simple(
+            "work_limit_exceeded",
+            format!("batch formula evaluation exceeded limit: {}", reason.code()),
+            "workbook",
+            Some(reason.code().to_string()),
+        )
+        .into_napi_err()
+    })?;
+    let date1904 = guard.workbook.date1904;
+    Ok(evals
+        .into_iter()
+        .zip(parsed.iter())
+        .map(|(eval, (_, r, c))| formula_eval_to_js(eval, *r, *c, date1904))
+        .collect())
 }
 
 /// Async CSV export on the libuv threadpool.
@@ -1112,7 +1372,7 @@ pub fn workbook_add_sheet(handle: &External<WorkbookHandle>, name: String) -> Re
         .lock()
         .map_err(|_| ErrorDetails::internal_lock().into_napi_err())?;
     guard.workbook.add_sheet(&name);
-    guard.source_bytes = None;
+    guard.package_inventory = None;
     Ok(guard.workbook.sheets.len().saturating_sub(1) as u32)
 }
 
@@ -1129,7 +1389,7 @@ pub fn workbook_define_name(
         .lock()
         .map_err(|_| ErrorDetails::internal_lock().into_napi_err())?;
     guard.workbook.define_name(&name, &refers_to);
-    guard.source_bytes = None;
+    guard.package_inventory = None;
     Ok(())
 }
 
@@ -1147,7 +1407,7 @@ pub fn workbook_define_local_name(
         .lock()
         .map_err(|_| ErrorDetails::internal_lock().into_napi_err())?;
     guard.workbook.define_local_name(&sheet, &name, &refers_to);
-    guard.source_bytes = None;
+    guard.package_inventory = None;
     Ok(())
 }
 
@@ -1160,7 +1420,7 @@ pub fn workbook_set_active_sheet(handle: &External<WorkbookHandle>, index: u32) 
         .lock()
         .map_err(|_| ErrorDetails::internal_lock().into_napi_err())?;
     guard.workbook.set_active_sheet(index as usize);
-    guard.source_bytes = None;
+    guard.package_inventory = None;
     Ok(())
 }
 
@@ -1420,6 +1680,673 @@ pub fn workbook_sheet_cell_at(
     Ok(Some(cell_to_js_data(row, col, cell, display, date1904)))
 }
 
+/// Look up one cell by A1 address (e.g. `"B2"`) on the sheet at `index`.
+#[allow(unsafe_code)]
+#[napi]
+pub fn workbook_sheet_cell_a1_at(
+    handle: &External<WorkbookHandle>,
+    index: u32,
+    address: String,
+) -> Result<Option<JsCellData>> {
+    let trimmed = address.trim();
+    if trimmed.contains(':') {
+        return Err(ErrorDetails::invalid_argument(
+            format!("expected a single A1 cell address, got range {address:?}; use sheet.range()"),
+            "cell",
+        )
+        .into_napi_err());
+    }
+    let (row, col) = parse_a1_cell(trimmed).ok_or_else(|| {
+        ErrorDetails::invalid_argument(format!("invalid A1 cell address {address:?}"), "cell")
+            .into_napi_err()
+    })?;
+    let guard = handle
+        .inner
+        .lock()
+        .map_err(|_| ErrorDetails::internal_lock().into_napi_err())?;
+    let date1904 = guard.workbook.date1904;
+    let sheet = guard.workbook.sheets.get(index as usize).ok_or_else(|| {
+        ErrorDetails::simple(
+            "sheet_out_of_range",
+            format!("sheet index {index} out of range"),
+            "sheet_index",
+            None,
+        )
+        .into_napi_err()
+    })?;
+    let Some(cell) = sheet.cell(row, col) else {
+        return Ok(None);
+    };
+    let display = sheet.formatted(row, col).unwrap_or_default().to_string();
+    Ok(Some(cell_to_js_data(row, col, cell, display, date1904)))
+}
+
+/// Return populated cells and rectangular dimensions for an A1 range (e.g. `"A1:C10"`).
+#[allow(unsafe_code)]
+#[napi]
+pub fn workbook_sheet_range_at(
+    handle: &External<WorkbookHandle>,
+    index: u32,
+    a1_range: String,
+) -> Result<JsRangeResult> {
+    let (r0, c0, r1, c1) = parse_a1_range(&a1_range).ok_or_else(|| {
+        ErrorDetails::invalid_argument(format!("invalid A1 cell range {a1_range:?}"), "cell")
+            .into_napi_err()
+    })?;
+    let row_count = u64::from(r1 - r0) + 1;
+    let col_count = u64::from(c1 - c0) + 1;
+    check_dense_cell_budget(row_count, col_count).map_err(ErrorDetails::into_napi_err)?;
+
+    let guard = handle
+        .inner
+        .lock()
+        .map_err(|_| ErrorDetails::internal_lock().into_napi_err())?;
+    let date1904 = guard.workbook.date1904;
+    let sheet = guard.workbook.sheets.get(index as usize).ok_or_else(|| {
+        ErrorDetails::simple(
+            "sheet_out_of_range",
+            format!("sheet index {index} out of range"),
+            "sheet_index",
+            None,
+        )
+        .into_napi_err()
+    })?;
+    let cells = sheet
+        .display_cells_in_range(r0, c0, r1, c1)
+        .map(|c| cell_to_js_data(c.row, c.col, c.value, c.formatted.to_string(), date1904))
+        .collect();
+    Ok(JsRangeResult {
+        start_row: r0,
+        start_col: u32::from(c0),
+        row_count: row_count as u32,
+        col_count: col_count as u32,
+        cells,
+    })
+}
+
+fn resolve_row_query_bounds(
+    sheet: &rxls::Sheet,
+    opts: &JsRowQueryOptions,
+) -> std::result::Result<Option<(u32, u16, u32, u16)>, ErrorDetails> {
+    let min_r = match opts.min_row {
+        Some(v) if v > MAX_XLSX_ROW => {
+            return Err(ErrorDetails::invalid_argument(
+                format!("minRow must be between 0 and {MAX_XLSX_ROW}"),
+                "cell",
+            ))
+        }
+        other => other,
+    };
+    let max_r = match opts.max_row {
+        Some(v) if v > MAX_XLSX_ROW => {
+            return Err(ErrorDetails::invalid_argument(
+                format!("maxRow must be between 0 and {MAX_XLSX_ROW}"),
+                "cell",
+            ))
+        }
+        other => other,
+    };
+    let min_c = match opts.min_col {
+        Some(v) => {
+            let c = parse_col(v, "cell")?;
+            if c > MAX_XLSX_COL {
+                return Err(ErrorDetails::invalid_argument(
+                    format!("minCol must be between 0 and {MAX_XLSX_COL}"),
+                    "cell",
+                ));
+            }
+            Some(c)
+        }
+        None => None,
+    };
+    let max_c = match opts.max_col {
+        Some(v) => {
+            let c = parse_col(v, "cell")?;
+            if c > MAX_XLSX_COL {
+                return Err(ErrorDetails::invalid_argument(
+                    format!("maxCol must be between 0 and {MAX_XLSX_COL}"),
+                    "cell",
+                ));
+            }
+            Some(c)
+        }
+        None => None,
+    };
+    if let (Some(r0), Some(r1)) = (min_r, max_r) {
+        if r0 > r1 {
+            return Err(ErrorDetails::invalid_argument(
+                format!("minRow ({r0}) must be <= maxRow ({r1})"),
+                "cell",
+            ));
+        }
+    }
+    if let (Some(c0), Some(c1)) = (min_c, max_c) {
+        if c0 > c1 {
+            return Err(ErrorDetails::invalid_argument(
+                format!("minCol ({c0}) must be <= maxCol ({c1})"),
+                "cell",
+            ));
+        }
+    }
+    Ok(match sheet.dimensions() {
+        Some((dr0, dc0, dr1, dc1)) => {
+            let r0 = min_r.unwrap_or(dr0);
+            let r1 = max_r.unwrap_or(dr1);
+            let c0 = min_c.unwrap_or(dc0);
+            let c1 = max_c.unwrap_or(dc1);
+            if r0 > r1 || c0 > c1 {
+                None
+            } else {
+                Some((r0, c0, r1, c1))
+            }
+        }
+        None => {
+            if opts.dense {
+                match (max_r, max_c) {
+                    (Some(r1), Some(c1)) => {
+                        let r0 = min_r.unwrap_or(0);
+                        let c0 = min_c.unwrap_or(0);
+                        if r0 > r1 || c0 > c1 {
+                            None
+                        } else {
+                            Some((r0, c0, r1, c1))
+                        }
+                    }
+                    _ => None,
+                }
+            } else {
+                None
+            }
+        }
+    })
+}
+
+/// Fast path returning raw scalar 2D rows (`(string | number | boolean | null)[][]`)
+/// directly across N-API, bypassing `JsCellData`, `Cell`, and `Object.freeze`.
+#[allow(unsafe_code)]
+#[napi]
+pub fn workbook_sheet_rows_values_at(
+    handle: &External<WorkbookHandle>,
+    index: u32,
+    opts: JsRowQueryOptions,
+) -> Result<Vec<Vec<JsPrimitiveValue>>> {
+    let guard = handle
+        .inner
+        .lock()
+        .map_err(|_| ErrorDetails::internal_lock().into_napi_err())?;
+    let sheet = guard.workbook.sheets.get(index as usize).ok_or_else(|| {
+        ErrorDetails::simple(
+            "sheet_out_of_range",
+            format!("sheet index {index} out of range"),
+            "sheet_index",
+            None,
+        )
+        .into_napi_err()
+    })?;
+    let Some((r0, c0, r1, c1)) =
+        resolve_row_query_bounds(sheet, &opts).map_err(ErrorDetails::into_napi_err)?
+    else {
+        return Ok(Vec::new());
+    };
+    if opts.dense {
+        let row_count = u64::from(r1 - r0) + 1;
+        let col_count = u64::from(c1 - c0) + 1;
+        check_dense_cell_budget(row_count, col_count).map_err(ErrorDetails::into_napi_err)?;
+        let row_len = row_count as usize;
+        let col_len = col_count as usize;
+        let mut grid: Vec<Vec<JsPrimitiveValue>> = (0..row_len)
+            .map(|_| (0..col_len).map(|_| Either4::D(Null)).collect())
+            .collect();
+        for (row_idx, cells) in sheet.rows() {
+            if row_idx < r0 {
+                continue;
+            }
+            if row_idx > r1 {
+                break;
+            }
+            let r_off = (row_idx - r0) as usize;
+            for (col_idx, cell) in cells {
+                if col_idx < c0 || col_idx > c1 {
+                    continue;
+                }
+                let c_off = usize::from(col_idx - c0);
+                if let Some(slot) = grid.get_mut(r_off).and_then(|row| row.get_mut(c_off)) {
+                    *slot = cell_to_primitive(cell);
+                }
+            }
+        }
+        Ok(grid)
+    } else {
+        let mut out: Vec<Vec<JsPrimitiveValue>> = Vec::new();
+        for (row_idx, cells) in sheet.rows() {
+            if row_idx < r0 {
+                continue;
+            }
+            if row_idx > r1 {
+                break;
+            }
+            let row_vals: Vec<JsPrimitiveValue> = cells
+                .into_iter()
+                .filter(|(c, _)| *c >= c0 && *c <= c1)
+                .map(|(_, cell)| cell_to_primitive(cell))
+                .collect();
+            if !row_vals.is_empty() {
+                out.push(row_vals);
+            }
+        }
+        Ok(out)
+    }
+}
+
+/// Bounded cell query for `Sheet.rows({ valuesOnly: false, ... })`.
+#[allow(unsafe_code)]
+#[napi]
+pub fn workbook_sheet_rows_cells_at(
+    handle: &External<WorkbookHandle>,
+    index: u32,
+    opts: JsRowQueryOptions,
+) -> Result<JsRangeResult> {
+    let guard = handle
+        .inner
+        .lock()
+        .map_err(|_| ErrorDetails::internal_lock().into_napi_err())?;
+    let date1904 = guard.workbook.date1904;
+    let sheet = guard.workbook.sheets.get(index as usize).ok_or_else(|| {
+        ErrorDetails::simple(
+            "sheet_out_of_range",
+            format!("sheet index {index} out of range"),
+            "sheet_index",
+            None,
+        )
+        .into_napi_err()
+    })?;
+    let Some((r0, c0, r1, c1)) =
+        resolve_row_query_bounds(sheet, &opts).map_err(ErrorDetails::into_napi_err)?
+    else {
+        return Ok(JsRangeResult {
+            start_row: 0,
+            start_col: 0,
+            row_count: 0,
+            col_count: 0,
+            cells: Vec::new(),
+        });
+    };
+    let row_count = u64::from(r1 - r0) + 1;
+    let col_count = u64::from(c1 - c0) + 1;
+    if opts.dense {
+        check_dense_cell_budget(row_count, col_count).map_err(ErrorDetails::into_napi_err)?;
+    }
+    let cells = sheet
+        .display_cells_in_range(r0, c0, r1, c1)
+        .map(|c| cell_to_js_data(c.row, c.col, c.value, c.formatted.to_string(), date1904))
+        .collect();
+    Ok(JsRangeResult {
+        start_row: r0,
+        start_col: u32::from(c0),
+        row_count: row_count as u32,
+        col_count: col_count as u32,
+        cells,
+    })
+}
+
+/// Fast path returning headers and aligned row values for `Sheet.toObjects()` / `toJson()`.
+#[allow(unsafe_code)]
+#[napi]
+pub fn workbook_sheet_to_objects_data_at(
+    handle: &External<WorkbookHandle>,
+    index: u32,
+    header_row: u32,
+    raw: bool,
+    duplicate_headers: String,
+) -> Result<JsToObjectsData> {
+    if header_row > MAX_XLSX_ROW {
+        return Err(ErrorDetails::invalid_argument(
+            format!("headerRow must be between 0 and {MAX_XLSX_ROW}"),
+            "sheet",
+        )
+        .into_napi_err());
+    }
+    if !matches!(duplicate_headers.as_str(), "suffix" | "last" | "error") {
+        return Err(ErrorDetails::invalid_argument(
+            format!(
+                "unsupported duplicateHeaders policy {duplicate_headers:?}; expected 'suffix', 'last', or 'error'"
+            ),
+            "sheet",
+        )
+        .into_napi_err());
+    }
+    let guard = handle
+        .inner
+        .lock()
+        .map_err(|_| ErrorDetails::internal_lock().into_napi_err())?;
+    let sheet = guard.workbook.sheets.get(index as usize).ok_or_else(|| {
+        ErrorDetails::simple(
+            "sheet_out_of_range",
+            format!("sheet index {index} out of range"),
+            "sheet_index",
+            None,
+        )
+        .into_napi_err()
+    })?;
+    let Some((_, dc0, dr1, dc1)) = sheet.dimensions() else {
+        return Ok(JsToObjectsData {
+            headers: Vec::new(),
+            rows: Vec::new(),
+        });
+    };
+    if header_row > dr1 {
+        return Ok(JsToObjectsData {
+            headers: Vec::new(),
+            rows: Vec::new(),
+        });
+    }
+    let col_len = usize::from(dc1 - dc0) + 1;
+    let mut raw_headers = Vec::with_capacity(col_len);
+    for col in dc0..=dc1 {
+        let text = sheet
+            .formatted(header_row, col)
+            .filter(|s| !s.trim().is_empty())
+            .map(str::to_string)
+            .unwrap_or_else(|| format!("col_{}", usize::from(col) + 1));
+        raw_headers.push(text);
+    }
+    let headers = resolve_duplicate_headers(raw_headers, &duplicate_headers)
+        .map_err(ErrorDetails::into_napi_err)?;
+
+    let mut rows: Vec<Vec<JsPrimitiveValue>> = Vec::new();
+    let mut total_cells: u64 = 0;
+
+    if raw {
+        for (row_idx, cells) in sheet.rows() {
+            if row_idx <= header_row || cells.is_empty() {
+                continue;
+            }
+            total_cells = total_cells.saturating_add(col_len as u64);
+            if total_cells > MAX_DENSE_CELLS {
+                return Err(ErrorDetails::simple(
+                    "work_limit_exceeded",
+                    format!("toObjects extraction exceeds maximum {MAX_DENSE_CELLS} cells"),
+                    "output",
+                    Some(format!("dense cell limit is {MAX_DENSE_CELLS}")),
+                )
+                .into_napi_err());
+            }
+            let mut row_vals: Vec<JsPrimitiveValue> =
+                (0..col_len).map(|_| Either4::D(Null)).collect();
+            for (col_idx, cell) in cells {
+                if col_idx < dc0 || col_idx > dc1 {
+                    continue;
+                }
+                let c_off = usize::from(col_idx - dc0);
+                if let Some(slot) = row_vals.get_mut(c_off) {
+                    *slot = cell_to_primitive(cell);
+                }
+            }
+            rows.push(row_vals);
+        }
+    } else {
+        let mut current_row: Option<u32> = None;
+        for cell in sheet.display_cells() {
+            if cell.row <= header_row || cell.col < dc0 || cell.col > dc1 {
+                continue;
+            }
+            if current_row != Some(cell.row) {
+                total_cells = total_cells.saturating_add(col_len as u64);
+                if total_cells > MAX_DENSE_CELLS {
+                    return Err(ErrorDetails::simple(
+                        "work_limit_exceeded",
+                        format!("toObjects extraction exceeds maximum {MAX_DENSE_CELLS} cells"),
+                        "output",
+                        Some(format!("dense cell limit is {MAX_DENSE_CELLS}")),
+                    )
+                    .into_napi_err());
+                }
+                current_row = Some(cell.row);
+                rows.push((0..col_len).map(|_| Either4::D(Null)).collect());
+            }
+            let c_off = usize::from(cell.col - dc0);
+            if let Some(slot) = rows.last_mut().and_then(|row| row.get_mut(c_off)) {
+                *slot = Either4::A(cell.formatted.to_string());
+            }
+        }
+    }
+
+    Ok(JsToObjectsData { headers, rows })
+}
+
+/// Return legacy comments on the sheet at `index`.
+#[allow(unsafe_code)]
+#[napi]
+pub fn workbook_sheet_comments_at(
+    handle: &External<WorkbookHandle>,
+    index: u32,
+) -> Result<Vec<JsComment>> {
+    let guard = handle
+        .inner
+        .lock()
+        .map_err(|_| ErrorDetails::internal_lock().into_napi_err())?;
+    let sheet = guard.workbook.sheets.get(index as usize).ok_or_else(|| {
+        ErrorDetails::simple(
+            "sheet_out_of_range",
+            format!("sheet index {index} out of range"),
+            "sheet_index",
+            None,
+        )
+        .into_napi_err()
+    })?;
+    Ok(sheet
+        .comments()
+        .iter()
+        .map(|c| JsComment {
+            row: c.row,
+            col: u32::from(c.col),
+            text: c.text.clone(),
+            author: c.author.clone(),
+        })
+        .collect())
+}
+
+/// Return worksheet tables on the sheet at `index`.
+#[allow(unsafe_code)]
+#[napi]
+pub fn workbook_sheet_tables_at(
+    handle: &External<WorkbookHandle>,
+    index: u32,
+) -> Result<Vec<JsTableInfo>> {
+    let guard = handle
+        .inner
+        .lock()
+        .map_err(|_| ErrorDetails::internal_lock().into_napi_err())?;
+    let sheet = guard.workbook.sheets.get(index as usize).ok_or_else(|| {
+        ErrorDetails::simple(
+            "sheet_out_of_range",
+            format!("sheet index {index} out of range"),
+            "sheet_index",
+            None,
+        )
+        .into_napi_err()
+    })?;
+    Ok(sheet
+        .tables()
+        .iter()
+        .map(|t| JsTableInfo {
+            name: t.name.clone(),
+            first_row: t.range.0,
+            first_col: u32::from(t.range.1),
+            last_row: t.range.2,
+            last_col: u32::from(t.range.3),
+            columns: t.columns.clone(),
+            style: t.style.clone(),
+        })
+        .collect())
+}
+
+/// Return explicit column widths on the sheet at `index`.
+#[allow(unsafe_code)]
+#[napi]
+pub fn workbook_sheet_column_widths_at(
+    handle: &External<WorkbookHandle>,
+    index: u32,
+) -> Result<Vec<JsAxisMeasure>> {
+    let guard = handle
+        .inner
+        .lock()
+        .map_err(|_| ErrorDetails::internal_lock().into_napi_err())?;
+    let sheet = guard.workbook.sheets.get(index as usize).ok_or_else(|| {
+        ErrorDetails::simple(
+            "sheet_out_of_range",
+            format!("sheet index {index} out of range"),
+            "sheet_index",
+            None,
+        )
+        .into_napi_err()
+    })?;
+    Ok(sheet
+        .column_widths()
+        .iter()
+        .map(|(&col, &w)| JsAxisMeasure {
+            index: u32::from(col),
+            size: f64::from(w),
+        })
+        .collect())
+}
+
+/// Return explicit row heights on the sheet at `index`.
+#[allow(unsafe_code)]
+#[napi]
+pub fn workbook_sheet_row_heights_at(
+    handle: &External<WorkbookHandle>,
+    index: u32,
+) -> Result<Vec<JsAxisMeasure>> {
+    let guard = handle
+        .inner
+        .lock()
+        .map_err(|_| ErrorDetails::internal_lock().into_napi_err())?;
+    let sheet = guard.workbook.sheets.get(index as usize).ok_or_else(|| {
+        ErrorDetails::simple(
+            "sheet_out_of_range",
+            format!("sheet index {index} out of range"),
+            "sheet_index",
+            None,
+        )
+        .into_napi_err()
+    })?;
+    Ok(sheet
+        .row_heights()
+        .iter()
+        .map(|(&row, &h)| JsAxisMeasure {
+            index: row,
+            size: f64::from(h),
+        })
+        .collect())
+}
+
+/// Return sorted zero-based hidden row indices on the sheet at `index`.
+#[allow(unsafe_code)]
+#[napi]
+pub fn workbook_sheet_hidden_rows_at(
+    handle: &External<WorkbookHandle>,
+    index: u32,
+) -> Result<Vec<u32>> {
+    let guard = handle
+        .inner
+        .lock()
+        .map_err(|_| ErrorDetails::internal_lock().into_napi_err())?;
+    let sheet = guard.workbook.sheets.get(index as usize).ok_or_else(|| {
+        ErrorDetails::simple(
+            "sheet_out_of_range",
+            format!("sheet index {index} out of range"),
+            "sheet_index",
+            None,
+        )
+        .into_napi_err()
+    })?;
+    Ok(sheet.hidden_rows().iter().copied().collect())
+}
+
+/// Return sorted zero-based hidden column indices on the sheet at `index`.
+#[allow(unsafe_code)]
+#[napi]
+pub fn workbook_sheet_hidden_columns_at(
+    handle: &External<WorkbookHandle>,
+    index: u32,
+) -> Result<Vec<u32>> {
+    let guard = handle
+        .inner
+        .lock()
+        .map_err(|_| ErrorDetails::internal_lock().into_napi_err())?;
+    let sheet = guard.workbook.sheets.get(index as usize).ok_or_else(|| {
+        ErrorDetails::simple(
+            "sheet_out_of_range",
+            format!("sheet index {index} out of range"),
+            "sheet_index",
+            None,
+        )
+        .into_napi_err()
+    })?;
+    Ok(sheet
+        .hidden_columns()
+        .iter()
+        .map(|&c| u32::from(c))
+        .collect())
+}
+
+/// Return the autofilter range on the sheet at `index`, or `None`.
+#[allow(unsafe_code)]
+#[napi]
+pub fn workbook_sheet_autofilter_range_at(
+    handle: &External<WorkbookHandle>,
+    index: u32,
+) -> Result<Option<JsMergedRange>> {
+    let guard = handle
+        .inner
+        .lock()
+        .map_err(|_| ErrorDetails::internal_lock().into_napi_err())?;
+    let sheet = guard.workbook.sheets.get(index as usize).ok_or_else(|| {
+        ErrorDetails::simple(
+            "sheet_out_of_range",
+            format!("sheet index {index} out of range"),
+            "sheet_index",
+            None,
+        )
+        .into_napi_err()
+    })?;
+    Ok(sheet
+        .autofilter_range()
+        .map(|(r0, c0, r1, c1)| JsMergedRange {
+            first_row: r0,
+            first_col: u32::from(c0),
+            last_row: r1,
+            last_col: u32::from(c1),
+        }))
+}
+
+/// Return the worksheet tab color as `"#RRGGBB"` on the sheet at `index`, or `None`.
+#[allow(unsafe_code)]
+#[napi]
+pub fn workbook_sheet_tab_color_at(
+    handle: &External<WorkbookHandle>,
+    index: u32,
+) -> Result<Option<String>> {
+    let guard = handle
+        .inner
+        .lock()
+        .map_err(|_| ErrorDetails::internal_lock().into_napi_err())?;
+    let sheet = guard.workbook.sheets.get(index as usize).ok_or_else(|| {
+        ErrorDetails::simple(
+            "sheet_out_of_range",
+            format!("sheet index {index} out of range"),
+            "sheet_index",
+            None,
+        )
+        .into_napi_err()
+    })?;
+    Ok(sheet.tab_color().map(|c| {
+        let [r, g, b] = c.as_rgb();
+        format!("#{r:02X}{g:02X}{b:02X}")
+    }))
+}
+
 /// Return merged cell ranges for the sheet at `index`.
 #[allow(unsafe_code)]
 #[napi]
@@ -1566,7 +2493,7 @@ pub fn workbook_sheet_write(
         Some(fmt) => sheet.write_with_format(row, col, cell, fmt),
         None => sheet.write(row, col, cell),
     }
-    guard.source_bytes = None;
+    guard.package_inventory = None;
     Ok(())
 }
 
@@ -1615,7 +2542,7 @@ pub fn workbook_sheet_write_formula(
         Some(fmt) => sheet.write_formula_with_format(row, col, normalized, cached_cell, fmt),
         None => sheet.write_formula(row, col, normalized, cached_cell),
     }
-    guard.source_bytes = None;
+    guard.package_inventory = None;
     Ok(())
 }
 
@@ -1667,7 +2594,7 @@ pub fn workbook_sheet_write_rich_text(
         Some(fmt) => sheet.write_rich_with_format(row, col, parsed_runs, fmt),
         None => sheet.write_rich(row, col, parsed_runs),
     }
-    guard.source_bytes = None;
+    guard.package_inventory = None;
     Ok(())
 }
 
@@ -1710,7 +2637,7 @@ pub fn workbook_sheet_write_url(
         Some(fmt) => sheet.write_url_with_text_and_format(row, col, &url, display, fmt),
         None => sheet.write_url(row, col, &url, display),
     }
-    guard.source_bytes = None;
+    guard.package_inventory = None;
     Ok(())
 }
 
@@ -1745,7 +2672,7 @@ pub fn workbook_sheet_merge(
             .into_napi_err()
         })?;
     sheet.merge(first_row, c0, last_row, c1);
-    guard.source_bytes = None;
+    guard.package_inventory = None;
     Ok(())
 }
 
@@ -1792,7 +2719,7 @@ pub fn workbook_sheet_merge_range(
             sheet.write(first_row, c0, value);
         }
     }
-    guard.source_bytes = None;
+    guard.package_inventory = None;
     Ok(())
 }
 
@@ -1832,7 +2759,7 @@ pub fn workbook_sheet_set_column_width(
             .into_napi_err()
         })?;
     sheet.set_col_width(col, width_f32);
-    guard.source_bytes = None;
+    guard.package_inventory = None;
     Ok(())
 }
 
@@ -1871,7 +2798,7 @@ pub fn workbook_sheet_set_row_height(
             .into_napi_err()
         })?;
     sheet.set_row_height(row, points_f32);
-    guard.source_bytes = None;
+    guard.package_inventory = None;
     Ok(())
 }
 
@@ -1903,7 +2830,7 @@ pub fn workbook_sheet_freeze_panes(
             .into_napi_err()
         })?;
     sheet.freeze_panes(row, col);
-    guard.source_bytes = None;
+    guard.package_inventory = None;
     Ok(())
 }
 
@@ -1938,7 +2865,7 @@ pub fn workbook_sheet_set_autofilter(
             .into_napi_err()
         })?;
     sheet.autofilter(first_row, c0, last_row, c1);
-    guard.source_bytes = None;
+    guard.package_inventory = None;
     Ok(())
 }
 
@@ -1964,7 +2891,7 @@ pub fn workbook_sheet_hide(handle: &External<WorkbookHandle>, index: u32) -> Res
             .into_napi_err()
         })?;
     sheet.hide();
-    guard.source_bytes = None;
+    guard.package_inventory = None;
     Ok(())
 }
 
@@ -1990,7 +2917,7 @@ pub fn workbook_sheet_hide_very(handle: &External<WorkbookHandle>, index: u32) -
             .into_napi_err()
         })?;
     sheet.hide_very();
-    guard.source_bytes = None;
+    guard.package_inventory = None;
     Ok(())
 }
 
@@ -2031,7 +2958,7 @@ pub fn workbook_sheet_set_tab_color(
             .into_napi_err()
         })?;
     sheet.set_tab_color(parsed);
-    guard.source_bytes = None;
+    guard.package_inventory = None;
     Ok(())
 }
 
@@ -2057,6 +2984,6 @@ pub fn workbook_sheet_set_autofit(handle: &External<WorkbookHandle>, index: u32)
             .into_napi_err()
         })?;
     sheet.set_autofit();
-    guard.source_bytes = None;
+    guard.package_inventory = None;
     Ok(())
 }

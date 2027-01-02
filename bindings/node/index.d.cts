@@ -7,6 +7,9 @@ export type SheetType = "worksheet" | "chart" | "dialog" | "macro" | "vba";
 export type SheetVisible = "visible" | "hidden" | "very_hidden";
 export type CellKind = "text" | "number" | "date" | "boolean" | "error";
 export type CellScalar = string | number | boolean;
+export type CellWriteValue = CellScalar | Date;
+export type DuplicateHeaderPolicy = "suffix" | "last" | "error";
+export type RangeInput = readonly [number, number, number, number] | string;
 export type ColorInput = string | readonly [number, number, number];
 export type HAlign = "left" | "center" | "right";
 export type VAlign = "top" | "center" | "middle" | "bottom";
@@ -200,6 +203,36 @@ export interface SheetMetadata {
   readonly visible: SheetVisible;
 }
 
+export interface Comment {
+  readonly row: number;
+  readonly col: number;
+  readonly text: string;
+  readonly author: string | null;
+}
+
+export interface TableInfo {
+  readonly name: string;
+  readonly range: [number, number, number, number];
+  readonly columns: string[];
+  readonly style: string | null;
+}
+
+export interface SheetRowsOptions {
+  readonly dense?: boolean;
+  readonly valuesOnly?: boolean;
+  readonly minRow?: number;
+  readonly maxRow?: number;
+  readonly minCol?: number;
+  readonly maxCol?: number;
+}
+
+export interface SheetToObjectsOptions {
+  readonly headerRow?: number;
+  readonly raw?: boolean;
+  readonly defval?: CellScalar | null;
+  readonly duplicateHeaders?: DuplicateHeaderPolicy;
+}
+
 export interface ReadWorksheetCellsOptions {
   readonly sheet?: SheetSelector;
   readonly sheetName?: string;
@@ -245,6 +278,7 @@ export declare class Cell {
   readonly cachedValue: CellScalar | null;
   readonly isFormula: boolean;
   asDatetimeTuple(): [number, number, number, number, number, number] | null;
+  asDate(): Date | null;
 }
 
 export declare class Sheet {
@@ -257,7 +291,25 @@ export declare class Sheet {
   readonly maxCol: number | null;
   cells(): Cell[];
   rows(): Cell[][];
+  rows(options: SheetRowsOptions & { readonly valuesOnly: true; readonly dense: true }): Array<Array<CellScalar | null>>;
+  rows(options: SheetRowsOptions & { readonly valuesOnly: true; readonly dense?: false }): CellScalar[][];
+  rows(options: SheetRowsOptions & { readonly valuesOnly?: false; readonly dense: true }): Array<Array<Cell | null>>;
+  rows(options: SheetRowsOptions & { readonly valuesOnly?: false; readonly dense?: false }): Cell[][];
+  rows(options: SheetRowsOptions): Array<Array<Cell | CellScalar | null>>;
+  toObjects(options?: SheetToObjectsOptions): Array<Record<string, CellScalar | null>>;
+  toJson(options?: SheetToObjectsOptions): Array<Record<string, CellScalar | null>>;
+  cell(address: string): Cell | null;
   cell(row: number, col: number): Cell | null;
+  range(a1Range: string): Array<Array<Cell | null>>;
+  [Symbol.iterator](): IterableIterator<Cell[]>;
+  comments(): Comment[];
+  tables(): TableInfo[];
+  columnWidths(): Record<number, number>;
+  rowHeights(): Record<number, number>;
+  hiddenRows(): number[];
+  hiddenColumns(): number[];
+  autofilterRange(): [number, number, number, number] | null;
+  tabColor(): string | null;
   mergedRanges(): Array<[number, number, number, number]>;
   hyperlinks(): Array<[number, number, string]>;
   text(): Promise<string>;
@@ -268,7 +320,7 @@ export declare class Sheet {
   toHtmlSync(options?: SheetMarkupExportOptions): string;
   toMarkdown(options?: SheetMarkupExportOptions): Promise<string>;
   toMarkdownSync(options?: SheetMarkupExportOptions): string;
-  write(row: number, col: number, value: CellScalar, format?: Format | FormatOptions): void;
+  write(row: number, col: number, value: CellWriteValue, format?: Format | FormatOptions): void;
   writeDate(row: number, col: number, serial: number, format?: Format | FormatOptions): void;
   writeFormula(
     row: number,
@@ -328,6 +380,7 @@ export declare class Workbook {
   sheetNames(): string[];
   sheets(): Sheet[];
   sheet(selector: SheetSelector): Sheet;
+  [Symbol.iterator](): IterableIterator<Sheet>;
   text(): Promise<string>;
   textSync(): string;
   reportJson(): Promise<string>;
@@ -338,7 +391,11 @@ export declare class Workbook {
   setProperties(patch: DocumentPropertiesPatch): void;
   definedNames(): Array<[string, string]>;
   localDefinedNames(): Array<[string, string, string]>;
+  tableNames(): string[];
   evaluateCell(sheetName: string, row: number, col: number): FormulaEvaluation;
+  evaluateCells(
+    targets: readonly (readonly [string, number, number])[]
+  ): FormulaEvaluation[];
   toCsv(options?: CsvExportOptions): Promise<string>;
   toCsvSync(options?: CsvExportOptions): string;
   toHtml(options?: MarkupExportOptions): Promise<string>;
@@ -371,14 +428,14 @@ export declare class Spreadsheet {
    * `save()` and reopen to inspect edited values.
    */
   workbook(): Workbook;
-  setCell(sheetName: string, row: number, col: number, value: CellScalar): void;
+  setCell(sheetName: string, row: number, col: number, value: CellWriteValue): void;
   setCellDate(sheetName: string, row: number, col: number, serial: number): void;
   setCellError(sheetName: string, row: number, col: number, error: string): void;
   setCellRange(
     sheetName: string,
     startRow: number,
     startCol: number,
-    values: readonly (readonly (CellScalar | null | undefined)[])[]
+    values: readonly (readonly (CellWriteValue | null | undefined)[])[]
   ): void;
   setFormula(
     sheetName: string,
@@ -398,7 +455,7 @@ export declare class Spreadsheet {
     endRow: number,
     endCol: number
   ): void;
-  appendRow(sheetName: string, values: readonly CellScalar[]): number;
+  appendRow(sheetName: string, values: readonly CellWriteValue[]): number;
   mergeCells(
     sheetName: string,
     firstRow: number,
@@ -425,6 +482,20 @@ export declare class Spreadsheet {
   setSheetVisibility(sheetName: string, visible: SheetVisible): void;
   setActiveSheet(sheetName: string): void;
   setDefinedName(name: string, refersTo: string): void;
+  setComment(
+    sheetName: string,
+    row: number,
+    col: number,
+    text: string,
+    author?: string | null
+  ): void;
+  deleteComment(sheetName: string, row: number, col: number): void;
+  setExternalHyperlink(sheetName: string, row: number, col: number, target: string): void;
+  setInternalHyperlink(sheetName: string, row: number, col: number, location: string): void;
+  deleteHyperlink(sheetName: string, row: number, col: number): void;
+  setSheetTabColor(sheetName: string, color: ColorInput): void;
+  setPrintArea(sheetName: string, area: RangeInput | null): void;
+  setTableRange(sheetName: string, tableName: string, range: RangeInput): void;
   setDocumentProperties(patch: DocumentPropertiesPatch): void;
   transaction<T>(fn: (spreadsheet: Spreadsheet) => T | Promise<T>): Promise<T>;
   transactionSync<T>(fn: (spreadsheet: Spreadsheet) => T): T;
@@ -476,6 +547,10 @@ export declare function openPath(path: PathLike, options?: OpenOptions): Promise
 export declare function openPathSync(path: PathLike, options?: OpenOptions): Workbook;
 export declare function extractText(data: Uint8Array, options?: OpenOptions): Promise<string>;
 export declare function extractTextSync(data: Uint8Array, options?: OpenOptions): string;
+export declare function extractTextPath(path: PathLike, options?: OpenOptions): Promise<string>;
+export declare function extractTextPathSync(path: PathLike, options?: OpenOptions): string;
+export declare function excelSerialToDatetime(serial: number, date1904?: boolean): Date | null;
+export declare function dateToExcelSerial(date: Date, date1904?: boolean): number;
 export declare function openEditable(
   data: Uint8Array,
   options?: OpenOptions

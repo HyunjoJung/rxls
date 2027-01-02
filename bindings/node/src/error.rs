@@ -2,6 +2,7 @@
 
 #![forbid(unsafe_code)]
 
+use std::collections::HashSet;
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 
@@ -751,6 +752,267 @@ pub(crate) fn normalized_path(path: &Path) -> PathBuf {
     absolute
 }
 
+/// Days from 1970-01-01 for a proleptic-Gregorian date (Howard Hinnant).
+fn days_from_civil(y: i64, m: u32, d: u32) -> i64 {
+    let y = if m <= 2 { y - 1 } else { y };
+    let era = if y >= 0 { y } else { y - 399 } / 400;
+    let yoe = y - era * 400;
+    let doy = (153 * (if m > 2 { m - 3 } else { m + 9 }) as i64 + 2) / 5 + i64::from(d) - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146_097 + doe - 719_468
+}
+
+/// Convert validated calendar date/time parts to an Excel serial number,
+/// honoring the 1900 (including Excel's phantom 1900-02-29 leap day) vs 1904
+/// date system.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn datetime_parts_to_excel_serial(
+    year: i64,
+    month: u32,
+    day: u32,
+    hour: u32,
+    minute: u32,
+    second: u32,
+    millisecond: u32,
+    date1904: bool,
+) -> Result<f64, ErrorDetails> {
+    if !(1..=9999).contains(&year) || !(1..=12).contains(&month) {
+        return Err(ErrorDetails::invalid_argument(
+            format!("date {year:04}-{month:02}-{day:02} is outside Excel's supported range (0001-01-01..=9999-12-31)"),
+            "cell",
+        ));
+    }
+    let leap = (year % 4 == 0 && year % 100 != 0) || year % 400 == 0;
+    let max_day = match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 => {
+            if leap {
+                29
+            } else {
+                28
+            }
+        }
+        _ => 0,
+    };
+    if day < 1 || day > max_day {
+        return Err(ErrorDetails::invalid_argument(
+            format!("invalid calendar date {year:04}-{month:02}-{day:02}"),
+            "cell",
+        ));
+    }
+    if hour > 23 || minute > 59 || second > 59 || millisecond >= 1_000 {
+        return Err(ErrorDetails::invalid_argument(
+            "invalid time-of-day component",
+            "cell",
+        ));
+    }
+
+    let days = days_from_civil(year, month, day);
+    let serial_days = if date1904 {
+        days - days_from_civil(1904, 1, 1)
+    } else if days >= days_from_civil(1900, 3, 1) {
+        days - days_from_civil(1899, 12, 30)
+    } else if days >= days_from_civil(1899, 12, 31) {
+        days - days_from_civil(1899, 12, 31)
+    } else {
+        days - days_from_civil(1899, 12, 30)
+    };
+    let time_seconds = f64::from(hour) * 3600.0
+        + f64::from(minute) * 60.0
+        + f64::from(second)
+        + f64::from(millisecond) / 1_000.0;
+    let serial = (serial_days as f64) + (time_seconds / 86_400.0);
+    if !serial.is_finite() {
+        return Err(ErrorDetails::invalid_argument(
+            "computed Excel date serial is not finite",
+            "cell",
+        ));
+    }
+    Ok(serial)
+}
+
+/// Lightweight OOXML package feature inventory extracted at workbook open time
+/// so raw input bytes can be dropped immediately without losing `WorkbookReport`
+/// parity.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct PackageInventory {
+    pub(crate) pivot_tables: usize,
+    pub(crate) vba_project: bool,
+    pub(crate) threaded_comments: usize,
+    pub(crate) external_links: usize,
+    pub(crate) custom_xml: usize,
+}
+
+impl PackageInventory {
+    /// Merge these package counters and derived warnings into a `WorkbookReport`
+    /// produced by `WorkbookReport::from_workbook`, matching
+    /// `WorkbookReport::from_workbook_with_package` byte-for-byte.
+    pub(crate) fn apply_to_report(self, report: &mut rxls::WorkbookReport) {
+        report.features.pivot_tables = self.pivot_tables;
+        report.features.vba_project = self.vba_project;
+        report.features.threaded_comments = self.threaded_comments;
+        report.features.external_links = self.external_links;
+        report.features.custom_xml = self.custom_xml;
+        if self.vba_project
+            && !report
+                .warnings
+                .iter()
+                .any(|w| w == "MacrosPresentNotExecuted")
+        {
+            report.warnings.push("MacrosPresentNotExecuted".to_string());
+        }
+        if self.pivot_tables > 0
+            && !report
+                .warnings
+                .iter()
+                .any(|w| w == "PivotTablesPreservedNotModeled")
+        {
+            report
+                .warnings
+                .push("PivotTablesPreservedNotModeled".to_string());
+        }
+    }
+}
+
+/// Extract lightweight OOXML package feature counters directly from a ZIP
+/// central directory without inflating payloads or retaining the raw file bytes.
+pub(crate) fn extract_package_inventory(bytes: &[u8]) -> Option<PackageInventory> {
+    const EOCD_SIG: [u8; 4] = [0x50, 0x4B, 0x05, 0x06];
+    const CD_SIG: [u8; 4] = [0x50, 0x4B, 0x01, 0x02];
+    const MAX_ENTRIES: usize = 65_536;
+    const MAX_NAME_LEN: usize = 4096;
+    const MAX_PART: u64 = 64 << 20;
+    const MAX_TOTAL: u64 = 512 << 20;
+
+    if !bytes.starts_with(b"PK") || bytes.len() < 22 {
+        return None;
+    }
+
+    let search_start = bytes.len().saturating_sub(22 + 65_535);
+    let mut eocd_pos = None;
+    let mut pos = bytes.len() - 22;
+    loop {
+        if pos.checked_add(4).and_then(|end| bytes.get(pos..end)) == Some(&EOCD_SIG) {
+            let comment_len = u16::from_le_bytes([bytes[pos + 20], bytes[pos + 21]]) as usize;
+            if pos.checked_add(22).and_then(|v| v.checked_add(comment_len)) == Some(bytes.len()) {
+                eocd_pos = Some(pos);
+                break;
+            }
+        }
+        if pos == search_start {
+            break;
+        }
+        pos -= 1;
+    }
+    let eocd = eocd_pos?;
+    let entry_count_raw = u16::from_le_bytes([bytes[eocd + 10], bytes[eocd + 11]]);
+    let cd_offset_raw = u32::from_le_bytes([
+        bytes[eocd + 16],
+        bytes[eocd + 17],
+        bytes[eocd + 18],
+        bytes[eocd + 19],
+    ]);
+
+    if entry_count_raw == u16::MAX || cd_offset_raw == u32::MAX {
+        let empty = rxls::Workbook::new();
+        let rep = rxls::WorkbookReport::from_workbook_with_package("xlsx", &empty, bytes);
+        return Some(PackageInventory {
+            pivot_tables: rep.features.pivot_tables,
+            vba_project: rep.features.vba_project,
+            threaded_comments: rep.features.threaded_comments,
+            external_links: rep.features.external_links,
+            custom_xml: rep.features.custom_xml,
+        });
+    }
+
+    let entry_count = usize::from(entry_count_raw);
+    if entry_count > MAX_ENTRIES {
+        return None;
+    }
+    let mut cursor = cd_offset_raw as usize;
+    let mut total_uncompressed: u64 = 0;
+    let mut seen_exact: HashSet<String> = HashSet::new();
+    let mut inv = PackageInventory::default();
+
+    for _ in 0..entry_count {
+        if cursor.checked_add(4).and_then(|end| bytes.get(cursor..end)) != Some(&CD_SIG) {
+            return None;
+        }
+        let header_end = cursor.checked_add(46)?;
+        if header_end > bytes.len() {
+            return None;
+        }
+        let version_made_by = u16::from_le_bytes([bytes[cursor + 4], bytes[cursor + 5]]);
+        let method = u16::from_le_bytes([bytes[cursor + 10], bytes[cursor + 11]]);
+        if method != 0 && method != 8 {
+            return None;
+        }
+        let uncompressed_size = u64::from(u32::from_le_bytes([
+            bytes[cursor + 24],
+            bytes[cursor + 25],
+            bytes[cursor + 26],
+            bytes[cursor + 27],
+        ]));
+        let name_len = u16::from_le_bytes([bytes[cursor + 28], bytes[cursor + 29]]) as usize;
+        let extra_len = u16::from_le_bytes([bytes[cursor + 30], bytes[cursor + 31]]) as usize;
+        let comment_len = u16::from_le_bytes([bytes[cursor + 32], bytes[cursor + 33]]) as usize;
+        let ext_attr = u32::from_le_bytes([
+            bytes[cursor + 38],
+            bytes[cursor + 39],
+            bytes[cursor + 40],
+            bytes[cursor + 41],
+        ]);
+        if name_len > MAX_NAME_LEN {
+            return None;
+        }
+        let name_end = header_end.checked_add(name_len)?;
+        let name_bytes = bytes.get(header_end..name_end)?;
+        let next = name_end.checked_add(extra_len)?.checked_add(comment_len)?;
+        cursor = next;
+
+        let raw_name = String::from_utf8_lossy(name_bytes).into_owned();
+        if raw_name.ends_with('/') {
+            continue;
+        }
+        let is_unix = (version_made_by >> 8) == 3;
+        if is_unix && (((ext_attr >> 16) & 0o170000) == 0o120000) {
+            continue;
+        }
+        if uncompressed_size > MAX_PART {
+            return None;
+        }
+        total_uncompressed = total_uncompressed.checked_add(uncompressed_size)?;
+        if total_uncompressed > MAX_TOTAL {
+            return None;
+        }
+        if !seen_exact.insert(raw_name.clone()) {
+            continue;
+        }
+        let norm = raw_name
+            .replace('\\', "/")
+            .trim_start_matches('/')
+            .to_ascii_lowercase();
+        if norm == "xl/vbaproject.bin" {
+            inv.vba_project = true;
+        } else if norm.starts_with("xl/pivottables/pivottable") && norm.ends_with(".xml") {
+            inv.pivot_tables += 1;
+        } else if norm.starts_with("xl/threadedcomments/threadedcomment") && norm.ends_with(".xml")
+        {
+            inv.threaded_comments += 1;
+        } else if norm.starts_with("xl/externallinks/externallink") && norm.ends_with(".xml") {
+            inv.external_links += 1;
+        } else if norm.starts_with("customxml/item")
+            && norm.ends_with(".xml")
+            && !norm.starts_with("customxml/itemprops")
+        {
+            inv.custom_xml += 1;
+        }
+    }
+
+    Some(inv)
+}
+
 /// Compare two normalized paths for equality, respecting case-insensitivity on Windows.
 pub(crate) fn paths_refer_to_same_file(a: &Path, b: &Path) -> bool {
     let na = normalized_path(a);
@@ -800,5 +1062,44 @@ mod tests {
         wb.add_sheet("S").write(0, 0, "hello");
         let bytes = wb.to_xlsx();
         assert_eq!(detect_format(&bytes, None), "xlsx");
+    }
+
+    #[test]
+    fn datetime_serial_roundtrips_1900_and_1904() {
+        assert_eq!(
+            datetime_parts_to_excel_serial(1900, 1, 1, 0, 0, 0, 0, false).unwrap(),
+            1.0
+        );
+        assert_eq!(
+            datetime_parts_to_excel_serial(1900, 2, 28, 0, 0, 0, 0, false).unwrap(),
+            59.0
+        );
+        assert_eq!(
+            datetime_parts_to_excel_serial(1900, 3, 1, 0, 0, 0, 0, false).unwrap(),
+            61.0
+        );
+        let s1900 = datetime_parts_to_excel_serial(2024, 3, 15, 12, 30, 0, 0, false).unwrap();
+        assert!((s1900 - (45366.0 + 12.5 / 24.0)).abs() < 1e-12);
+        let dt = rxls::excel_serial_to_datetime(s1900, false).unwrap();
+        assert_eq!(
+            (dt.year, dt.month, dt.day, dt.hour, dt.minute, dt.second),
+            (2024, 3, 15, 12, 30, 0)
+        );
+        let s1904 = datetime_parts_to_excel_serial(2024, 3, 15, 0, 0, 0, 0, true).unwrap();
+        assert_eq!(s1904, 43904.0);
+        let dt4 = rxls::excel_serial_to_datetime(s1904, true).unwrap();
+        assert_eq!((dt4.year, dt4.month, dt4.day), (2024, 3, 15));
+    }
+
+    #[test]
+    fn package_inventory_matches_from_workbook_with_package() {
+        let mut wb = rxls::Workbook::new();
+        wb.add_sheet("S").write(0, 0, "ok");
+        let bytes = wb.to_xlsx();
+        let inv = extract_package_inventory(&bytes).unwrap();
+        let mut via_inv = rxls::WorkbookReport::from_workbook("xlsx", &wb);
+        inv.apply_to_report(&mut via_inv);
+        let via_pkg = rxls::WorkbookReport::from_workbook_with_package("xlsx", &wb, &bytes);
+        assert_eq!(via_inv.to_json(), via_pkg.to_json());
     }
 }
