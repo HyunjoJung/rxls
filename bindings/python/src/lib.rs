@@ -27,14 +27,13 @@ mod reader;
 mod spreadsheet;
 mod workbook;
 
-use std::fs::File;
 use std::io::Cursor;
 
 use pyo3::prelude::*;
 
 use crate::error::{
     check_zip_declared_inflated_bytes, detect_format, extract_bytes_like, extract_path,
-    normalized_path, read_bounded_file, ErrorDetails,
+    normalized_path, open_regular_file, read_bounded_file, ErrorDetails,
 };
 use crate::format::PyFormat;
 use crate::options::PyOpenOptions;
@@ -82,7 +81,7 @@ fn validate_editable_options(
     options: Option<&PyOpenOptions>,
 ) -> Result<EditableOptions, ErrorDetails> {
     let defaults = rxls::OpenOptions::default();
-    let Some(opts) = options.map(PyOpenOptions::as_rust) else {
+    let Some(py_opts) = options else {
         return Ok(EditableOptions {
             max_inflated_bytes: defaults.inflated_bytes_limit(),
             max_sheets: defaults.sheet_limit(),
@@ -90,31 +89,38 @@ fn validate_editable_options(
             enforce_tighter_sheets: false,
         });
     };
-    if opts.codepage_override().is_some() {
+    let opts = py_opts.as_rust();
+    if py_opts.has_explicit_codepage() || opts.codepage_override().is_some() {
         return Err(ErrorDetails::invalid_argument(
             "codepage override is not supported by open_editable; use open() for legacy BIFF5/7 reading",
             "options",
         ));
     }
-    if opts.selected_sheet_names().is_some() {
+    if py_opts.has_explicit_sheet_names() || opts.selected_sheet_names().is_some() {
         return Err(ErrorDetails::invalid_argument(
             "sheet_names filtering is not supported by open_editable because package-preserving edits retain the full workbook",
             "options",
         ));
     }
-    if opts.retained_bytes_limit() != defaults.retained_bytes_limit() {
+    if py_opts.has_explicit_max_retained_bytes()
+        || opts.retained_bytes_limit() != defaults.retained_bytes_limit()
+    {
         return Err(ErrorDetails::invalid_argument(
             "max_retained_bytes is not supported by open_editable; use open() for bounded read-only DOM loading",
             "options",
         ));
     }
-    if opts.style_bytes_limit() != defaults.style_bytes_limit() {
+    if py_opts.has_explicit_max_style_bytes()
+        || opts.style_bytes_limit() != defaults.style_bytes_limit()
+    {
         return Err(ErrorDetails::invalid_argument(
             "max_style_bytes is not supported by open_editable",
             "options",
         ));
     }
-    if opts.image_bytes_limit() != defaults.image_bytes_limit() {
+    if py_opts.has_explicit_max_image_bytes()
+        || opts.image_bytes_limit() != defaults.image_bytes_limit()
+    {
         return Err(ErrorDetails::invalid_argument(
             "max_image_bytes is not supported by open_editable",
             "options",
@@ -333,8 +339,7 @@ fn open_reader_path(
     let opts = options.map(|o| o.as_rust().clone()).unwrap_or_default();
     let reader = py
         .detach(move || {
-            let file = File::open(&file_path)
-                .map_err(|e| ErrorDetails::io_error("failed to open workbook file", &e))?;
+            let file = open_regular_file(&file_path)?;
             rxls::WorkbookReader::open_with_options(ReaderSource::File(file), &opts)
                 .map_err(|e| ErrorDetails::from_rxls_error(&e))
         })

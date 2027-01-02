@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import os
 from types import TracebackType
-from typing import Any, Literal, Optional, Sequence, Tuple, Union
+from typing import Literal, Optional, Sequence, Tuple, TypedDict, Union
 
 __version__: str
 DEFAULT_EXPORT_MAX_BYTES: int
@@ -13,18 +13,159 @@ BytesLike = Union[bytes, bytearray, memoryview]
 PathLike = Union[str, os.PathLike[str]]
 ColorLike = Union[str, Tuple[int, int, int]]
 ScalarValue = Union[str, int, float, bool]
-CellValue = Union[str, float, bool, None]
-CellKind = Literal["text", "number", "date", "boolean", "error", "empty"]
+CellValue = Union[str, float, bool]
+CellKind = Literal["text", "number", "date", "boolean", "error"]
+WorkbookFormat = Union[Literal["xls", "xlsx", "xlsm", "xlsb", "ods"], str]
 SheetType = Literal["worksheet", "chart", "dialog", "macro", "vba"]
 SheetVisibility = Literal["visible", "hidden", "very_hidden"]
+HAlign = Literal["left", "center", "right"]
+VAlign = Literal["top", "center", "middle", "bottom"]
+BorderStyle = Literal["none", "thin", "medium", "thick", "double"]
 CsvNewline = Literal["lf", "crlf", "\n", "\r\n"]
 CsvFormulaPolicy = Literal["preserve", "escape"]
+ReadOnlyReason = Literal[
+    "legacy_biff",
+    "binary_package",
+    "open_document",
+    "package_metadata_loss",
+]
+RxlsErrorKind = Union[
+    Literal[
+        "not_ole2",
+        "legacy_biff",
+        "cfb",
+        "invalid_cfb",
+        "missing_workbook",
+        "biff",
+        "zip",
+        "unsupported_compression",
+        "xml",
+        "encrypted",
+        "encrypted_package",
+        "encrypted_open_document",
+        "no_text",
+        "sheet_out_of_range",
+        "invalid_export_delimiter",
+        "output_too_large",
+        "work_limit_exceeded",
+        "export_error",
+        "cell_out_of_grid",
+        "cell_under_merged_range",
+        "non_finite_number",
+        "invalid_formula_cached_value",
+        "invalid_hyperlink_target",
+        "cell_text_too_long",
+        "invalid_sheet_name",
+        "duplicate_sheet_name",
+        "unknown_defined_name_sheet",
+        "too_many_sheets",
+        "merge_out_of_grid",
+        "write_error",
+        "invalid_argument",
+        "overwrite_refused",
+        "io_error",
+        "read_only",
+        "internal_error",
+        "input_too_large",
+        "unknown",
+    ],
+    str,
+]
 RichTextRun = Union[str, Tuple[str, Optional["Format"]]]
+
+class DocumentProperties(TypedDict):
+    """Workbook document properties returned by ``Workbook.properties()``."""
+
+    title: Optional[str]
+    subject: Optional[str]
+    creator: Optional[str]
+    keywords: Optional[str]
+    description: Optional[str]
+    last_modified_by: Optional[str]
+    company: Optional[str]
+    created: Optional[str]
+
+class FormulaEvaluation(TypedDict):
+    """Formula evaluation result returned by ``Workbook.evaluate_cell()``."""
+
+    status: Literal["computed", "fallback"]
+    kind: Union[CellKind, Literal["empty"]]
+    value: Optional[CellValue]
+    reason: Optional[str]
+
+class SheetMetadata(TypedDict):
+    """Worksheet metadata entry returned by ``WorkbookReader.sheet_metadata()``."""
+
+    name: str
+    sheet_type: SheetType
+    visible: SheetVisibility
+
+class WorkbookReportStats(TypedDict):
+    """Workbook-level numeric counters inside ``WorkbookReport``."""
+
+    sheets: int
+    cells: int
+    formulas: int
+    text_truncated: bool
+
+class WorkbookReportFeatures(TypedDict):
+    """Workbook and package feature inventory inside ``WorkbookReport``."""
+
+    comments: int
+    data_validations: int
+    tables: int
+    merged_ranges: int
+    hyperlinks: int
+    images: int
+    charts: int
+    sparklines: int
+    conditional_formatting: int
+    hidden_sheets: int
+    frozen_panes: int
+    page_setup: int
+    protection: int
+    pivot_tables: int
+    vba_project: bool
+    threaded_comments: int
+    external_links: int
+    custom_xml: int
+
+class WorkbookReportEvaluation(TypedDict):
+    """Formula evaluation summary inside ``WorkbookReport``."""
+
+    computed: int
+    errors: int
+    cached: int
+    unsupported: int
+    truncated: bool
+    by_reason: dict[str, int]
+
+class WorkbookReportProvenance(TypedDict):
+    """Parse provenance summary inside ``WorkbookReport``."""
+
+    container: str
+    recoveries: list[str]
+    recoveries_truncated: bool
+    partial: bool
+
+class WorkbookReport(TypedDict):
+    """Deterministic diagnose report returned by ``Workbook.report()``."""
+
+    schema_version: int
+    format: WorkbookFormat
+    stats: WorkbookReportStats
+    properties: DocumentProperties
+    defined_names_count: int
+    local_defined_names_count: int
+    features: WorkbookReportFeatures
+    evaluation: WorkbookReportEvaluation
+    provenance: WorkbookReportProvenance
+    warnings: list[str]
 
 class RxlsError(Exception):
     """Typed exception raised by rxls for parse, export, authoring, edit, and I/O failures."""
 
-    kind: str
+    kind: RxlsErrorKind
     message: str
     location: str
     cause: Optional[str]
@@ -36,13 +177,15 @@ class RxlsError(Exception):
         self,
         message: str,
         *,
-        kind: str = "unknown",
+        kind: RxlsErrorKind = "unknown",
         location: str = "workbook",
         cause: Optional[str] = None,
         sheet: Optional[str] = None,
         row: Optional[int] = None,
         col: Optional[int] = None,
     ) -> None: ...
+    def __str__(self) -> str: ...
+    def __repr__(self) -> str: ...
 
 class OpenOptions:
     """Configuration options for opening workbooks and streaming readers."""
@@ -72,9 +215,11 @@ class OpenOptions:
     def max_sheets(self) -> int: ...
     @property
     def sheet_names(self) -> Optional[list[str]]: ...
+    def __eq__(self, other: object) -> bool: ...
+    def __repr__(self) -> str: ...
 
 class Format:
-    """Immutable cell format builder for styled ``.xlsx`` authoring."""
+    """Immutable, hashable cell format builder for styled ``.xlsx`` authoring."""
 
     def __init__(
         self,
@@ -89,29 +234,34 @@ class Format:
         fill: Optional[ColorLike] = None,
         num_fmt: Optional[str] = None,
         wrap: bool = False,
-        align: Optional[str] = None,
-        valign: Optional[str] = None,
+        align: Optional[HAlign] = None,
+        valign: Optional[VAlign] = None,
         indent: Optional[int] = None,
         shrink_to_fit: bool = False,
         text_rotation: Optional[int] = None,
-        border_top: Optional[str] = None,
-        border_bottom: Optional[str] = None,
-        border_left: Optional[str] = None,
-        border_right: Optional[str] = None,
+        border_top: Optional[BorderStyle] = None,
+        border_bottom: Optional[BorderStyle] = None,
+        border_left: Optional[BorderStyle] = None,
+        border_right: Optional[BorderStyle] = None,
         locked: Optional[bool] = None,
         hidden: bool = False,
     ) -> None: ...
     def with_bold(self) -> Format: ...
     def with_italic(self) -> Format: ...
+    def with_underline(self, enabled: bool = True) -> Format: ...
+    def with_strikethrough(self, enabled: bool = True) -> Format: ...
     def with_font_name(self, name: str) -> Format: ...
     def with_size(self, points: int) -> Format: ...
     def with_color(self, color: ColorLike) -> Format: ...
     def with_fill(self, color: ColorLike) -> Format: ...
     def with_num_fmt(self, code: str) -> Format: ...
     def with_wrap(self) -> Format: ...
-    def with_align(self, align: str) -> Format: ...
-    def with_valign(self, valign: str) -> Format: ...
+    def with_align(self, align: HAlign) -> Format: ...
+    def with_valign(self, valign: VAlign) -> Format: ...
     def merge(self, overlay: Format) -> Format: ...
+    def __eq__(self, other: object) -> bool: ...
+    def __hash__(self) -> int: ...
+    def __repr__(self) -> str: ...
 
 class Cell:
     """Typed worksheet cell snapshot."""
@@ -129,8 +279,12 @@ class Cell:
     @property
     def formula(self) -> Optional[str]: ...
     @property
+    def cached_value(self) -> Optional[CellValue]: ...
+    @property
     def is_formula(self) -> bool: ...
     def as_datetime_tuple(self) -> Optional[Tuple[int, int, int, int, int, int]]: ...
+    def __eq__(self, other: object) -> bool: ...
+    def __repr__(self) -> str: ...
 
 class Sheet:
     """Worksheet handle belonging to a ``Workbook``."""
@@ -230,12 +384,13 @@ class Sheet:
     def hide_very(self) -> None: ...
     def set_tab_color(self, color: ColorLike) -> None: ...
     def set_autofit(self) -> None: ...
+    def __repr__(self) -> str: ...
 
 class Workbook:
     """Workbook supporting reading, exporting, and styled ``.xlsx`` authoring."""
 
     @property
-    def format(self) -> str: ...
+    def format(self) -> WorkbookFormat: ...
     @property
     def truncated(self) -> bool: ...
     @property
@@ -245,11 +400,11 @@ class Workbook:
     def sheet(self, name_or_index: Union[int, str]) -> Sheet: ...
     def text(self) -> str: ...
     def report_json(self) -> str: ...
-    def report(self) -> dict[str, Any]: ...
-    def properties(self) -> dict[str, Optional[str]]: ...
+    def report(self) -> WorkbookReport: ...
+    def properties(self) -> DocumentProperties: ...
     def defined_names(self) -> list[Tuple[str, str]]: ...
     def local_defined_names(self) -> list[Tuple[str, str, str]]: ...
-    def evaluate_cell(self, sheet_name: str, row: int, col: int) -> dict[str, Any]: ...
+    def evaluate_cell(self, sheet_name: str, row: int, col: int) -> FormulaEvaluation: ...
     def to_csv(
         self,
         sheet: Optional[Union[int, str]] = None,
@@ -301,6 +456,7 @@ class Workbook:
         checked: bool = True,
         overwrite: bool = False,
     ) -> None: ...
+    def __repr__(self) -> str: ...
 
 class SpreadsheetTransaction:
     """Context manager providing atomic commit/rollback for ``Spreadsheet`` edits."""
@@ -317,14 +473,21 @@ class Spreadsheet:
     """Package-preserving editor for ``.xlsx`` and ``.xlsm`` workbooks."""
 
     @property
-    def format(self) -> str: ...
+    def format(self) -> WorkbookFormat: ...
     @property
     def can_edit(self) -> bool: ...
     @property
-    def read_only_reason(self) -> Optional[str]: ...
+    def read_only_reason(self) -> Optional[ReadOnlyReason]: ...
     def edit_capability(self) -> str: ...
     def edited_parts(self) -> list[str]: ...
-    def workbook(self) -> Workbook: ...
+    def workbook(self) -> Workbook:
+        """Return the pre-edit ``Workbook`` snapshot captured at open time.
+
+        Mutations made through ``set_cell`` and other edit methods are staged in
+        the retained OOXML package and are not applied in-place to this
+        snapshot; call ``save()`` and reopen to inspect edited values.
+        """
+        ...
     def set_cell(self, sheet_name: str, row: int, col: int, value: ScalarValue) -> None: ...
     def set_cell_date(self, sheet_name: str, row: int, col: int, serial: float) -> None: ...
     def set_cell_error(self, sheet_name: str, row: int, col: int, error: str) -> None: ...
@@ -400,12 +563,31 @@ class Spreadsheet:
     def transaction(self) -> SpreadsheetTransaction: ...
     def save(self) -> bytes: ...
     def save_to(self, path: PathLike, *, overwrite: bool = False) -> None: ...
+    def __repr__(self) -> str: ...
 
 class WorkbookReader:
-    """Lazy metadata and bounded worksheet cell streamer for ``.xlsx`` and ``.xlsb``."""
+    """Lazy metadata and bounded worksheet cell streamer for ``.xlsx`` and ``.xlsb``.
 
+    Supports deterministic resource cleanup via ``close()`` or a ``with`` block.
+    Subsequent reads after closing raise ``RxlsError(kind="invalid_argument")``.
+    """
+
+    def close(self) -> None:
+        """Deterministically close the reader and release its OS file handle.
+
+        Idempotent on repeated calls. Subsequent reads after ``close()`` raise
+        ``RxlsError(kind="invalid_argument")``.
+        """
+        ...
+    def __enter__(self) -> WorkbookReader: ...
+    def __exit__(
+        self,
+        exc_type: Optional[type[BaseException]],
+        exc_val: Optional[BaseException],
+        exc_tb: Optional[TracebackType],
+    ) -> None: ...
     def sheet_names(self) -> list[str]: ...
-    def sheet_metadata(self) -> list[dict[str, str]]: ...
+    def sheet_metadata(self) -> list[SheetMetadata]: ...
     @property
     def date1904(self) -> bool: ...
     @property
@@ -418,6 +600,7 @@ class WorkbookReader:
         *,
         limit: Optional[int] = None,
     ) -> list[Cell]: ...
+    def __repr__(self) -> str: ...
 
 def open(
     data: BytesLike,

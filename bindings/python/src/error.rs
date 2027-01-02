@@ -306,9 +306,15 @@ pub(crate) fn extract_bytes_like(obj: &Bound<'_, PyAny>) -> PyResult<Vec<u8>> {
     ))
 }
 
-/// Extract a filesystem path from `str` or `os.PathLike`.
+/// Extract a non-empty filesystem path from `str` or `os.PathLike`.
 pub(crate) fn extract_path(obj: &Bound<'_, PyAny>) -> PyResult<PathBuf> {
-    obj.extract::<PathBuf>()
+    let path = obj.extract::<PathBuf>()?;
+    if path.as_os_str().is_empty() {
+        return Err(
+            ErrorDetails::invalid_argument("path must not be empty", "path").into_py_err(obj.py()),
+        );
+    }
+    Ok(path)
 }
 
 /// Convert a Python scalar (`bool`, `int`, `float`, `str`) to a `rxls::Cell`.
@@ -394,6 +400,39 @@ pub(crate) fn read_bounded_file(path: &Path, max_bytes: u64) -> Result<Vec<u8>, 
         ));
     }
     Ok(bytes)
+}
+
+/// Open a regular file for streaming after validating `metadata.is_file()`
+/// before and after opening so directories, FIFOs, and non-regular files fail
+/// closed with `RxlsError(kind="io_error")` instead of blocking or surfacing
+/// opaque ZIP errors.
+pub(crate) fn open_regular_file(path: &Path) -> Result<std::fs::File, ErrorDetails> {
+    use std::fs::File;
+
+    let pre_meta = std::fs::metadata(path)
+        .map_err(|e| ErrorDetails::io_error("failed to inspect workbook file", &e))?;
+    if !pre_meta.is_file() {
+        return Err(ErrorDetails::simple(
+            "io_error",
+            "workbook path must refer to a regular file",
+            "path",
+            None,
+        ));
+    }
+    let file =
+        File::open(path).map_err(|e| ErrorDetails::io_error("failed to open workbook file", &e))?;
+    let metadata = file
+        .metadata()
+        .map_err(|e| ErrorDetails::io_error("failed to inspect workbook file", &e))?;
+    if !metadata.is_file() {
+        return Err(ErrorDetails::simple(
+            "io_error",
+            "workbook path must refer to a regular file",
+            "path",
+            None,
+        ));
+    }
+    Ok(file)
 }
 
 /// Pre-validate a ZIP container's central-directory declared uncompressed sizes

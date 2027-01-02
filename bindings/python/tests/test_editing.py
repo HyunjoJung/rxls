@@ -256,26 +256,41 @@ def test_set_formula_default_cached_none_and_partial_document_properties() -> No
     assert props["company"] == "Acme"
 
 
-def test_open_editable_fail_closed_unsupported_options() -> None:
+def test_open_editable_fail_closed_unsupported_options(tmp_path: Path) -> None:
     wb = rxls.create_workbook()
     s = wb.add_sheet("Data")
     for r in range(200):
         s.write(r, 0, f"row-{r}-payload")
     raw = wb.to_xlsx_checked()
+    src_path = tmp_path / "opts.xlsx"
+    src_path.write_bytes(raw)
+    defaults = rxls.OpenOptions()
 
+    # Empty OpenOptions() with no DOM-only fields passed succeeds
+    assert rxls.open_editable(raw, options=defaults).can_edit is True
+    assert rxls.open_editable_path(src_path, options=defaults).can_edit is True
+
+    # Any explicitly-provided DOM-only option fails closed EVEN when equal to default
     for opts in (
         rxls.OpenOptions(max_retained_bytes=100),
+        rxls.OpenOptions(max_retained_bytes=defaults.max_retained_bytes),
         rxls.OpenOptions(max_style_bytes=100),
+        rxls.OpenOptions(max_style_bytes=defaults.max_style_bytes),
         rxls.OpenOptions(max_image_bytes=100),
+        rxls.OpenOptions(max_image_bytes=defaults.max_image_bytes),
         rxls.OpenOptions(codepage=949),
         rxls.OpenOptions(sheet_names=["Data"]),
         rxls.OpenOptions(max_inflated_bytes=1024 * 1024 * 1024),
         rxls.OpenOptions(max_sheets=5000),
     ):
-        with pytest.raises(rxls.RxlsError) as exc_info:
-            rxls.open_editable(raw, options=opts)
-        assert exc_info.value.kind == "invalid_argument"
-        assert exc_info.value.location == "options"
+        for call in (
+            lambda o=opts: rxls.open_editable(raw, options=o),
+            lambda o=opts: rxls.open_editable_path(src_path, options=o),
+        ):
+            with pytest.raises(rxls.RxlsError) as exc_info:
+                call()
+            assert exc_info.value.kind == "invalid_argument"
+            assert exc_info.value.location == "options"
 
     # Tighter max_inflated_bytes and max_sheets are enforced without double parsing
     with pytest.raises(rxls.RxlsError) as exc_info:
@@ -285,6 +300,31 @@ def test_open_editable_fail_closed_unsupported_options() -> None:
     with pytest.raises(rxls.RxlsError) as exc_info:
         rxls.open_editable(raw, options=rxls.OpenOptions(max_sheets=0))
     assert exc_info.value.kind == "zip"
+
+
+def test_spreadsheet_width_height_validation_and_pre_edit_workbook_snapshot() -> None:
+    wb = rxls.create_workbook()
+    wb.add_sheet("Data").write(0, 0, "before")
+    sp = rxls.open_editable(wb.to_xlsx_checked())
+
+    for bad in (float("nan"), float("inf"), float("-inf"), -0.5, -10.0, 1e308):
+        with pytest.raises(rxls.RxlsError) as exc_info:
+            sp.set_column_width("Data", 0, bad)
+        assert exc_info.value.kind == "invalid_argument"
+        assert exc_info.value.location == "edit"
+
+        with pytest.raises(rxls.RxlsError) as exc_info:
+            sp.set_row_height("Data", 0, bad)
+        assert exc_info.value.kind == "invalid_argument"
+        assert exc_info.value.location == "edit"
+
+    sp.set_column_width("Data", 0, 20.0)
+    sp.set_row_height("Data", 0, 24.0)
+    sp.set_cell("Data", 0, 0, "after")
+
+    # Spreadsheet.workbook() returns the pre-edit snapshot from open time
+    assert sp.workbook().sheet("Data").cell(0, 0).value == "before"
+    assert rxls.open(sp.save()).sheet("Data").cell(0, 0).value == "after"
 
 
 def test_transaction_lifecycle_guards_save_reuse_and_drop_rollback(tmp_path: Path) -> None:

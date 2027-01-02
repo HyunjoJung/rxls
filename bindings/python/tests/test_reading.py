@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import os
 from pathlib import Path
+import shutil
 
 import pytest
 import rxls
@@ -114,9 +116,14 @@ def test_sheet_and_cell_inspection(fixtures_dir: Path) -> None:
     assert len(formula_cells) > 0
     fc = formula_cells[0]
     assert fc.formula is not None
+    assert fc.cached_value == fc.value
     assert fc.kind in {"text", "number", "date", "boolean", "error"}
     eval_result = wb.evaluate_cell(sheet.name, fc.row, fc.col)
     assert eval_result["status"] in {"computed", "fallback"}
+
+    non_formula_cells = [c for c in cells if not c.is_formula]
+    assert len(non_formula_cells) > 0
+    assert non_formula_cells[0].cached_value is None
 
 
 def test_xlsm_vba_metadata_and_properties(xlsm_fixture: Path) -> None:
@@ -199,4 +206,101 @@ def test_bounded_file_reads_reject_oversized_and_non_regular_files(
         with pytest.raises(rxls.RxlsError) as exc_info:
             call()
         assert exc_info.value.kind in {"invalid_argument", "io_error"}
+
+    # P0-1: open_reader_path validates metadata.is_file() and fails closed with io_error
+    with pytest.raises(rxls.RxlsError) as exc_info:
+        rxls.open_reader_path(tmp_path)
+    assert exc_info.value.kind == "io_error"
+    assert exc_info.value.location == "path"
+
+
+def test_workbook_reader_close_and_context_manager_release_file_handle(
+    fixtures_dir: Path, tmp_path: Path
+) -> None:
+    src = fixtures_dir / "xlsx" / "reader-structural.xlsx"
+
+    # Context manager releases OS file handle deterministically so os.remove succeeds on Windows
+    copy_cm = tmp_path / "reader-cm.xlsx"
+    shutil.copyfile(src, copy_cm)
+    with rxls.open_reader_path(copy_cm) as reader:
+        assert len(reader.sheet_names()) > 0
+        cells = reader.read_worksheet_cells(0, limit=1)
+        assert len(cells) == 1
+    os.remove(copy_cm)
+    assert not copy_cm.exists()
+
+    # Repeated close() is idempotent and subsequent operations fail closed with invalid_argument
+    reader.close()
+    assert "closed=True" in repr(reader)
+    for op in (
+        lambda: reader.sheet_names(),
+        lambda: reader.sheet_metadata(),
+        lambda: reader.date1904,
+        lambda: reader.inflated_bytes_used,
+        lambda: reader.remaining_inflated_bytes,
+        lambda: reader.read_worksheet_cells(0),
+        lambda: reader.__enter__(),
+    ):
+        with pytest.raises(rxls.RxlsError) as exc_info:
+            op()
+        assert exc_info.value.kind == "invalid_argument"
+
+    # Explicit close() also releases OS file handle immediately on Windows
+    copy_close = tmp_path / "reader-close.xlsx"
+    shutil.copyfile(src, copy_close)
+    r2 = rxls.open_reader_path(copy_close)
+    assert len(r2.sheet_names()) > 0
+    r2.close()
+    r2.close()
+    os.remove(copy_close)
+    assert not copy_close.exists()
+
+
+def test_empty_path_rejected_and_custom_pathlike_supported_across_all_path_methods(
+    tmp_path: Path,
+) -> None:
+    class CustomPath:
+        def __init__(self, inner: Path) -> None:
+            self._inner = inner
+
+        def __fspath__(self) -> str:
+            return str(self._inner)
+
+    wb = rxls.create_workbook()
+    wb.add_sheet("Data").write(0, 0, "pathlike-ok")
+
+    # Empty path rejected with invalid_argument across all 5 path methods
+    for call in (
+        lambda: rxls.open_path(""),
+        lambda: rxls.open_reader_path(""),
+        lambda: rxls.open_editable_path(""),
+        lambda: wb.save_xlsx(""),
+    ):
+        with pytest.raises(rxls.RxlsError) as exc_info:
+            call()
+        assert exc_info.value.kind == "invalid_argument"
+        assert exc_info.value.location == "path"
+
+    src_path = tmp_path / "custom-src.xlsx"
+    out_path = tmp_path / "custom-edited.xlsx"
+    wb.save_xlsx(CustomPath(src_path))
+    assert src_path.is_file()
+
+    opened = rxls.open_path(CustomPath(src_path))
+    assert opened.sheet("Data").cell(0, 0).value == "pathlike-ok"
+
+    with rxls.open_reader_path(CustomPath(src_path)) as reader:
+        cells = reader.read_worksheet_cells(0)
+        assert len(cells) == 1
+        assert cells[0].value == "pathlike-ok"
+
+    sp = rxls.open_editable_path(CustomPath(src_path))
+    with pytest.raises(rxls.RxlsError) as exc_info:
+        sp.save_to("")
+    assert exc_info.value.kind == "invalid_argument"
+    assert exc_info.value.location == "path"
+
+    sp.set_cell("Data", 0, 0, "pathlike-edited")
+    sp.save_to(CustomPath(out_path))
+    assert rxls.open_path(CustomPath(out_path)).sheet("Data").cell(0, 0).value == "pathlike-edited"
 

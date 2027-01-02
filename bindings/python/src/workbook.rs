@@ -117,13 +117,13 @@ impl PyCell {
         self.col
     }
 
-    /// Cell value kind: `"text"`, `"number"`, `"date"`, `"boolean"`, `"error"`, or `"empty"`.
+    /// Cell value kind: `"text"`, `"number"`, `"date"`, `"boolean"`, or `"error"`.
     #[getter]
     fn kind(&self) -> &'static str {
         self.value.kind()
     }
 
-    /// Native Python cell value (`str | float | bool | None`).
+    /// Native Python cell value (`str | float | bool`).
     #[getter]
     fn value(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
         self.value.to_py(py)
@@ -139,6 +139,16 @@ impl PyCell {
     #[getter]
     fn formula(&self) -> Option<&str> {
         self.formula.as_deref()
+    }
+
+    /// Cached formula value (`str | float | bool`), or `None` for non-formula cells.
+    #[getter]
+    fn cached_value(&self, py: Python<'_>) -> PyResult<Option<Py<PyAny>>> {
+        if self.formula.is_some() {
+            Ok(Some(self.value.to_py(py)?))
+        } else {
+            Ok(None)
+        }
     }
 
     /// `True` when this cell carries a formula.
@@ -1282,7 +1292,15 @@ impl PySheet {
     }
 
     /// Set column width in character units.
-    fn set_column_width(&self, py: Python<'_>, col: u16, width: f32) -> PyResult<()> {
+    fn set_column_width(&self, py: Python<'_>, col: u16, width: f64) -> PyResult<()> {
+        let width_f32 = width as f32;
+        if !width.is_finite() || width < 0.0 || !width_f32.is_finite() {
+            return Err(ErrorDetails::invalid_argument(
+                "column width must be finite within f32 range and >= 0",
+                "cell",
+            )
+            .into_py_err(py));
+        }
         let mut guard = self
             .inner
             .lock()
@@ -1292,13 +1310,21 @@ impl PySheet {
             .sheets
             .get_mut(self.index)
             .ok_or_else(|| self.missing_sheet_err().into_py_err(py))?;
-        sheet.set_col_width(col, width);
+        sheet.set_col_width(col, width_f32);
         guard.source_bytes = None;
         Ok(())
     }
 
     /// Set row height in points.
-    fn set_row_height(&self, py: Python<'_>, row: u32, points: f32) -> PyResult<()> {
+    fn set_row_height(&self, py: Python<'_>, row: u32, points: f64) -> PyResult<()> {
+        let points_f32 = points as f32;
+        if !points.is_finite() || points < 0.0 || !points_f32.is_finite() {
+            return Err(ErrorDetails::invalid_argument(
+                "row height must be finite within f32 range and >= 0",
+                "cell",
+            )
+            .into_py_err(py));
+        }
         let mut guard = self
             .inner
             .lock()
@@ -1308,7 +1334,7 @@ impl PySheet {
             .sheets
             .get_mut(self.index)
             .ok_or_else(|| self.missing_sheet_err().into_py_err(py))?;
-        sheet.set_row_height(row, points);
+        sheet.set_row_height(row, points_f32);
         guard.source_bytes = None;
         Ok(())
     }
