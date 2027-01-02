@@ -514,7 +514,10 @@ class ReleaseToolTests(unittest.TestCase):
             },
         )
         self.assertNotIn("release", root_manifest.get("profile", {}))
-        self.assertEqual(binding_manifest["dependencies"]["rxls"]["features"], ["full"])
+        self.assertEqual(
+            binding_manifest["dependencies"]["rxls"]["features"],
+            ["xlsx", "xlsb", "ods"],
+        )
         module = _load("check_wasm_package", WASM_PACKAGE)
         self.assertEqual(module.MAX_WASM_BYTES, 2 * 1024 * 1024)
 
