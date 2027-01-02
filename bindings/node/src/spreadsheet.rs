@@ -332,7 +332,11 @@ pub fn spreadsheet_edited_parts(handle: &External<SpreadsheetHandle>) -> Result<
     Ok(guard.spreadsheet.edited_parts().to_vec())
 }
 
-/// Return a read-only `WorkbookHandle` snapshot of the parsed workbook view.
+/// Return a read-only `WorkbookHandle` snapshot captured when this `Spreadsheet` was opened.
+///
+/// Edits made via `setCell` and other mutation methods are staged in the
+/// retained OOXML package and are not applied in-place to this pre-edit
+/// snapshot; call `save()` and reopen to inspect edited values.
 #[allow(unsafe_code)]
 #[napi]
 pub fn spreadsheet_workbook(

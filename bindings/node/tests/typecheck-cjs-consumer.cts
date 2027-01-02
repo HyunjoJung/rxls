@@ -8,8 +8,12 @@ import {
   open,
   openSync,
   openEditable,
+  openReader,
+  type CsvNewline,
+  type RxlsErrorKind,
   type Workbook,
   type Spreadsheet,
+  type WorkbookReader,
 } from "@rxls/node";
 
 async function main(): Promise<void> {
@@ -20,6 +24,13 @@ async function main(): Promise<void> {
   const fmt = new Format({ color: "#FF0000" }).merge({ color: [0, 255, 0] });
   const sheet = wb.addSheet("CjsStrict");
   sheet.write(0, 0, "CJS-TS-OK", fmt);
+  sheet.writeFormula(0, 1, "1+1", fmt);
+  sheet.writeUrl(0, 2, "https://example.com", fmt);
+  const newline: CsvNewline = "\r\n";
+  const csvOut: string = await wb.toCsv({ sheet: 0, newline });
+  if (!csvOut.includes("CJS-TS-OK")) {
+    throw new Error("unexpected CSV output in CJS TS runtime smoke");
+  }
   const xlsxBuf: Buffer = await wb.toXlsxChecked();
 
   const opened: Workbook = await open(xlsxBuf);
@@ -29,6 +40,16 @@ async function main(): Promise<void> {
   const openedSync: Workbook = openSync(xlsxBuf);
   if (openedSync.sheetNames()[0] !== "CjsStrict") {
     throw new Error("unexpected sync sheet name");
+  }
+
+  const reader: WorkbookReader = await openReader(xlsxBuf);
+  if (reader.sheetNames()[0] !== "CjsStrict") {
+    throw new Error("unexpected reader sheet name");
+  }
+  reader.close();
+  if (typeof Symbol.dispose === "symbol") {
+    const reader2: WorkbookReader = await openReader(xlsxBuf);
+    reader2[Symbol.dispose]();
   }
 
   const sp: Spreadsheet = await openEditable(xlsxBuf);
@@ -45,8 +66,11 @@ async function main(): Promise<void> {
   try {
     await open(Buffer.from("invalid"));
   } catch (err: unknown) {
-    if (err instanceof Error && err instanceof RxlsError && err.kind === "not_ole2") {
-      caughtStructured = true;
+    if (err instanceof Error && err instanceof RxlsError) {
+      const kind: RxlsErrorKind = err.kind;
+      if (kind === "not_ole2") {
+        caughtStructured = true;
+      }
     }
   }
   if (!caughtStructured) {

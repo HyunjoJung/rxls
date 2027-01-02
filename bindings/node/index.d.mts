@@ -11,7 +11,7 @@ export type ColorInput = string | readonly [number, number, number];
 export type HAlign = "left" | "center" | "right";
 export type VAlign = "top" | "center" | "middle" | "bottom";
 export type BorderStyle = "none" | "thin" | "medium" | "thick" | "double";
-export type CsvNewline = "lf" | "crlf";
+export type CsvNewline = "lf" | "crlf" | "\n" | "\r\n";
 export type CsvFormulaPolicy = "preserve" | "escape";
 export type ReadOnlyReason =
   | "legacy_biff"
@@ -19,11 +19,53 @@ export type ReadOnlyReason =
   | "open_document"
   | "package_metadata_loss";
 
+export type RxlsErrorKind =
+  | "not_ole2"
+  | "legacy_biff"
+  | "cfb"
+  | "invalid_cfb"
+  | "missing_workbook"
+  | "biff"
+  | "zip"
+  | "unsupported_compression"
+  | "xml"
+  | "encrypted"
+  | "encrypted_package"
+  | "encrypted_open_document"
+  | "no_text"
+  | "sheet_out_of_range"
+  | "invalid_export_delimiter"
+  | "output_too_large"
+  | "work_limit_exceeded"
+  | "export_error"
+  | "cell_out_of_grid"
+  | "cell_under_merged_range"
+  | "non_finite_number"
+  | "invalid_formula_cached_value"
+  | "invalid_hyperlink_target"
+  | "cell_text_too_long"
+  | "invalid_sheet_name"
+  | "duplicate_sheet_name"
+  | "unknown_defined_name_sheet"
+  | "too_many_sheets"
+  | "merge_out_of_grid"
+  | "write_error"
+  | "invalid_argument"
+  | "overwrite_refused"
+  | "io_error"
+  | "read_only"
+  | "internal_error"
+  | "input_too_large"
+  | "unsupported_platform"
+  | "binding_load_failed"
+  | "unknown"
+  | (string & {});
+
 export type PathLike = string | URL;
 export type SheetSelector = number | string;
 
 export interface RxlsErrorDetails {
-  readonly kind?: string;
+  readonly kind?: RxlsErrorKind;
   readonly location?: string;
   readonly cause?: string | null;
   readonly sheet?: string | null;
@@ -33,7 +75,7 @@ export interface RxlsErrorDetails {
 
 export declare class RxlsError extends Error {
   readonly name: "RxlsError";
-  readonly kind: string;
+  readonly kind: RxlsErrorKind;
   readonly location: string;
   readonly cause: string | null;
   readonly sheet: string | null;
@@ -232,6 +274,12 @@ export declare class Sheet {
     row: number,
     col: number,
     formula: string,
+    format: Format | FormatOptions
+  ): void;
+  writeFormula(
+    row: number,
+    col: number,
+    formula: string,
     cached?: CellScalar | null,
     format?: Format | FormatOptions
   ): void;
@@ -240,6 +288,12 @@ export declare class Sheet {
     col: number,
     runs: readonly RichTextRun[],
     format?: Format | FormatOptions
+  ): void;
+  writeUrl(
+    row: number,
+    col: number,
+    url: string,
+    format: Format | FormatOptions
   ): void;
   writeUrl(
     row: number,
@@ -309,6 +363,13 @@ export declare class Spreadsheet {
   readonly readOnlyReason: ReadOnlyReason | null;
   editCapability(): string;
   editedParts(): string[];
+  /**
+   * Return the pre-edit `Workbook` snapshot captured when this `Spreadsheet` was opened.
+   *
+   * Mutations made via `setCell()` and other edit methods are staged in the
+   * retained OOXML package and are not applied in-place to this snapshot; call
+   * `save()` and reopen to inspect edited values.
+   */
   workbook(): Workbook;
   setCell(sheetName: string, row: number, col: number, value: CellScalar): void;
   setCellDate(sheetName: string, row: number, col: number, serial: number): void;
@@ -373,10 +434,28 @@ export declare class Spreadsheet {
   saveToSync(path: PathLike, options?: SaveToOptions): void;
 }
 
+/**
+ * Lazy streaming workbook reader for `.xlsx` and `.xlsb` files.
+ *
+ * Call `close()` (or dispose via `[Symbol.dispose]()`) to release the
+ * underlying OS file handle deterministically. Subsequent reads after closing
+ * fail closed with `RxlsError(kind: "invalid_argument")`.
+ */
 export declare class WorkbookReader {
   readonly date1904: boolean;
   readonly inflatedBytesUsed: number;
   readonly remainingInflatedBytes: number;
+  /**
+   * Deterministically close the reader and release its OS file handle.
+   *
+   * Idempotent on repeated calls. Subsequent reads after `close()` fail closed
+   * with `RxlsError(kind: "invalid_argument")`.
+   */
+  close(): void;
+  /**
+   * Explicit resource management hook delegating to `close()`.
+   */
+  [Symbol.dispose](): void;
   sheetNames(): string[];
   sheetMetadata(): SheetMetadata[];
   readWorksheetCells(options?: ReadWorksheetCellsOptions): Promise<Cell[]>;

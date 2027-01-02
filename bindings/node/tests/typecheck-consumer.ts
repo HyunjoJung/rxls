@@ -20,6 +20,8 @@ import rxls, {
   openReaderPath,
   openReaderPathSync,
   type OpenOptions,
+  type RxlsErrorKind,
+  type CsvNewline,
   type Workbook,
   type Spreadsheet,
   type WorkbookReader,
@@ -76,8 +78,12 @@ async function checkStrictTypes(samplePath: string, sampleBytes: Uint8Array): Pr
   sheet.write(0, 0, "Metric", fmt);
   sheet.write(0, 1, 100.5, { numFmt: "0.00" });
   sheet.writeFormula(1, 1, "B1*2", 201, fmt);
+  sheet.writeFormula(1, 2, "B1*3", fmt);
+  sheet.writeFormula(1, 3, "B1*4", { bold: true });
   sheet.writeRichText(2, 0, [["Bold: ", fmt], "plain"]);
   sheet.writeUrl(3, 0, "https://example.com", "Example", fmt);
+  sheet.writeUrl(3, 1, "https://example.org", fmt);
+  sheet.writeUrl(3, 2, "https://example.net", { underline: true });
   sheet.mergeRange(4, 0, 4, 1, "Footer", fmt);
   sheet.setColumnWidth(0, 20);
   sheet.setRowHeight(0, 18);
@@ -85,11 +91,12 @@ async function checkStrictTypes(samplePath: string, sampleBytes: Uint8Array): Pr
   sheet.setAutofilter(0, 0, 3, 1);
   sheet.setTabColor("#1F4E78");
 
+  const crlfNewline: CsvNewline = "\r\n";
   const csv: string = await authored.toCsv({
     sheetName: "Data",
     range: "A1:B2",
     delimiter: ",",
-    newline: "lf",
+    newline: crlfNewline,
     bom: false,
     formulaPolicy: "escape",
     maxOutputBytes: 4096,
@@ -148,7 +155,8 @@ async function checkStrictTypes(samplePath: string, sampleBytes: Uint8Array): Pr
   const readerPath: WorkbookReader = await openReaderPath(samplePath);
   const readerPathSync: WorkbookReader = openReaderPathSync(samplePath);
   const streamed: Cell[] = await reader.readWorksheetCells({ sheet: 0, limit: 10 });
-  void readerSync;
+  reader.close();
+  readerSync[Symbol.dispose]();
   void readerPath;
   void readerPathSync;
   void streamed;
@@ -157,8 +165,9 @@ async function checkStrictTypes(samplePath: string, sampleBytes: Uint8Array): Pr
     await open(new Uint8Array());
   } catch (err: unknown) {
     if (err instanceof RxlsError) {
-      const info: [string, string, string | null, string | null, number | null, number | null] = [
-        err.kind,
+      const errKind: RxlsErrorKind = err.kind;
+      const info: [RxlsErrorKind, string, string | null, string | null, number | null, number | null] = [
+        errKind,
         err.location,
         err.cause,
         err.sheet,
