@@ -1,6 +1,6 @@
 //! Stateful local MCP tools and filesystem policy.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::ffi::{OsStr, OsString};
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Write};
@@ -34,12 +34,19 @@ use crate::{
 
 static SAVE_COUNTER: AtomicU64 = AtomicU64::new(0);
 const MAX_CONCURRENT_HEAVY_OPS: usize = 2;
+const MAX_SYMLINK_HOPS: usize = 40;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct AllowedRoot {
+    canonical: PathBuf,
+    raw: PathBuf,
+}
 
 /// Canonical filesystem roots and relative-path base used by the MCP server.
 #[derive(Debug, Clone)]
 pub struct ServerConfig {
     roots: Vec<PathBuf>,
-    raw_roots: Vec<PathBuf>,
+    allowed_roots: Vec<AllowedRoot>,
     base_dir: PathBuf,
 }
 
@@ -70,7 +77,7 @@ impl ServerConfig {
         })?;
 
         let mut canonical_roots = Vec::with_capacity(roots.len());
-        let mut raw_roots = Vec::with_capacity(roots.len());
+        let mut allowed_roots = Vec::with_capacity(roots.len());
         for root in roots {
             let raw_abs = if root.is_absolute() {
                 lexical_normalize(&root)
@@ -90,17 +97,30 @@ impl ServerConfig {
                 ));
             }
             if !canonical_roots.contains(&canonical) {
-                canonical_roots.push(canonical);
+                canonical_roots.push(canonical.clone());
             }
-            if !raw_roots.contains(&raw_abs) {
-                raw_roots.push(raw_abs);
+            let entry = AllowedRoot {
+                canonical,
+                raw: raw_abs,
+            };
+            if !allowed_roots.contains(&entry) {
+                allowed_roots.push(entry);
             }
         }
         canonical_roots.sort();
-        raw_roots.sort();
+        // Order deepest roots first so rebasing selects the narrowest matching root.
+        allowed_roots.sort_by(|left, right| {
+            right
+                .canonical
+                .components()
+                .count()
+                .cmp(&left.canonical.components().count())
+                .then_with(|| left.canonical.cmp(&right.canonical))
+                .then_with(|| left.raw.cmp(&right.raw))
+        });
         Ok(Self {
             roots: canonical_roots,
-            raw_roots,
+            allowed_roots,
             base_dir,
         })
     }
@@ -333,10 +353,11 @@ impl RxlsMcpServer {
 
     fn resolve_existing(&self, input: &str) -> Result<PathBuf, String> {
         let requested = self.resolve_input(input)?;
-        if !self.is_lexically_allowed(&requested) {
-            return Err(outside_root_error());
-        }
-        match fs::canonicalize(&requested) {
+        // Inspect symlinks and Windows junctions iteratively BEFORE calling
+        // fs::canonicalize so an internal link pointing to a UNC/device target
+        // or outside-root location is rejected before the OS can follow it.
+        let preflighted = self.preflight_symlinks(&requested)?;
+        match fs::canonicalize(&preflighted) {
             Ok(canonical) => {
                 // Enforce root containment before probing file type so outside-root
                 // paths never leak existence or directory-vs-file distinctions.
@@ -349,9 +370,9 @@ impl RxlsMcpServer {
                 Ok(canonical)
             }
             Err(_) => {
-                if self.has_escaping_symlink(&requested) {
-                    return Err(outside_root_error());
-                }
+                // Re-check symlinks in case a concurrent swap introduced an
+                // escaping symlink between preflight and canonicalize.
+                let _ = self.preflight_symlinks(&requested)?;
                 Err(error("RXLS_MCP_PATH_NOT_FOUND", "path does not exist"))
             }
         }
@@ -375,15 +396,14 @@ impl RxlsMcpServer {
                 "destination must include a parent directory",
             )
         })?;
-        if !self.is_lexically_allowed(parent) {
-            return Err(outside_root_error());
-        }
-        let canonical_parent = match fs::canonicalize(parent) {
+        // Walk parent symlinks/junctions before fs::canonicalize(parent) so a
+        // link inside the root pointing to a UNC/device or outside-root target
+        // is rejected without dereferencing it.
+        let preflighted_parent = self.preflight_symlinks(parent)?;
+        let canonical_parent = match fs::canonicalize(&preflighted_parent) {
             Ok(canonical) => canonical,
             Err(_) => {
-                if self.has_escaping_symlink(parent) {
-                    return Err(outside_root_error());
-                }
+                let _ = self.preflight_symlinks(parent)?;
                 return Err(error(
                     "RXLS_MCP_INVALID_DESTINATION",
                     "destination parent does not exist",
@@ -418,6 +438,16 @@ impl RxlsMcpServer {
             ));
         }
         let path = Path::new(input);
+        self.validate_path_components(path)?;
+        let joined = if path.is_absolute() {
+            path.to_path_buf()
+        } else {
+            self.config.base_dir.join(path)
+        };
+        Ok(lexical_normalize(&joined))
+    }
+
+    fn validate_path_components(&self, path: &Path) -> Result<(), String> {
         let mut prefix_kind: Option<Prefix<'_>> = None;
         let mut has_root_dir = false;
         let mut has_dot_segment = false;
@@ -495,20 +525,34 @@ impl RxlsMcpServer {
                 }
             }
         }
-        let joined = if path.is_absolute() {
-            path.to_path_buf()
-        } else {
-            self.config.base_dir.join(path)
-        };
-        Ok(lexical_normalize(&joined))
+        Ok(())
+    }
+
+    fn rebase_to_canonical_root(&self, normalized: &Path) -> Option<(PathBuf, VecDeque<OsString>)> {
+        let candidate_segments = normal_segments(normalized);
+        for entry in &self.config.allowed_roots {
+            if path_starts_with_lexical(normalized, &entry.canonical) {
+                let root_len = normal_segments(&entry.canonical).len();
+                let tail = candidate_segments[root_len..]
+                    .iter()
+                    .map(|segment| segment.to_os_string())
+                    .collect();
+                return Some((entry.canonical.clone(), tail));
+            }
+            if path_starts_with_lexical(normalized, &entry.raw) {
+                let root_len = normal_segments(&entry.raw).len();
+                let tail = candidate_segments[root_len..]
+                    .iter()
+                    .map(|segment| segment.to_os_string())
+                    .collect();
+                return Some((entry.canonical.clone(), tail));
+            }
+        }
+        None
     }
 
     fn is_lexically_allowed(&self, normalized: &Path) -> bool {
-        self.config
-            .roots
-            .iter()
-            .chain(self.config.raw_roots.iter())
-            .any(|root| path_starts_with_lexical(normalized, root))
+        self.rebase_to_canonical_root(normalized).is_some()
     }
 
     fn ensure_allowed(&self, canonical: &Path) -> Result<(), String> {
@@ -524,51 +568,64 @@ impl RxlsMcpServer {
         }
     }
 
-    fn has_escaping_symlink(&self, requested: &Path) -> bool {
-        let mut cursor = PathBuf::new();
-        for component in requested.components() {
-            cursor.push(component.as_os_str());
+    fn preflight_symlinks(&self, requested: &Path) -> Result<PathBuf, String> {
+        self.preflight_symlinks_with(requested, read_filesystem_link)
+    }
+
+    fn preflight_symlinks_with<F>(
+        &self,
+        requested: &Path,
+        mut probe_link: F,
+    ) -> Result<PathBuf, String>
+    where
+        F: FnMut(&Path) -> LinkProbe,
+    {
+        let Some((mut cursor, mut pending)) = self.rebase_to_canonical_root(requested) else {
+            return Err(outside_root_error());
+        };
+        let mut symlink_hops = 0usize;
+        while let Some(segment) = pending.pop_front() {
+            cursor.push(&segment);
             if !self.is_lexically_allowed(&cursor) {
-                continue;
+                return Err(outside_root_error());
             }
-            let Ok(meta) = fs::symlink_metadata(&cursor) else {
-                continue;
-            };
-            if !meta.file_type().is_symlink() {
-                continue;
-            }
-            let mut target_cursor = cursor.clone();
-            for _ in 0..16 {
-                let Ok(target) = fs::read_link(&target_cursor) else {
-                    return true;
-                };
-                let resolved = if target.is_absolute() {
-                    lexical_normalize(&target)
-                } else {
-                    lexical_normalize(
-                        &target_cursor
-                            .parent()
-                            .unwrap_or(Path::new("."))
-                            .join(target),
-                    )
-                };
-                if !self.is_lexically_allowed(&resolved) {
-                    return true;
-                }
-                if let Ok(canonical) = fs::canonicalize(&target_cursor) {
-                    if self.ensure_allowed(&canonical).is_err() {
-                        return true;
+            match probe_link(&cursor) {
+                LinkProbe::NotLink => {}
+                LinkProbe::Missing => {
+                    while let Some(rest) = pending.pop_front() {
+                        cursor.push(rest);
                     }
+                    return Ok(cursor);
                 }
-                match fs::symlink_metadata(&resolved) {
-                    Ok(next_meta) if next_meta.file_type().is_symlink() => {
-                        target_cursor = resolved;
+                LinkProbe::Unreadable => {
+                    return Err(outside_root_error());
+                }
+                LinkProbe::Link(target) => {
+                    symlink_hops = symlink_hops.saturating_add(1);
+                    if symlink_hops > MAX_SYMLINK_HOPS {
+                        return Err(outside_root_error());
                     }
-                    _ => break,
+                    // Reject UNC/device/verbatim/drive-relative/DOS-reserved targets
+                    // before any OS call can dereference them.
+                    self.validate_path_components(&target)?;
+                    let resolved_target = if target.is_absolute() {
+                        lexical_normalize(&target)
+                    } else {
+                        lexical_normalize(&cursor.parent().unwrap_or(Path::new(".")).join(&target))
+                    };
+                    let Some((new_base, new_tail)) =
+                        self.rebase_to_canonical_root(&resolved_target)
+                    else {
+                        return Err(outside_root_error());
+                    };
+                    cursor = new_base;
+                    for item in new_tail.into_iter().rev() {
+                        pending.push_front(item);
+                    }
                 }
             }
         }
-        false
+        Ok(cursor)
     }
 
     fn read_bounded_file(&self, canonical: &Path) -> Result<Vec<u8>, String> {
@@ -584,6 +641,7 @@ impl RxlsMcpServer {
                 "workbook path must be a regular file",
             ));
         }
+        let _ = self.preflight_symlinks(canonical)?;
         let re_canonical = fs::canonicalize(canonical).map_err(|_| {
             error(
                 "RXLS_MCP_READ_FAILED",
@@ -644,6 +702,7 @@ impl RxlsMcpServer {
         }
         #[cfg(windows)]
         {
+            let _ = self.preflight_symlinks(canonical)?;
             let post_canonical = fs::canonicalize(canonical).map_err(|_| {
                 error(
                     "RXLS_MCP_READ_FAILED",
@@ -688,6 +747,7 @@ impl RxlsMcpServer {
         if parent_meta.file_type().is_symlink() || !parent_meta.file_type().is_dir() {
             return Err(outside_root_error());
         }
+        let _ = self.preflight_symlinks(parent)?;
         let re_parent = fs::canonicalize(parent).map_err(|_| {
             error(
                 "RXLS_MCP_SAVE_FAILED",
@@ -733,15 +793,19 @@ impl RxlsMcpServer {
         // Reserve a session slot before reading or parsing so pipelined requests
         // cannot bypass MAX_SESSIONS.
         let mut admission = OpenAdmissionGuard::acquire(&self.state)?;
-        let _permit = self.heavy_ops.acquire().await.map_err(|_| {
-            error(
-                "RXLS_MCP_INTERNAL",
-                "server concurrency limiter is unavailable",
-            )
-        })?;
+        let permit = Arc::clone(&self.heavy_ops)
+            .acquire_owned()
+            .await
+            .map_err(|_| {
+                error(
+                    "RXLS_MCP_INTERNAL",
+                    "server concurrency limiter is unavailable",
+                )
+            })?;
         let server = self.clone();
         let path_input = params.path;
         tokio::task::spawn_blocking(move || {
+            let _permit = permit;
             let path = server.resolve_existing(&path_input)?;
             let format = WorkbookFormat::from_path(&path)?;
             let bytes = server.read_bounded_file(&path)?;
@@ -1043,12 +1107,15 @@ impl RxlsMcpServer {
         Parameters(params): Parameters<SetCellsParams>,
     ) -> Result<Json<SetCellsResult>, String> {
         let parsed = validate_edits(&params.edits)?;
-        let _permit = self.heavy_ops.acquire().await.map_err(|_| {
-            error(
-                "RXLS_MCP_INTERNAL",
-                "server concurrency limiter is unavailable",
-            )
-        })?;
+        let permit = Arc::clone(&self.heavy_ops)
+            .acquire_owned()
+            .await
+            .map_err(|_| {
+                error(
+                    "RXLS_MCP_INTERNAL",
+                    "server concurrency limiter is unavailable",
+                )
+            })?;
         let (session_id, expected_revision, mut candidate, existing_edited_parts, other_bytes) = {
             let state = self.state()?;
             let session = find_session(&state, &params.session_id)?;
@@ -1060,7 +1127,8 @@ impl RxlsMcpServer {
                     "only losslessly retained XLSX/XLSM sessions can be edited",
                 ));
             }
-            find_worksheet(session.spreadsheet.workbook(), &params.sheet)?;
+            let sheet = find_worksheet(session.spreadsheet.workbook(), &params.sheet)?;
+            reject_merged_interior_edits(sheet, &parsed)?;
             (
                 session.id.clone(),
                 session.revision,
@@ -1071,6 +1139,7 @@ impl RxlsMcpServer {
         };
         let server = self.clone();
         tokio::task::spawn_blocking(move || {
+            let _permit = permit;
             for (edit, address) in params.edits.iter().zip(parsed) {
                 apply_edit(&mut candidate, &params.sheet, edit, address)?;
             }
@@ -1195,14 +1264,18 @@ impl RxlsMcpServer {
         if !self.is_lexically_allowed(&requested) {
             return Err(outside_root_error());
         }
-        let _permit = self.heavy_ops.acquire().await.map_err(|_| {
-            error(
-                "RXLS_MCP_INTERNAL",
-                "server concurrency limiter is unavailable",
-            )
-        })?;
+        let permit = Arc::clone(&self.heavy_ops)
+            .acquire_owned()
+            .await
+            .map_err(|_| {
+                error(
+                    "RXLS_MCP_INTERNAL",
+                    "server concurrency limiter is unavailable",
+                )
+            })?;
         let server = self.clone();
         tokio::task::spawn_blocking(move || {
+            let _permit = permit;
             let destination = server.resolve_new(&params.path)?;
             let destination_format = WorkbookFormat::from_path(&destination)?;
             let (id, source_format, spreadsheet, edited_parts) = {
@@ -1303,6 +1376,40 @@ impl Session {
     }
 }
 
+enum LinkProbe {
+    NotLink,
+    Missing,
+    Unreadable,
+    Link(PathBuf),
+}
+
+fn read_filesystem_link(path: &Path) -> LinkProbe {
+    let meta = match fs::symlink_metadata(path) {
+        Ok(meta) => meta,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return LinkProbe::Missing,
+        Err(_) => return LinkProbe::NotLink,
+    };
+    if meta.file_type().is_symlink() {
+        return match fs::read_link(path) {
+            Ok(target) => LinkProbe::Link(target),
+            Err(_) => LinkProbe::Unreadable,
+        };
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+        if meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+            return match fs::read_link(path) {
+                Ok(target) => LinkProbe::Link(target),
+                Err(err) if err.kind() == std::io::ErrorKind::InvalidInput => LinkProbe::NotLink,
+                Err(_) => LinkProbe::Unreadable,
+            };
+        }
+    }
+    LinkProbe::NotLink
+}
+
 fn outside_root_error() -> String {
     error(
         "RXLS_MCP_PATH_OUTSIDE_ROOT",
@@ -1345,21 +1452,33 @@ fn validate_normal_component(segment: &OsStr) -> Result<(), String> {
 
 fn is_dos_reserved_name(stem: &str) -> bool {
     let trimmed = stem.trim_end_matches(' ');
-    if trimmed.len() == 3 {
-        return trimmed.eq_ignore_ascii_case("CON")
-            || trimmed.eq_ignore_ascii_case("PRN")
-            || trimmed.eq_ignore_ascii_case("AUX")
-            || trimmed.eq_ignore_ascii_case("NUL");
+    if trimmed.eq_ignore_ascii_case("CON")
+        || trimmed.eq_ignore_ascii_case("PRN")
+        || trimmed.eq_ignore_ascii_case("AUX")
+        || trimmed.eq_ignore_ascii_case("NUL")
+        || trimmed.eq_ignore_ascii_case("CONIN$")
+        || trimmed.eq_ignore_ascii_case("CONOUT$")
+    {
+        return true;
     }
-    if trimmed.len() == 4 {
-        let bytes = trimmed.as_bytes();
-        let last = bytes[3];
-        if (b'1'..=b'9').contains(&last) {
-            return trimmed[..3].eq_ignore_ascii_case("COM")
-                || trimmed[..3].eq_ignore_ascii_case("LPT");
-        }
-    }
-    false
+    let mut chars = trimmed.chars();
+    let (Some(a), Some(b), Some(c), Some(d), None) = (
+        chars.next(),
+        chars.next(),
+        chars.next(),
+        chars.next(),
+        chars.next(),
+    ) else {
+        return false;
+    };
+    let prefix_is_com = a.eq_ignore_ascii_case(&'c')
+        && b.eq_ignore_ascii_case(&'o')
+        && c.eq_ignore_ascii_case(&'m');
+    let prefix_is_lpt = a.eq_ignore_ascii_case(&'l')
+        && b.eq_ignore_ascii_case(&'p')
+        && c.eq_ignore_ascii_case(&'t');
+    (prefix_is_com || prefix_is_lpt)
+        && matches!(d, '1'..='9' | '\u{00B9}' | '\u{00B2}' | '\u{00B3}')
 }
 
 fn normalize_unc_key(server: &OsStr, share: &OsStr) -> (String, String) {
@@ -1467,12 +1586,27 @@ fn path_starts_with_case_insensitive(candidate: &Path, root: &Path) -> bool {
         .all(|(r, c)| segment_eq_case_insensitive(c, r))
 }
 
-fn path_starts_with_lexical(candidate: &Path, root: &Path) -> bool {
-    if cfg!(windows) || cfg!(target_os = "macos") {
-        path_starts_with_case_insensitive(candidate, root)
-    } else {
-        candidate.starts_with(root)
+#[cfg(any(target_os = "macos", test))]
+fn path_starts_with_macos_case_check<F>(candidate: &Path, root: &Path, same_inode: F) -> bool
+where
+    F: FnOnce(&Path, &Path) -> bool,
+{
+    if candidate.starts_with(root) {
+        return true;
     }
+    if !path_starts_with_case_insensitive(candidate, root) {
+        return false;
+    }
+    let root_count = root.components().count();
+    let prefix: PathBuf = candidate.components().take(root_count).collect();
+    same_inode(&prefix, root)
+}
+
+fn path_starts_with_lexical(candidate: &Path, root: &Path) -> bool {
+    // Use the exact same inode-verified containment predicate on macOS for both
+    // lexical preflight and canonical verification so case-sensitive APFS volumes
+    // cannot exhibit an outside-root existence oracle on case-differing siblings.
+    path_starts_with_canonical(candidate, root)
 }
 
 fn path_starts_with_canonical(candidate: &Path, root: &Path) -> bool {
@@ -1482,22 +1616,13 @@ fn path_starts_with_canonical(candidate: &Path, root: &Path) -> bool {
     }
     #[cfg(target_os = "macos")]
     {
-        if candidate.starts_with(root) {
-            return true;
-        }
-        if !path_starts_with_case_insensitive(candidate, root) {
-            return false;
-        }
-        // Only accept a case-differing prefix on macOS when the on-disk
-        // filesystem confirms both prefixes resolve to the exact same inode
-        // (preserving strict containment on case-sensitive APFS volumes).
         use std::os::unix::fs::MetadataExt;
-        let root_count = root.components().count();
-        let prefix: PathBuf = candidate.components().take(root_count).collect();
-        match (fs::metadata(&prefix), fs::metadata(root)) {
-            (Ok(left), Ok(right)) => left.dev() == right.dev() && left.ino() == right.ino(),
-            _ => false,
-        }
+        path_starts_with_macos_case_check(candidate, root, |prefix, allowed_root| {
+            match (fs::metadata(prefix), fs::metadata(allowed_root)) {
+                (Ok(left), Ok(right)) => left.dev() == right.dev() && left.ino() == right.ino(),
+                _ => false,
+            }
+        })
     }
     #[cfg(not(any(windows, target_os = "macos")))]
     {
@@ -1854,6 +1979,35 @@ fn input_cell(value: &InputValue) -> Cell {
         InputValue::Boolean(value) => Cell::Bool(*value),
         InputValue::Error(value) => Cell::Error(value.clone()),
     }
+}
+
+fn reject_merged_interior_edits(sheet: &Sheet, addresses: &[CellAddress]) -> Result<(), String> {
+    for &address in addresses {
+        for &(first_row, first_col, last_row, last_col) in sheet.merged_ranges() {
+            let in_merge = address.row >= first_row
+                && address.row <= last_row
+                && address.col >= first_col
+                && address.col <= last_col;
+            if in_merge && (address.row != first_row || address.col != first_col) {
+                return Err(error(
+                    "RXLS_MCP_EDIT_FAILED",
+                    format!(
+                        "{}: cell is inside merged range {}:{} and cannot be edited individually",
+                        format_cell(address),
+                        format_cell(CellAddress {
+                            row: first_row,
+                            col: first_col,
+                        }),
+                        format_cell(CellAddress {
+                            row: last_row,
+                            col: last_col,
+                        }),
+                    ),
+                ));
+            }
+        }
+    }
+    Ok(())
 }
 
 fn apply_edit(
@@ -3200,19 +3354,43 @@ mod tests {
         let root = TempDir::new().unwrap();
         let server = server_for(&root);
         let sep = "\\";
+        let fsep = "/";
         let unc = format!("{sep}{sep}attacker{sep}share{sep}book.xlsx");
+        let fwd_unc = format!("{fsep}{fsep}attacker{fsep}share{fsep}book.xlsx");
+        let mixed_unc_a = format!("{sep}{fsep}attacker{fsep}share{fsep}book.xlsx");
+        let mixed_unc_b = format!("{fsep}{sep}attacker{sep}share{sep}book.xlsx");
+        let triple_fwd_unc = format!("{fsep}{fsep}{fsep}attacker{fsep}share{fsep}book.xlsx");
         let verbatim_unc = format!("{sep}{sep}?{sep}UNC{sep}attacker{sep}share{sep}book.xlsx");
+        let fwd_verbatim_unc =
+            format!("{fsep}{fsep}?{fsep}UNC{fsep}attacker{fsep}share{fsep}book.xlsx");
         let device_ns = format!("{sep}{sep}.{sep}pipe{sep}test");
+        let fwd_device_ns = format!("{fsep}{fsep}.{fsep}pipe{fsep}test");
+        let fwd_device_disk = format!("{fsep}{fsep}.{fsep}C:{fsep}root{fsep}book.xlsx");
         let raw_verbatim = format!("{sep}{sep}?{sep}globalroot{sep}book.xlsx");
         let drive_rel = "C:relative.xlsx".to_string();
         let root_rel = format!("{sep}Windows{sep}system.ini");
+        let fwd_root_rel = format!("{fsep}Windows{fsep}system.ini");
+        let ads_path = root
+            .path()
+            .join("book.xlsx:hidden")
+            .to_string_lossy()
+            .into_owned();
         for candidate in [
             unc,
+            fwd_unc,
+            mixed_unc_a,
+            mixed_unc_b,
+            triple_fwd_unc,
             verbatim_unc,
+            fwd_verbatim_unc,
             device_ns,
+            fwd_device_ns,
+            fwd_device_disk,
             raw_verbatim,
             drive_rel,
             root_rel,
+            fwd_root_rel,
+            ads_path,
         ] {
             let input_err = server
                 .resolve_input(&candidate)
@@ -3355,6 +3533,11 @@ mod tests {
             "LPT9.xlsm",
             "PRN.xlsx",
             "AUX.xlsx",
+            "CONIN$.xlsx",
+            "CONOUT$.xlsx",
+            "conin$.xlsx",
+            "COM\u{00B9}.xlsx",
+            "lpt\u{00B3}.xlsx",
             "bad .xlsx",
             "bad.xlsx ",
             "bad.xlsx.",
@@ -3697,5 +3880,275 @@ mod tests {
         assert_eq!(dense.rows.len(), 2);
         assert_eq!(dense.rows[0].len(), 2);
         assert!(dense.rows[0][1].value.is_none());
+    }
+
+    #[test]
+    fn preflight_symlinks_blocks_unc_device_intermediate_escapes_and_long_chains() {
+        let root = TempDir::new().unwrap();
+        let server = server_for(&root);
+        let canonical_root = server.config.roots()[0].clone();
+
+        // B1: symlink/junction inside an allowed root pointing to UNC/device/verbatim
+        // must be rejected BEFORE fs::canonicalize can dereference it.
+        #[cfg(windows)]
+        {
+            let sep = "\\";
+            let fsep = "/";
+            for raw_target in [
+                format!("{sep}{sep}attacker{sep}share{sep}invoice.xlsx"),
+                format!("{fsep}{fsep}attacker{fsep}share{fsep}invoice.xlsx"),
+                format!("{sep}{sep}?{sep}UNC{sep}attacker{sep}share{sep}invoice.xlsx"),
+                format!("{sep}{sep}.{sep}pipe{sep}evil"),
+                format!("{sep}{sep}?{sep}globalroot{sep}evil.xlsx"),
+            ] {
+                let link_path = canonical_root.join("invoice.xlsx");
+                let err = server
+                    .preflight_symlinks_with(&link_path, |probe| {
+                        if paths_equal_platform(probe, &link_path) {
+                            LinkProbe::Link(PathBuf::from(&raw_target))
+                        } else {
+                            LinkProbe::NotLink
+                        }
+                    })
+                    .expect_err("UNC/device symlink target inside root must be rejected");
+                assert!(
+                    err.starts_with("RXLS_MCP_INVALID_PATH:"),
+                    "target {raw_target}: got {err}"
+                );
+            }
+        }
+
+        // B3 part 1: intermediate symlink resets cursor to the resolved target so a
+        // subsequent relative symlink escaping the root is caught identically whether
+        // the outside target exists or not.
+        let link_up = canonical_root.join("a").join("b").join("link_up");
+        let escape_link = canonical_root.join("escape");
+        let requested = link_up.join("escape");
+        let err = server
+            .preflight_symlinks_with(&requested, |probe| {
+                if paths_equal_platform(probe, &link_up) {
+                    LinkProbe::Link(canonical_root.clone())
+                } else if paths_equal_platform(probe, &escape_link) {
+                    LinkProbe::Link(PathBuf::from("../outside/target.xlsx"))
+                } else {
+                    LinkProbe::NotLink
+                }
+            })
+            .expect_err("chained intermediate symlink escaping root must fail");
+        assert_eq!(err, outside_root_error());
+
+        // B3 part 2: symlink chains exceeding MAX_SYMLINK_HOPS (including loops) must
+        // fail closed with RXLS_MCP_PATH_OUTSIDE_ROOT rather than returning Ok/NotFound.
+        let loop_a = canonical_root.join("loop_a");
+        let loop_b = canonical_root.join("loop_b");
+        let err = server
+            .preflight_symlinks_with(&loop_a, |probe| {
+                if paths_equal_platform(probe, &loop_a) {
+                    LinkProbe::Link(PathBuf::from("loop_b"))
+                } else if paths_equal_platform(probe, &loop_b) {
+                    LinkProbe::Link(PathBuf::from("loop_a"))
+                } else {
+                    LinkProbe::NotLink
+                }
+            })
+            .expect_err("exceeding symlink hop limit must fail closed");
+        assert_eq!(err, outside_root_error());
+
+        // A valid internal symlink chain inside the root resolves cleanly.
+        let alias = canonical_root.join("alias.xlsx");
+        let real = canonical_root.join("sub").join("real.xlsx");
+        let resolved = server
+            .preflight_symlinks_with(&alias, |probe| {
+                if paths_equal_platform(probe, &alias) {
+                    LinkProbe::Link(PathBuf::from("sub/real.xlsx"))
+                } else {
+                    LinkProbe::NotLink
+                }
+            })
+            .expect("internal symlink within root should resolve");
+        assert!(paths_equal_platform(&resolved, &real));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn unix_chained_intermediate_and_deep_symlinks_have_no_existence_oracle() {
+        use std::os::unix::fs::symlink;
+
+        let root = TempDir::new().unwrap();
+        let outside = TempDir::new().unwrap();
+        let server = server_for(&root);
+        let canonical_root = server.config.roots()[0].clone();
+
+        fs::create_dir_all(root.path().join("a").join("b")).unwrap();
+        let link_up = root.path().join("a").join("b").join("link_up");
+        symlink(&canonical_root, &link_up).unwrap();
+
+        // /root/escape -> ../<outside_name>/target.xlsx
+        let outside_name = outside.path().file_name().unwrap();
+        let escape_existing = root.path().join("escape_existing");
+        let escape_missing = root.path().join("escape_missing");
+        let outside_target = outside.path().join("exists.xlsx");
+        write_sample_xlsx(&outside_target);
+        symlink(
+            PathBuf::from("..").join(outside_name).join("exists.xlsx"),
+            &escape_existing,
+        )
+        .unwrap();
+        symlink(
+            PathBuf::from("..").join(outside_name).join("missing.xlsx"),
+            &escape_missing,
+        )
+        .unwrap();
+
+        let err_existing = server
+            .workbook_open(Parameters(OpenWorkbookParams {
+                path: link_up
+                    .join("escape_existing")
+                    .to_string_lossy()
+                    .into_owned(),
+            }))
+            .await
+            .err()
+            .expect("existing escaped target via intermediate link must fail");
+        let err_missing = server
+            .workbook_open(Parameters(OpenWorkbookParams {
+                path: link_up
+                    .join("escape_missing")
+                    .to_string_lossy()
+                    .into_owned(),
+            }))
+            .await
+            .err()
+            .expect("missing escaped target via intermediate link must fail");
+        assert_eq!(err_existing, outside_root_error());
+        assert_eq!(err_missing, outside_root_error());
+
+        // >40-hop chain fails closed with RXLS_MCP_PATH_OUTSIDE_ROOT.
+        for idx in 0..=MAX_SYMLINK_HOPS {
+            let link = root.path().join(format!("hop_{idx}"));
+            let next = format!("hop_{}", idx + 1);
+            symlink(next, &link).unwrap();
+        }
+        let err_hops = server
+            .workbook_open(Parameters(OpenWorkbookParams {
+                path: root.path().join("hop_0").to_string_lossy().into_owned(),
+            }))
+            .await
+            .err()
+            .expect("excessive symlink chain must fail closed");
+        assert_eq!(err_hops, outside_root_error());
+    }
+
+    #[test]
+    fn macos_case_check_rejects_case_sensitive_sibling_and_accepts_same_inode() {
+        let root = Path::new("/Volumes/CS/root");
+        let exact = Path::new("/Volumes/CS/root/book.xlsx");
+        let sibling_case = Path::new("/Volumes/CS/ROOT/book.xlsx");
+        let unrelated = Path::new("/Volumes/CS/other/book.xlsx");
+
+        // Exact case match succeeds without even consulting inode equality.
+        assert!(path_starts_with_macos_case_check(exact, root, |_, _| {
+            panic!("exact case match should not require inode check");
+        }));
+        // Unrelated prefix fails without consulting inode equality.
+        assert!(!path_starts_with_macos_case_check(
+            unrelated,
+            root,
+            |_, _| {
+                panic!("unrelated prefix should not require inode check");
+            }
+        ));
+        // Case-sensitive APFS sibling (different inode) MUST fail closed.
+        assert!(!path_starts_with_macos_case_check(
+            sibling_case,
+            root,
+            |prefix, allowed| {
+                assert_eq!(prefix, Path::new("/Volumes/CS/ROOT"));
+                assert_eq!(allowed, root);
+                false
+            }
+        ));
+        // Case-insensitive APFS alias (exact same inode) is accepted.
+        assert!(path_starts_with_macos_case_check(
+            sibling_case,
+            root,
+            |prefix, allowed| {
+                assert_eq!(prefix, Path::new("/Volumes/CS/ROOT"));
+                assert_eq!(allowed, root);
+                true
+            }
+        ));
+    }
+
+    #[tokio::test]
+    async fn rejects_single_cell_edits_and_clears_inside_merged_ranges() {
+        let root = TempDir::new().unwrap();
+        let source = root.path().join("merged.xlsx");
+        let mut workbook = rxls::Workbook::new();
+        let sheet = workbook.add_sheet("Data");
+        sheet.write_string(0, 0, "header");
+        sheet.merge(0, 0, 1, 1);
+        fs::write(&source, workbook.to_xlsx_checked().unwrap()).unwrap();
+
+        let server = server_for(&root);
+        let opened = open_sample(&server, &source).await;
+        let id = opened.session.session_id;
+        let before = session_snapshot(&server, &id);
+
+        // Editing or clearing a merged interior cell (B1, A2, B2) must fail atomically.
+        for interior in ["B1", "A2", "B2"] {
+            let set_err = server
+                .workbook_set_cells(Parameters(SetCellsParams {
+                    session_id: id.clone(),
+                    sheet: "Data".to_string(),
+                    edits: vec![CellEdit::Set {
+                        cell: interior.to_string(),
+                        value: InputValue::Text("hidden".to_string()),
+                    }],
+                    recalculate: false,
+                }))
+                .await
+                .err()
+                .expect("merged interior set must fail");
+            assert!(
+                set_err.starts_with("RXLS_MCP_EDIT_FAILED:"),
+                "{interior}: {set_err}"
+            );
+            assert_eq!(session_snapshot(&server, &id), before);
+
+            let clear_err = server
+                .workbook_set_cells(Parameters(SetCellsParams {
+                    session_id: id.clone(),
+                    sheet: "Data".to_string(),
+                    edits: vec![CellEdit::Clear {
+                        cell: interior.to_string(),
+                    }],
+                    recalculate: false,
+                }))
+                .await
+                .err()
+                .expect("merged interior clear must fail");
+            assert!(
+                clear_err.starts_with("RXLS_MCP_EDIT_FAILED:"),
+                "{interior}: {clear_err}"
+            );
+            assert_eq!(session_snapshot(&server, &id), before);
+        }
+
+        // Editing the top-left anchor cell (A1) remains allowed.
+        let ok = server
+            .workbook_set_cells(Parameters(SetCellsParams {
+                session_id: id,
+                sheet: "Data".to_string(),
+                edits: vec![CellEdit::Set {
+                    cell: "A1".to_string(),
+                    value: InputValue::Text("updated header".to_string()),
+                }],
+                recalculate: false,
+            }))
+            .await
+            .expect("merged range anchor A1 must remain editable")
+            .0;
+        assert_eq!(ok.applied_edits, 1);
     }
 }
