@@ -17,3 +17,6 @@ zip -j "$OUT/parse_seed_corpus.zip" "$OUT/parse_seed_corpus/"* 2>/dev/null || tr
 # The formula target accepts the same spreadsheet containers, then evaluates any
 # recovered formulas, so reuse the committed cross-format fixture seeds.
 cp "$OUT/parse_seed_corpus.zip" "$OUT/formula_seed_corpus.zip" 2>/dev/null || true
+# The edit target accepts spreadsheet containers (especially .xlsx/.xlsm), so
+# reuse the same committed fixture corpus.
+cp "$OUT/parse_seed_corpus.zip" "$OUT/edit_seed_corpus.zip" 2>/dev/null || true

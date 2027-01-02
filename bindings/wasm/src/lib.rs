@@ -7,9 +7,9 @@ use wasm_bindgen::prelude::*;
 
 /// Maximum JavaScript input accepted by the synchronous byte adapters.
 ///
-/// `wasm-bindgen` copies a `Uint8Array` into WebAssembly linear memory before
-/// Rust receives the slice. Keeping the public limit explicit prevents a
-/// parser call from multiplying an already-large allocation unexpectedly.
+/// Input length is checked on the JavaScript `Uint8Array` before copying bytes
+/// into 32-bit WebAssembly linear memory so oversized buffers fail with a
+/// structured `RxlsError` instead of trapping on allocation failure.
 pub const MAX_INPUT_BYTES: usize = 32 * 1024 * 1024;
 
 #[wasm_bindgen(typescript_custom_section)]
@@ -102,19 +102,44 @@ fn make_js_error(kind: &str, message: &str, location: &str, cause: Option<&str>)
     error.into()
 }
 
-fn check_input(bytes: &[u8]) -> std::result::Result<(), JsValue> {
-    if bytes.len() <= MAX_INPUT_BYTES {
+fn validate_input_len(len: usize) -> std::result::Result<(), usize> {
+    if len <= MAX_INPUT_BYTES {
+        Ok(())
+    } else {
+        Err(len)
+    }
+}
+
+fn check_input_len(len: usize) -> std::result::Result<(), JsValue> {
+    if validate_input_len(len).is_ok() {
         return Ok(());
     }
     Err(make_js_error(
         "input_too_large",
-        &format!(
-            "input is {} bytes; rxls-wasm accepts at most {MAX_INPUT_BYTES} bytes",
-            bytes.len()
-        ),
+        &format!("input is {len} bytes; rxls-wasm accepts at most {MAX_INPUT_BYTES} bytes"),
         "input",
         None,
     ))
+}
+
+fn read_input_bytes(bytes: &js_sys::Uint8Array) -> std::result::Result<Vec<u8>, JsValue> {
+    check_input_len(bytes.byte_length() as usize)?;
+    Ok(bytes.to_vec())
+}
+
+fn validate_sheet_index(sheet_index: f64) -> Option<usize> {
+    if !sheet_index.is_finite()
+        || sheet_index < 0.0
+        || sheet_index.fract() != 0.0
+        || sheet_index > f64::from(u32::MAX)
+    {
+        return None;
+    }
+    Some(sheet_index as usize)
+}
+
+fn parse_sheet_index(sheet_index: f64) -> std::result::Result<usize, JsValue> {
+    validate_sheet_index(sheet_index).ok_or_else(|| js_error(rxls::Error::SheetOutOfRange))
 }
 
 /// Return the maximum accepted input size in bytes.
@@ -123,7 +148,7 @@ pub fn max_input_bytes() -> usize {
     MAX_INPUT_BYTES
 }
 
-/// Return the maximum CSV, HTML, or Markdown output size in UTF-8 bytes.
+/// Return the maximum text, CSV, HTML, or Markdown output size in UTF-8 bytes.
 #[wasm_bindgen(js_name = maxExportOutputBytes)]
 pub fn max_export_output_bytes() -> usize {
     rxls::wasm::MAX_EXPORT_OUTPUT_BYTES
@@ -131,37 +156,52 @@ pub fn max_export_output_bytes() -> usize {
 
 /// Extract workbook text from spreadsheet bytes.
 #[wasm_bindgen(js_name = extractText)]
-pub fn extract_text(bytes: &[u8]) -> std::result::Result<String, JsValue> {
-    check_input(bytes)?;
-    rxls::wasm::extract_text_bytes(bytes).map_err(js_error)
+pub fn extract_text(bytes: &js_sys::Uint8Array) -> std::result::Result<String, JsValue> {
+    let bytes = read_input_bytes(bytes)?;
+    rxls::wasm::extract_text_bytes(&bytes).map_err(js_error)
 }
 
 /// Export one worksheet as CSV from spreadsheet bytes.
 #[wasm_bindgen(js_name = toCsv)]
-pub fn to_csv(bytes: &[u8], sheet_index: usize) -> std::result::Result<String, JsValue> {
-    check_input(bytes)?;
-    rxls::wasm::to_csv_bytes(bytes, sheet_index).map_err(js_error)
+pub fn to_csv(
+    bytes: &js_sys::Uint8Array,
+    sheet_index: f64,
+) -> std::result::Result<String, JsValue> {
+    check_input_len(bytes.byte_length() as usize)?;
+    let sheet_index = parse_sheet_index(sheet_index)?;
+    let bytes = bytes.to_vec();
+    rxls::wasm::to_csv_bytes(&bytes, sheet_index).map_err(js_error)
 }
 
 /// Export one worksheet as an HTML table fragment from spreadsheet bytes.
 #[wasm_bindgen(js_name = toHtml)]
-pub fn to_html(bytes: &[u8], sheet_index: usize) -> std::result::Result<String, JsValue> {
-    check_input(bytes)?;
-    rxls::wasm::to_html_bytes(bytes, sheet_index).map_err(js_error)
+pub fn to_html(
+    bytes: &js_sys::Uint8Array,
+    sheet_index: f64,
+) -> std::result::Result<String, JsValue> {
+    check_input_len(bytes.byte_length() as usize)?;
+    let sheet_index = parse_sheet_index(sheet_index)?;
+    let bytes = bytes.to_vec();
+    rxls::wasm::to_html_bytes(&bytes, sheet_index).map_err(js_error)
 }
 
 /// Export one worksheet as Markdown from spreadsheet bytes.
 #[wasm_bindgen(js_name = toMarkdown)]
-pub fn to_markdown(bytes: &[u8], sheet_index: usize) -> std::result::Result<String, JsValue> {
-    check_input(bytes)?;
-    rxls::wasm::to_markdown_bytes(bytes, sheet_index).map_err(js_error)
+pub fn to_markdown(
+    bytes: &js_sys::Uint8Array,
+    sheet_index: f64,
+) -> std::result::Result<String, JsValue> {
+    check_input_len(bytes.byte_length() as usize)?;
+    let sheet_index = parse_sheet_index(sheet_index)?;
+    let bytes = bytes.to_vec();
+    rxls::wasm::to_markdown_bytes(&bytes, sheet_index).map_err(js_error)
 }
 
 /// Build the machine-readable diagnose JSON report from spreadsheet bytes.
 #[wasm_bindgen(js_name = reportJson)]
-pub fn report_json(bytes: &[u8]) -> std::result::Result<String, JsValue> {
-    check_input(bytes)?;
-    rxls::wasm::report_json_bytes(bytes).map_err(js_error)
+pub fn report_json(bytes: &js_sys::Uint8Array) -> std::result::Result<String, JsValue> {
+    let bytes = read_input_bytes(bytes)?;
+    rxls::wasm::report_json_bytes(&bytes).map_err(js_error)
 }
 
 #[cfg(test)]
@@ -225,5 +265,22 @@ mod tests {
     fn input_limit_is_fixed_and_browser_conservative() {
         assert_eq!(max_input_bytes(), 32 * 1024 * 1024);
         assert_eq!(max_export_output_bytes(), 16 * 1024 * 1024);
+        assert_eq!(validate_input_len(MAX_INPUT_BYTES), Ok(()));
+        assert_eq!(
+            validate_input_len(MAX_INPUT_BYTES + 1),
+            Err(MAX_INPUT_BYTES + 1)
+        );
+    }
+
+    #[test]
+    fn sheet_index_validation_rejects_non_integer_negative_and_non_finite_values() {
+        assert_eq!(validate_sheet_index(0.0), Some(0));
+        assert_eq!(validate_sheet_index(42.0), Some(42));
+        assert_eq!(validate_sheet_index(f64::NAN), None);
+        assert_eq!(validate_sheet_index(f64::INFINITY), None);
+        assert_eq!(validate_sheet_index(f64::NEG_INFINITY), None);
+        assert_eq!(validate_sheet_index(-1.0), None);
+        assert_eq!(validate_sheet_index(1.5), None);
+        assert_eq!(validate_sheet_index(f64::from(u32::MAX) + 1.0), None);
     }
 }

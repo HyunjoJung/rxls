@@ -87,17 +87,13 @@ impl Spreadsheet {
             }
             None => {
                 let path = next_comment_part_name(package)?;
-                let comment = Comment {
-                    row,
-                    col,
-                    text: text.to_string(),
-                    author: author.map(str::to_string),
-                };
                 package.set_part(
                     &path,
-                    crate::write::editable_comments_xml(&[comment]).into_bytes(),
+                    crate::write::editable_comments_xml(&[]).into_bytes(),
                     Some(CT_COMMENTS),
                 );
+                let tree = package.part_tree_mut(&path)?;
+                sml_set_comment(tree, row, col, text, author)?;
                 let target = Package::rel_target(&worksheet_path, &path);
                 package.add_relationship(&worksheet_path, REL_COMMENTS, &target, false)?;
             }
@@ -744,7 +740,7 @@ fn sml_set_comment(
             tree.element_name(node)
                 .is_some_and(|name| local(name) == b"author")
         })
-        .position(|node| tree.text_of(node) == author)
+        .position(|node| crate::xstring::decode(&tree.text_of(node)) == author)
         .unwrap_or_else(|| {
             tree.children_of(authors)
                 .iter()
@@ -762,9 +758,10 @@ fn sml_set_comment(
             tree.element_name(node)
                 .is_some_and(|name| local(name) == b"author")
         })
-        .any(|node| tree.text_of(node) == author);
+        .any(|node| crate::xstring::decode(&tree.text_of(node)) == author);
     if !has_author {
-        let fragment = format!("<author>{}</author>", esc_text(author));
+        // ECMA-376 Part 1 §18.7.2 (`author` is `ST_Xstring`).
+        let fragment = format!("<author>{}</author>", crate::xstring::escape_xml(author));
         let index = tree.children_of(authors).len();
         tree.insert_fragment_at(authors, index, fragment.as_bytes())?;
     }
@@ -783,9 +780,11 @@ fn sml_set_comment(
     if existing.len() > 1 {
         return Err(Error::Zip("duplicate comments at one cell are unsupported"));
     }
+    // ECMA-376 Part 1 §18.7.6 (CT_Comment) / §18.4.8 (CT_Rst): comment `<t>`
+    // is `ST_Xstring`, so escape literal `_xHHHH_` sequences with `xstring`.
     let text_fragment = format!(
         r#"<text><t xml:space="preserve">{}</t></text>"#,
-        esc_text(text)
+        crate::xstring::escape_xml(text)
     );
     if let Some(comment) = existing.first().copied() {
         tree.set_attr(comment, b"authorId", author_id.to_string().as_bytes())?;

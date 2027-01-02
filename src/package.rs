@@ -266,7 +266,7 @@ impl Package {
     pub(crate) fn from_bytes(bytes: &[u8]) -> Result<Package> {
         // Best-effort pre-flight, before `ZipArchive::new` parses (and
         // allocates per-entry state for) the central directory.
-        check_zip_entry_budget(bytes)?;
+        let eocd_count = check_zip_entry_budget(bytes)?;
 
         let mut zip = zip::ZipArchive::new(std::io::Cursor::new(bytes))
             .map_err(|_| Error::Zip("not a valid spreadsheet ZIP container"))?;
@@ -291,7 +291,11 @@ impl Package {
         let mut seen_canon: HashSet<String> = HashSet::new();
         let mut seen_canon_ci: HashSet<String> = HashSet::new();
         let mut complete = true;
-        let mut meta_lossy = false;
+        // `zip::ZipArchive::new` deduplicates byte-identical central directory
+        // entry names into one slot, shrinking `zip.len()` below the EOCD
+        // declared entry count. Flag `meta_lossy` whenever the two disagree so
+        // shadow-entry archives always fail closed for editing.
+        let mut meta_lossy = eocd_count.is_some_and(|declared| declared != zip.len() as u64);
         let mut total: usize = 0;
 
         for idx in 0..zip.len() {
@@ -346,9 +350,10 @@ impl Package {
             }
 
             if !seen.insert(name.clone()) {
-                // Exact decoded-name duplicate: keep the *last* entry's data,
-                // matching the pre-migration decoded-name lookup semantics,
-                // but don't add a second `order`/`parts` slot.
+                // Exact decoded-name duplicate: keep the *last* entry's data
+                // for lenient reading, but flag `meta_lossy` so editing fails
+                // closed instead of risking shadow-entry read/edit divergence.
+                meta_lossy = true;
                 parts.insert(name, Part::Raw(data));
                 continue;
             }
@@ -382,13 +387,16 @@ impl Package {
                 .map(crate::xml_reference_work_within_budget)
                 .unwrap_or(true)
         };
-        let (ctypes, ct_meta_lossy, ct_rels_injected) = match parts.get(CONTENT_TYPES) {
-            Some(Part::Raw(bytes)) if xml_budget_ok(bytes) => match parse_content_types(bytes) {
-                Some((ctypes, injected)) => (ctypes, false, injected),
-                None => (ContentTypes::fallback(), true, false),
-            },
-            _ => (ContentTypes::fallback(), true, false),
-        };
+        let (ctypes, ct_meta_lossy, ct_rels_injected) =
+            match find_part_key_in(&order, &parts, CONTENT_TYPES).and_then(|key| parts.get(key)) {
+                Some(Part::Raw(bytes)) if xml_budget_ok(bytes) => {
+                    match parse_content_types(bytes) {
+                        Some((ctypes, injected)) => (ctypes, false, injected),
+                        None => (ContentTypes::fallback(), true, false),
+                    }
+                }
+                _ => (ContentTypes::fallback(), true, false),
+            };
         meta_lossy = meta_lossy || ct_meta_lossy;
 
         let mut rels: HashMap<String, Vec<Rel>> = HashMap::new();
@@ -452,7 +460,8 @@ impl Package {
         let live_ctypes = self.live_content_types();
 
         for name in &touched {
-            if name.ends_with('/') || name.as_str() == CONTENT_TYPES {
+            if name.ends_with('/') || canonical_part_name(name).eq_ignore_ascii_case(CONTENT_TYPES)
+            {
                 continue;
             }
             if !self.parts.contains_key(name.as_str()) {
@@ -1176,30 +1185,7 @@ impl Package {
     /// instead of `self.parts.keys()` (a `HashMap`, whose iteration order
     /// depends on the process's randomized hasher state, not on the input).
     fn find_part_key(&self, name: &str) -> Option<&String> {
-        if let Some(k) = self.parts.keys().find(|k| k.as_str() == name) {
-            return Some(k);
-        }
-        let canon = canonical_part_name(name);
-        if let Some(k) = self.first_matching_key_in_order(|k| canonical_part_name(k) == canon) {
-            return Some(k);
-        }
-        let canon_lower = canon.to_ascii_lowercase();
-        self.first_matching_key_in_order(|k| {
-            canonical_part_name(k).to_ascii_lowercase() == canon_lower
-        })
-    }
-
-    /// Deterministic ambiguous-match helper for [`Package::find_part_key`]:
-    /// the first key in `self.order` (source order) satisfying `pred` that
-    /// still has a live entry in `self.parts` (a name may linger in `order`
-    /// after [`Package::remove_part`]). Never consults `HashMap` iteration
-    /// order.
-    fn first_matching_key_in_order(&self, pred: impl Fn(&str) -> bool) -> Option<&String> {
-        self.order
-            .iter()
-            .filter(|name| pred(name.as_str()))
-            .find_map(|name| self.parts.get_key_value(name.as_str()))
-            .map(|(k, _)| k)
+        find_part_key_in(&self.order, &self.parts, name)
     }
 
     /// A `[Content_Types].xml` view derived from that part's *current* bytes,
@@ -1209,7 +1195,10 @@ impl Package {
     /// still has a usable, if slightly stale, view rather than none at all),
     /// or to [`ContentTypes::fallback`] if the part is absent entirely.
     fn live_content_types(&self) -> ContentTypes {
-        match self.parts.get(CONTENT_TYPES) {
+        match self
+            .find_part_key(CONTENT_TYPES)
+            .and_then(|key| self.parts.get(key))
+        {
             Some(part) => {
                 let bytes = part.bytes();
                 match parse_content_types(&bytes) {
@@ -1220,6 +1209,37 @@ impl Package {
             None => ContentTypes::fallback(),
         }
     }
+}
+
+fn find_part_key_in<'a>(
+    order: &'a [String],
+    parts: &'a HashMap<String, Part>,
+    name: &str,
+) -> Option<&'a String> {
+    if let Some((k, _)) = parts.get_key_value(name) {
+        return Some(k);
+    }
+    let canon = canonical_part_name(name);
+    if let Some(k) = first_matching_key_in_order(order, parts, |k| canonical_part_name(k) == canon)
+    {
+        return Some(k);
+    }
+    let canon_lower = canon.to_ascii_lowercase();
+    first_matching_key_in_order(order, parts, |k| {
+        canonical_part_name(k).to_ascii_lowercase() == canon_lower
+    })
+}
+
+fn first_matching_key_in_order<'a>(
+    order: &'a [String],
+    parts: &'a HashMap<String, Part>,
+    pred: impl Fn(&str) -> bool,
+) -> Option<&'a String> {
+    order
+        .iter()
+        .filter(|name| pred(name.as_str()))
+        .find_map(|name| parts.get_key_value(name.as_str()))
+        .map(|(k, _)| k)
 }
 
 fn write_part(
@@ -1477,13 +1497,14 @@ fn parse_rels(bytes: &[u8]) -> Option<Vec<Rel>> {
 /// parses (and allocates per-entry state for) the central directory. If the
 /// EOCD can't be located/parsed, the check is silently skipped — it's
 /// backstopped by the post-construction `zip.len() > max_entries()` check.
-fn check_zip_entry_budget(bytes: &[u8]) -> Result<()> {
-    if let Some(count) = crate::ziputil::eocd_entry_count(bytes) {
+fn check_zip_entry_budget(bytes: &[u8]) -> Result<Option<u64>> {
+    let count = crate::ziputil::eocd_entry_count(bytes);
+    if let Some(count) = count {
         if count > max_entries() as u64 {
             return Err(Error::Zip("OOXML package has too many entries"));
         }
     }
-    Ok(())
+    Ok(count)
 }
 
 #[cfg(test)]

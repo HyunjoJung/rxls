@@ -179,38 +179,41 @@ fn remember_edited_part(parts: &mut Vec<String>, part: String) {
     }
 }
 
-/// Remove any residual calc-chain wiring after a cell edit: the
-/// `xl/calcChain.xml` part itself, `[Content_Types].xml`'s `Override` for it,
-/// and the workbook `.rels` `Relationship` that points at it. Every removal
-/// is exact part-path/target equality (via [`canonical_part_name`] /
-/// [`normalize_part_target`]), never a substring match, so a sibling part
-/// whose path merely *contains* "calcChain" (e.g.
-/// `xl/worksheets/precalcChained.xml`) is never mistaken for the real part.
+/// Remove any residual calc-chain wiring after a cell edit: any part
+/// referenced by a workbook `calcChain` relationship (ECMA-376 Part 1 §18.6)
+/// as well as the default `xl/calcChain.xml` part, its `[Content_Types].xml`
+/// `Override`, and the workbook `.rels` `Relationship` pointing at it.
 ///
 /// Each of `[Content_Types].xml`/the workbook `.rels` part is only promoted
 /// (via [`Package::part_tree_mut`]) when a read-only peek first confirms
 /// there is actually a matching entry to remove -- so a save with nothing to
-/// invalidate leaves those parts completely untouched, exactly as the old
-/// string-splicing version did by only calling `replace_part` when its
-/// edited XML actually differed from the original.
+/// invalidate leaves those parts completely untouched.
 fn invalidate_calc_chain(package: &mut Package) -> Result<Vec<String>> {
     let before = package.touched_parts();
-    package.remove_part(CALC_CHAIN_PART);
-    package.remove_content_type(CALC_CHAIN_PART)?;
     let workbook_path = workbook_path(package);
-    let relationship_ids: Vec<String> = package
+    let matched_rels: Vec<(String, Option<String>)> = package
         .relationships_of(&workbook_path)
         .iter()
-        .filter(|relationship| {
-            !relationship.external
-                && Package::try_resolve_rel_target(&workbook_path, &relationship.target)
-                    .is_some_and(|target| target == CALC_CHAIN_PART)
+        .filter_map(|relationship| {
+            if relationship.external {
+                return None;
+            }
+            let resolved = Package::try_resolve_rel_target(&workbook_path, &relationship.target);
+            let is_calc_chain =
+                crate::xlsx::relationship_type_matches(&relationship.rel_type, "calcChain")
+                    || resolved.as_deref() == Some(CALC_CHAIN_PART);
+            is_calc_chain.then(|| (relationship.id.clone(), resolved))
         })
-        .map(|relationship| relationship.id.clone())
         .collect();
-    for id in relationship_ids {
+    for (id, target) in matched_rels {
+        if let Some(target) = target {
+            package.remove_part(&target);
+            package.remove_content_type(&target)?;
+        }
         package.remove_relationship(&workbook_path, &id)?;
     }
+    package.remove_part(CALC_CHAIN_PART);
+    package.remove_content_type(CALC_CHAIN_PART)?;
     Ok(newly_touched(&before, package))
 }
 

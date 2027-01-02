@@ -9,7 +9,7 @@
 //! ```
 
 use libfuzzer_sys::fuzz_target;
-use rxls::{Cell, Workbook, WorkbookReport};
+use rxls::{Cell, FormulaEvaluation, Workbook, WorkbookReport};
 
 const MAX_INPUT_FORMULA_BYTES: usize = 4_096;
 const MAX_PARSED_FORMULAS: usize = 128;
@@ -63,6 +63,15 @@ fn projected_formula(data: &[u8]) -> String {
     formula
 }
 
+fn assert_finite_evaluation(evaluation: &FormulaEvaluation) {
+    if let FormulaEvaluation::Computed(Cell::Number(n)) = evaluation {
+        assert!(
+            n.is_finite(),
+            "formula evaluation produced non-finite number: {n}"
+        );
+    }
+}
+
 fn evaluate_parsed_formulas(data: &[u8]) {
     let Ok(workbook) = Workbook::open(data) else {
         return;
@@ -71,7 +80,8 @@ fn evaluate_parsed_formulas(data: &[u8]) {
     for sheet in &workbook.sheets {
         for (row, col, cell) in sheet.cells() {
             if matches!(cell, Cell::Formula { .. }) {
-                let _ = workbook.evaluate_cell(&sheet.name, row, col);
+                let result = workbook.evaluate_cell(&sheet.name, row, col);
+                assert_finite_evaluation(&result);
                 evaluated += 1;
                 if evaluated == MAX_PARSED_FORMULAS {
                     return;
@@ -133,7 +143,8 @@ fuzz_target!(|data: &[u8]| {
     }
 
     for row in 10..18 {
-        let _ = workbook.evaluate_cell("Data", row, 0);
+        let result = workbook.evaluate_cell("Data", row, 0);
+        assert_finite_evaluation(&result);
     }
     let _ = WorkbookReport::from_workbook("fuzz", &workbook).to_json();
 });

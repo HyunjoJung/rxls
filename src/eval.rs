@@ -229,6 +229,7 @@ struct EvalState {
     visiting: HashSet<(String, u32, u16)>,
     visiting_names: HashSet<String>,
     memo: HashMap<(String, u32, u16), Cell>,
+    name_memo: HashMap<String, Value>,
     operation_budget: OperationBudget,
     formula_dependency_depth: usize,
 }
@@ -438,16 +439,30 @@ fn resolve_reference(
                     1
                 })
                 .ok_or(FormulaUnsupportedReason::TextLimitExceeded)?;
+            let memo_key_bytes = current_sheet
+                .len()
+                .checked_add(1)
+                .and_then(|n| n.checked_add(canonical.len()))
+                .ok_or(FormulaUnsupportedReason::TextLimitExceeded)?;
+            state.operation_budget.grow_text(0, memo_key_bytes)?;
+            let memo_key = format!(
+                "{}!{}",
+                current_sheet.to_ascii_uppercase(),
+                canonical.to_ascii_uppercase()
+            );
+            if let Some(cached) = state.name_memo.get(&memo_key) {
+                if let Value::Range(values) = cached {
+                    state.operation_budget.charge_range(values.len() as u64)?;
+                }
+                state.operation_budget.reserve_value_copy(cached)?;
+                return Ok(cached.clone());
+            }
             // ASCII-normalized pieces, formatted key, and visiting-set copy.
             for _ in 0..3 {
                 state.operation_budget.grow_text(0, key_bytes)?;
             }
             let key = if local_scope {
-                format!(
-                    "{}!{}",
-                    current_sheet.to_ascii_uppercase(),
-                    canonical.to_ascii_uppercase()
-                )
+                memo_key.clone()
             } else {
                 format!("!{}", canonical.to_ascii_uppercase())
             };
@@ -457,6 +472,10 @@ fn resolve_reference(
             let result =
                 evaluate_formula_value_in_context(workbook, current_sheet, refers_to, state);
             state.visiting_names.remove(&key);
+            if let Ok(value) = &result {
+                state.operation_budget.reserve_value_copy(value)?;
+                state.name_memo.insert(memo_key, value.clone());
+            }
             result
         }
         RefRequest::Cell { sheet, reference } => {
@@ -666,6 +685,23 @@ fn evaluate_formula_value_with_refs(
     }
 }
 
+fn finite_number(value: f64) -> Value {
+    if value.is_finite() {
+        Value::Number(value)
+    } else {
+        Value::Error("#NUM!".to_string())
+    }
+}
+
+fn parse_excel_f64(text: &str) -> Option<f64> {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let parsed = trimmed.parse::<f64>().ok()?;
+    parsed.is_finite().then_some(parsed)
+}
+
 fn cell_to_value(cell: Cell) -> Value {
     match cell {
         Cell::Text(s) => Value::Text(s),
@@ -746,7 +782,8 @@ impl Value {
 
     fn into_cell(self) -> Cell {
         match self {
-            Value::Number(n) => Cell::Number(n),
+            Value::Number(n) if n.is_finite() => Cell::Number(n),
+            Value::Number(_) => Cell::Error("#NUM!".to_string()),
             Value::Text(s) => Cell::Text(s),
             Value::Bool(b) => Cell::Bool(b),
             Value::Error(e) => Cell::Error(e),
@@ -761,13 +798,16 @@ impl Value {
 
     fn as_number(&self) -> std::result::Result<f64, Value> {
         match self {
-            Value::Number(n) => Ok(*n),
+            Value::Number(n) => {
+                if n.is_finite() {
+                    Ok(*n)
+                } else {
+                    Err(Value::Error("#NUM!".to_string()))
+                }
+            }
             Value::Blank => Ok(0.0),
             Value::Bool(b) => Ok(if *b { 1.0 } else { 0.0 }),
-            Value::Text(s) => s
-                .trim()
-                .parse::<f64>()
-                .map_err(|_| Value::Error("#VALUE!".to_string())),
+            Value::Text(s) => parse_excel_f64(s).ok_or_else(|| Value::Error("#VALUE!".to_string())),
             Value::Error(e) => Err(Value::Error(e.clone())),
             Value::Range(_) | Value::SingleCellRange(_) => Err(Value::Error("#VALUE!".to_string())),
             Value::Reference(value) => value.as_number(),
@@ -803,10 +843,9 @@ impl Value {
                 } else if text.eq_ignore_ascii_case("TRUE") {
                     Ok(true)
                 } else {
-                    match text.parse::<f64>() {
-                        Ok(n) if n.is_finite() => Ok(n != 0.0),
-                        Ok(_) => Err(Value::Error("#NUM!".to_string())),
-                        Err(_) => Err(Value::Error("#VALUE!".to_string())),
+                    match parse_excel_f64(text) {
+                        Some(n) => Ok(n != 0.0),
+                        None => Err(Value::Error("#VALUE!".to_string())),
                     }
                 }
             }
@@ -855,6 +894,7 @@ struct Parser<'a, 'r> {
     input: &'a str,
     pos: usize,
     depth: usize,
+    evaluate: bool,
     operation_budget: OperationBudget,
     resolve_ref:
         &'r mut dyn FnMut(RefRequest) -> std::result::Result<Value, FormulaUnsupportedReason>,
@@ -873,9 +913,21 @@ impl<'a, 'r> Parser<'a, 'r> {
             input,
             pos: 0,
             depth: 0,
+            evaluate: true,
             operation_budget,
             resolve_ref,
         }
+    }
+
+    fn parse_in_mode(
+        &mut self,
+        evaluate: bool,
+    ) -> std::result::Result<Value, FormulaUnsupportedReason> {
+        let previous = self.evaluate;
+        self.evaluate = evaluate;
+        let result = self.parse_comparison();
+        self.evaluate = previous;
+        result
     }
 
     fn eof(&self) -> bool {
@@ -918,7 +970,11 @@ impl<'a, 'r> Parser<'a, 'r> {
             };
             self.charge_operation()?;
             let right = self.parse_concat()?;
-            left = compare_values(left, right, op);
+            left = if self.evaluate {
+                compare_values(left, right, op)
+            } else {
+                Value::Blank
+            };
         }
     }
 
@@ -931,7 +987,11 @@ impl<'a, 'r> Parser<'a, 'r> {
             }
             self.charge_operation()?;
             let right = self.parse_add()?;
-            left = binary_text(left, right, &self.operation_budget)?;
+            left = if self.evaluate {
+                binary_text(left, right, &self.operation_budget)?
+            } else {
+                Value::Blank
+            };
         }
     }
 
@@ -941,10 +1001,20 @@ impl<'a, 'r> Parser<'a, 'r> {
             self.skip_ws();
             if self.consume_char('+') {
                 self.charge_operation()?;
-                left = binary_number(left, self.parse_mul()?, |a, b| a + b);
+                let right = self.parse_mul()?;
+                left = if self.evaluate {
+                    binary_number(left, right, |a, b| a + b)
+                } else {
+                    Value::Blank
+                };
             } else if self.consume_char('-') {
                 self.charge_operation()?;
-                left = binary_number(left, self.parse_mul()?, |a, b| a - b);
+                let right = self.parse_mul()?;
+                left = if self.evaluate {
+                    binary_number(left, right, |a, b| a - b)
+                } else {
+                    Value::Blank
+                };
             } else {
                 return Ok(left);
             }
@@ -957,14 +1027,23 @@ impl<'a, 'r> Parser<'a, 'r> {
             self.skip_ws();
             if self.consume_char('*') {
                 self.charge_operation()?;
-                left = binary_number(left, self.parse_power()?, |a, b| a * b);
+                let right = self.parse_power()?;
+                left = if self.evaluate {
+                    binary_number(left, right, |a, b| a * b)
+                } else {
+                    Value::Blank
+                };
             } else if self.consume_char('/') {
                 self.charge_operation()?;
                 let right = self.parse_power()?;
-                left = match right.into_number() {
-                    Ok(0.0) => Value::Error("#DIV/0!".to_string()),
-                    Ok(number) => binary_number(left, Value::Number(number), |a, b| a / b),
-                    Err(e) => e,
+                left = if self.evaluate {
+                    match (left.into_number(), right.into_number()) {
+                        (Err(e), _) | (_, Err(e)) => e,
+                        (Ok(_), Ok(0.0)) => Value::Error("#DIV/0!".to_string()),
+                        (Ok(a), Ok(b)) => finite_number(a / b),
+                    }
+                } else {
+                    Value::Blank
                 };
             } else {
                 return Ok(left);
@@ -985,7 +1064,11 @@ impl<'a, 'r> Parser<'a, 'r> {
             }
             self.charge_operation()?;
             let right = self.parse_unary()?;
-            left = binary_power(left, right);
+            left = if self.evaluate {
+                binary_power(left, right)
+            } else {
+                Value::Blank
+            };
         }
     }
 
@@ -1000,13 +1083,23 @@ impl<'a, 'r> Parser<'a, 'r> {
         self.skip_ws();
         if self.consume_char('+') {
             self.charge_operation()?;
-            return self.parse_unary().and_then(Value::into_function_value);
+            let value = self.parse_unary()?;
+            return if self.evaluate {
+                value.into_function_value()
+            } else {
+                Ok(Value::Blank)
+            };
         }
         if self.consume_char('-') {
             self.charge_operation()?;
-            return Ok(match self.parse_unary()?.into_number() {
-                Ok(n) => Value::Number(-n),
-                Err(e) => e,
+            let value = self.parse_unary()?;
+            return Ok(if self.evaluate {
+                match value.into_number() {
+                    Ok(n) => finite_number(-n),
+                    Err(e) => e,
+                }
+            } else {
+                Value::Blank
             });
         }
         self.parse_postfix()
@@ -1018,12 +1111,19 @@ impl<'a, 'r> Parser<'a, 'r> {
             self.skip_ws();
             if self.consume_char('%') {
                 self.charge_operation()?;
-                value = match value.into_number() {
-                    Ok(n) => Value::Number(n / 100.0),
-                    Err(e) => e,
+                value = if self.evaluate {
+                    match value.into_number() {
+                        Ok(n) => finite_number(n / 100.0),
+                        Err(e) => e,
+                    }
+                } else {
+                    Value::Blank
                 };
             } else if self.consume_char('#') {
-                return Err(FormulaUnsupportedReason::ArraySemantics);
+                if self.evaluate {
+                    return Err(FormulaUnsupportedReason::ArraySemantics);
+                }
+                value = Value::Blank;
             } else {
                 return Ok(value);
             }
@@ -1046,12 +1146,24 @@ impl<'a, 'r> Parser<'a, 'r> {
     fn parse_primary_inner(&mut self) -> std::result::Result<Value, FormulaUnsupportedReason> {
         self.skip_ws();
         match self.peek() {
-            Some('"') => self.parse_string().map(Value::Text),
+            Some('"') => self.parse_string().map(|text| {
+                if self.evaluate {
+                    Value::Text(text)
+                } else {
+                    Value::Blank
+                }
+            }),
             Some('\'') => self.parse_quoted_sheet_reference(),
-            Some('#') => self.parse_error().map(Value::Error),
+            Some('#') => self.parse_error().map(|error| {
+                if self.evaluate {
+                    Value::Error(error)
+                } else {
+                    Value::Blank
+                }
+            }),
             Some('$') => self.parse_unqualified_reference(),
             Some('0'..='9') if self.starts_whole_row_range() => self.parse_unqualified_reference(),
-            Some('0'..='9') | Some('.') => self.parse_number().map(Value::Number),
+            Some('0'..='9') | Some('.') => self.parse_number(),
             Some('(') => {
                 self.bump();
                 let value = self.parse_comparison()?;
@@ -1080,11 +1192,39 @@ impl<'a, 'r> Parser<'a, 'r> {
             return self.parse_sheet_reference(ident);
         }
         if self.consume_char('(') {
+            if !self.evaluate {
+                self.skip_ws();
+                if self.consume_char(')') {
+                    self.charge_operation()?;
+                    return Ok(Value::Blank);
+                }
+                loop {
+                    let _ = self.parse_comparison()?;
+                    self.skip_ws();
+                    if self.consume_char(')') {
+                        self.charge_operation()?;
+                        return Ok(Value::Blank);
+                    }
+                    if self.consume_char(',') {
+                        continue;
+                    }
+                    return Err(FormulaUnsupportedReason::UnparsableExpression);
+                }
+            }
             // MS-XLSX §2.2.3 lists this exact future-function storage spelling.
             let function = match ident_upper.as_str() {
                 "_XLFN.IFNA" => "IFNA",
                 name => name,
             };
+            if function == "IF" {
+                return self.parse_if();
+            }
+            if function == "IFERROR" {
+                return self.parse_iferror(false);
+            }
+            if function == "IFNA" {
+                return self.parse_iferror(true);
+            }
             if is_volatile(function) {
                 return Err(FormulaUnsupportedReason::Volatile);
             }
@@ -1132,6 +1272,9 @@ impl<'a, 'r> Parser<'a, 'r> {
             if parse_reference_range(&ident, &end).is_none() {
                 return Err(FormulaUnsupportedReason::UnparsableExpression);
             }
+            if !self.evaluate {
+                return Ok(Value::Blank);
+            }
             return (self.resolve_ref)(RefRequest::Range {
                 sheet: None,
                 start: ident.clone(),
@@ -1139,16 +1282,129 @@ impl<'a, 'r> Parser<'a, 'r> {
             });
         }
         if parse_a1_ref(&ident).is_some() {
+            if !self.evaluate {
+                return Ok(Value::Blank);
+            }
             return (self.resolve_ref)(RefRequest::Cell {
                 sheet: None,
                 reference: ident,
             });
         }
         match ident_upper.as_str() {
-            "TRUE" => Ok(Value::Bool(true)),
-            "FALSE" => Ok(Value::Bool(false)),
-            _ => (self.resolve_ref)(RefRequest::Name { name: ident }),
+            "TRUE" => Ok(if self.evaluate {
+                Value::Bool(true)
+            } else {
+                Value::Blank
+            }),
+            "FALSE" => Ok(if self.evaluate {
+                Value::Bool(false)
+            } else {
+                Value::Blank
+            }),
+            _ => {
+                if !self.evaluate {
+                    Ok(Value::Blank)
+                } else {
+                    (self.resolve_ref)(RefRequest::Name { name: ident })
+                }
+            }
         }
+    }
+
+    fn parse_if(&mut self) -> std::result::Result<Value, FormulaUnsupportedReason> {
+        self.skip_ws();
+        if self.consume_char(')') {
+            self.charge_operation()?;
+            return Ok(Value::Error("#VALUE!".to_string()));
+        }
+        let cond_val = self.parse_comparison()?;
+        self.skip_ws();
+        if self.consume_char(')') {
+            self.charge_operation()?;
+            return Ok(Value::Error("#VALUE!".to_string()));
+        }
+        if !self.consume_char(',') {
+            return Err(FormulaUnsupportedReason::UnparsableExpression);
+        }
+
+        let condition = cond_val.as_bool();
+        let eval_true = matches!(condition, Ok(true));
+        let true_val = self.parse_in_mode(eval_true)?;
+        self.skip_ws();
+
+        let mut arg_count = 2usize;
+        let mut false_val = Value::Bool(false);
+        if self.consume_char(',') {
+            arg_count = 3;
+            let eval_false = matches!(condition, Ok(false));
+            false_val = self.parse_in_mode(eval_false)?;
+            self.skip_ws();
+            while self.consume_char(',') {
+                arg_count += 1;
+                let _ = self.parse_in_mode(false)?;
+                self.skip_ws();
+            }
+        }
+        if !self.consume_char(')') {
+            return Err(FormulaUnsupportedReason::UnparsableExpression);
+        }
+        self.charge_operation()?;
+        if !(2..=3).contains(&arg_count) {
+            return Ok(Value::Error("#VALUE!".to_string()));
+        }
+        let selected = match condition {
+            Ok(true) => true_val,
+            Ok(false) => false_val,
+            Err(error) => return Ok(error),
+        };
+        self.operation_budget.reserve_value_copy(&selected)?;
+        selected.into_selected_reference()
+    }
+
+    fn parse_iferror(
+        &mut self,
+        only_na: bool,
+    ) -> std::result::Result<Value, FormulaUnsupportedReason> {
+        self.skip_ws();
+        if self.consume_char(')') {
+            self.charge_operation()?;
+            return Ok(Value::Error("#VALUE!".to_string()));
+        }
+        let primary = self.parse_comparison()?;
+        self.skip_ws();
+        if self.consume_char(')') {
+            self.charge_operation()?;
+            return Ok(Value::Error("#VALUE!".to_string()));
+        }
+        if !self.consume_char(',') {
+            return Err(FormulaUnsupportedReason::UnparsableExpression);
+        }
+
+        let is_range = matches!(primary, Value::Range(_));
+        let replace = !is_range
+            && matches!(primary.function_scalar(), Value::Error(error) if !only_na || error == "#N/A");
+        let fallback = self.parse_in_mode(replace)?;
+        self.skip_ws();
+
+        let mut arg_count = 2usize;
+        while self.consume_char(',') {
+            arg_count += 1;
+            let _ = self.parse_in_mode(false)?;
+            self.skip_ws();
+        }
+        if !self.consume_char(')') {
+            return Err(FormulaUnsupportedReason::UnparsableExpression);
+        }
+        self.charge_operation()?;
+        if arg_count != 2 {
+            return Ok(Value::Error("#VALUE!".to_string()));
+        }
+        if is_range {
+            return Err(FormulaUnsupportedReason::ArraySemantics);
+        }
+        let chosen = if replace { fallback } else { primary };
+        self.operation_budget.reserve_value_copy(&chosen)?;
+        chosen.into_function_value()
     }
 
     fn parse_quoted_sheet_reference(
@@ -1186,6 +1442,9 @@ impl<'a, 'r> Parser<'a, 'r> {
             if parse_reference_range(&start, &end).is_none() {
                 return Err(FormulaUnsupportedReason::UnparsableExpression);
             }
+            if !self.evaluate {
+                return Ok(Value::Blank);
+            }
             return (self.resolve_ref)(RefRequest::Range {
                 sheet: Some(sheet),
                 start,
@@ -1194,6 +1453,9 @@ impl<'a, 'r> Parser<'a, 'r> {
         }
         if parse_a1_ref(&start).is_none() {
             return Err(FormulaUnsupportedReason::UnparsableExpression);
+        }
+        if !self.evaluate {
+            return Ok(Value::Blank);
         }
         (self.resolve_ref)(RefRequest::Cell {
             sheet: Some(sheet),
@@ -1212,6 +1474,9 @@ impl<'a, 'r> Parser<'a, 'r> {
             if parse_reference_range(&start, &end).is_none() {
                 return Err(FormulaUnsupportedReason::UnparsableExpression);
             }
+            if !self.evaluate {
+                return Ok(Value::Blank);
+            }
             return (self.resolve_ref)(RefRequest::Range {
                 sheet: None,
                 start,
@@ -1220,6 +1485,9 @@ impl<'a, 'r> Parser<'a, 'r> {
         }
         if parse_a1_ref(&start).is_none() {
             return Err(FormulaUnsupportedReason::UnparsableExpression);
+        }
+        if !self.evaluate {
+            return Ok(Value::Blank);
         }
         (self.resolve_ref)(RefRequest::Cell {
             sheet: None,
@@ -1272,20 +1540,24 @@ impl<'a, 'r> Parser<'a, 'r> {
         loop {
             match self.bump() {
                 Some('"') if self.consume_char('"') => {
-                    self.operation_budget.grow_text(out.len(), 1)?;
-                    out.push('"');
+                    if self.evaluate {
+                        self.operation_budget.grow_text(out.len(), 1)?;
+                        out.push('"');
+                    }
                 }
                 Some('"') => return Ok(out),
                 Some(c) => {
-                    self.operation_budget.grow_text(out.len(), c.len_utf8())?;
-                    out.push(c);
+                    if self.evaluate {
+                        self.operation_budget.grow_text(out.len(), c.len_utf8())?;
+                        out.push(c);
+                    }
                 }
                 None => return Err(FormulaUnsupportedReason::UnparsableExpression),
             }
         }
     }
 
-    fn parse_number(&mut self) -> std::result::Result<f64, FormulaUnsupportedReason> {
+    fn parse_number(&mut self) -> std::result::Result<Value, FormulaUnsupportedReason> {
         let start = self.pos;
         while matches!(self.peek(), Some(c) if c.is_ascii_digit() || matches!(c, '.' | 'e' | 'E' | '+' | '-'))
         {
@@ -1301,9 +1573,14 @@ impl<'a, 'r> Parser<'a, 'r> {
             }
             self.bump();
         }
-        self.input[start..self.pos]
-            .parse()
-            .map_err(|_| FormulaUnsupportedReason::UnparsableExpression)
+        let parsed = self.input[start..self.pos]
+            .parse::<f64>()
+            .map_err(|_| FormulaUnsupportedReason::UnparsableExpression)?;
+        Ok(if self.evaluate {
+            finite_number(parsed)
+        } else {
+            Value::Blank
+        })
     }
 
     fn parse_error(&mut self) -> std::result::Result<String, FormulaUnsupportedReason> {
@@ -1315,6 +1592,9 @@ impl<'a, 'r> Parser<'a, 'r> {
         for literal in error_literals() {
             if self.input[self.pos..].starts_with(literal) {
                 self.pos += literal.len();
+                if !self.evaluate {
+                    return Ok(String::new());
+                }
                 self.operation_budget.grow_text(0, literal.len())?;
                 return Ok(literal.to_string());
             }
@@ -1323,6 +1603,9 @@ impl<'a, 'r> Parser<'a, 'r> {
         while matches!(self.peek(), Some(c) if !c.is_whitespace() && !matches!(c, ')' | ',' | '+' | '-' | '*' | '/' | '^' | '&' | '=' | '<' | '>'))
         {
             self.bump();
+        }
+        if !self.evaluate {
+            return Ok(String::new());
         }
         self.operation_budget.grow_text(0, self.pos - start)?;
         Ok(self.input[start..self.pos].to_string())
@@ -1437,9 +1720,6 @@ fn evaluate_function(
         "AVERAGE" => Ok(eval_average(args)),
         "COUNT" => Ok(eval_count(args)),
         "COUNTA" => Ok(eval_counta(args)),
-        "IF" => eval_if(args),
-        "IFERROR" => eval_iferror(args, false),
-        "IFNA" => eval_iferror(args, true),
         "ROUND" => eval_round(args, RoundKind::Standard),
         "ROUNDUP" => eval_round(args, RoundKind::AwayFromZero),
         "ROUNDDOWN" => eval_round(args, RoundKind::TowardZero),
@@ -1515,18 +1795,22 @@ fn for_each_value<'a>(
 
 fn aggregate_number(value: &Value, in_range: bool) -> std::result::Result<Option<f64>, Value> {
     match value {
-        Value::Number(number) => Ok(Some(*number)),
+        Value::Number(number) => {
+            if number.is_finite() {
+                Ok(Some(*number))
+            } else {
+                Err(Value::Error("#NUM!".to_string()))
+            }
+        }
         Value::Bool(number) if !in_range => Ok(Some(if *number { 1.0 } else { 0.0 })),
         Value::Bool(_) => Ok(None),
         Value::Text(text) => {
             if in_range {
                 return Ok(None);
             }
-            let text = text.trim();
-            match text.parse::<f64>() {
-                Ok(number) if number.is_finite() => Ok(Some(number)),
-                _ => Err(Value::Error("#VALUE!".to_string())),
-            }
+            parse_excel_f64(text)
+                .map(Some)
+                .ok_or_else(|| Value::Error("#VALUE!".to_string()))
         }
         Value::Blank => Ok(None),
         Value::Error(error) => Err(Value::Error(error.clone())),
@@ -1540,8 +1824,8 @@ fn count_if_number_like(value: &Value, in_range: bool) -> std::result::Result<bo
     // COUNT ignores errors even when passed directly.
     // https://support.microsoft.com/en-us/excel/functions/count-function
     match value {
-        Value::Number(_) => Ok(true),
-        Value::Text(text) if !in_range => Ok(text.trim().parse::<f64>().is_ok_and(f64::is_finite)),
+        Value::Number(n) => Ok(n.is_finite()),
+        Value::Text(text) if !in_range => Ok(parse_excel_f64(text).is_some()),
         Value::Bool(_) if !in_range => Ok(true),
         Value::Blank => Ok(false),
         Value::Text(_)
@@ -1567,7 +1851,7 @@ fn eval_sum(args: &[Value]) -> Value {
         return error;
     }
     if have_any {
-        Value::Number(total)
+        finite_number(total)
     } else {
         Value::Number(0.0)
     }
@@ -1587,7 +1871,7 @@ fn eval_number_fold(args: &[Value], init: f64, f: fn(f64, f64) -> f64) -> Value 
         return error;
     }
     if seen {
-        Value::Number(acc)
+        finite_number(acc)
     } else {
         Value::Number(0.0)
     }
@@ -1609,7 +1893,7 @@ fn eval_average(args: &[Value]) -> Value {
     if count == 0 {
         Value::Error("#DIV/0!".to_string())
     } else {
-        Value::Number(total / count as f64)
+        finite_number(total / count as f64)
     }
 }
 
@@ -1645,36 +1929,6 @@ fn eval_counta(args: &[Value]) -> Value {
     Value::Number(count as f64)
 }
 
-fn eval_if(args: &[Value]) -> std::result::Result<Value, FormulaUnsupportedReason> {
-    if !(2..=3).contains(&args.len()) {
-        return Ok(Value::Error("#VALUE!".to_string()));
-    }
-    let condition = match args[0].as_bool() {
-        Ok(condition) => condition,
-        Err(error) => return Ok(error),
-    };
-    let true_value = args.get(1).cloned().unwrap_or(Value::Bool(false));
-    let false_value = args.get(2).cloned().unwrap_or(Value::Bool(false));
-    if condition { true_value } else { false_value }.into_selected_reference()
-}
-
-fn eval_iferror(
-    args: &[Value],
-    only_na: bool,
-) -> std::result::Result<Value, FormulaUnsupportedReason> {
-    if matches!(args[0], Value::Range(_)) {
-        return Err(FormulaUnsupportedReason::ArraySemantics);
-    }
-    let replace =
-        matches!(args[0].function_scalar(), Value::Error(error) if !only_na || error == "#N/A");
-    if replace {
-        args[1].clone()
-    } else {
-        args[0].clone()
-    }
-    .into_function_value()
-}
-
 fn eval_round(
     args: &[Value],
     kind: RoundKind,
@@ -1696,7 +1950,7 @@ fn decimal_round_value(number: f64, digits: f64, kind: RoundKind) -> Value {
         .then(|| round_decimal(number, digits.trunc() as i32, kind))
         .flatten();
     match rounded {
-        Some(number) => Value::Number(number),
+        Some(number) => finite_number(number),
         None => Value::Error("#NUM!".to_string()),
     }
 }
@@ -1765,7 +2019,7 @@ fn eval_unary_numeric(
         Ok(number) => number,
         Err(error) => return Ok(error),
     };
-    Ok(Value::Number(f(number)))
+    Ok(finite_number(f(number)))
 }
 
 fn eval_trunc(args: &[Value]) -> std::result::Result<Value, FormulaUnsupportedReason> {
@@ -1788,10 +2042,10 @@ fn eval_sqrt(args: &[Value]) -> std::result::Result<Value, FormulaUnsupportedRea
         Ok(number) => number,
         Err(error) => return Ok(error),
     };
-    if number < 0.0 {
+    if number < 0.0 || !number.is_finite() {
         Ok(Value::Error("#NUM!".to_string()))
     } else {
-        Ok(Value::Number(number.sqrt()))
+        Ok(finite_number(number.sqrt()))
     }
 }
 
@@ -1835,9 +2089,11 @@ fn eval_mod(args: &[Value]) -> std::result::Result<Value, FormulaUnsupportedReas
     }
     // Excel's MOD takes the sign of the divisor (MOD(n,d) == n - d*FLOOR(n/d)),
     // unlike Rust's truncating '%' which takes the sign of the dividend.
-    Ok(Value::Number(
-        numerator - denominator * (numerator / denominator).floor(),
-    ))
+    let quotient = (numerator / denominator).floor();
+    if !quotient.is_finite() {
+        return Ok(Value::Error("#NUM!".to_string()));
+    }
+    Ok(finite_number(numerator - denominator * quotient))
 }
 
 fn eval_product(args: &[Value]) -> Value {
@@ -1854,7 +2110,7 @@ fn eval_product(args: &[Value]) -> Value {
         return error;
     }
     if have_any {
-        Value::Number(product)
+        finite_number(product)
     } else {
         Value::Number(0.0)
     }
@@ -2128,16 +2384,16 @@ fn eval_value(args: &[Value]) -> std::result::Result<Value, FormulaUnsupportedRe
         Ok(value) => value,
         Err(error) => return Ok(error),
     };
-    match text.trim().parse::<f64>() {
-        Ok(number) => Ok(Value::Number(number)),
-        Err(_) => Ok(Value::Error("#VALUE!".to_string())),
+    match parse_excel_f64(&text) {
+        Some(number) => Ok(Value::Number(number)),
+        None => Ok(Value::Error("#VALUE!".to_string())),
     }
 }
 
 fn binary_number(left: Value, right: Value, f: impl FnOnce(f64, f64) -> f64) -> Value {
     match (left.into_number(), right.into_number()) {
         (Err(e), _) | (_, Err(e)) => e,
-        (Ok(a), Ok(b)) => Value::Number(f(a, b)),
+        (Ok(a), Ok(b)) => finite_number(f(a, b)),
     }
 }
 
@@ -2174,12 +2430,7 @@ fn binary_text(
 /// instead of silently storing NaN/Infinity. Shared by the '^' operator and
 /// POWER() so the two can't drift apart.
 fn numeric_power(base: f64, exponent: f64) -> Value {
-    let result = base.powf(exponent);
-    if result.is_finite() {
-        Value::Number(result)
-    } else {
-        Value::Error("#NUM!".to_string())
-    }
+    finite_number(base.powf(exponent))
 }
 
 fn binary_power(left: Value, right: Value) -> Value {
@@ -2216,9 +2467,9 @@ fn required_text(args: &[Value], index: usize) -> std::result::Result<Cow<'_, st
 fn compare_rank(value: &Value) -> u8 {
     match value {
         Value::Number(_) => 0,
-        // A blank operand behaves like the number 0 in comparisons, matching
-        // how `Value::as_number` already treats blanks everywhere else in
-        // this evaluator.
+        // `compare_values` handles `Value::Blank` before consulting
+        // `compare_rank` so blanks coerce to `""`, `FALSE`, or `0.0` to match
+        // the opposite operand. Keep rank 0 here as a stable fallback.
         Value::Blank => 0,
         Value::Text(_) => 1,
         Value::Bool(_) => 2,
@@ -2248,25 +2499,49 @@ fn compare_values(left: Value, right: Value, op: CompareOp) -> Value {
     {
         return Value::Error("#VALUE!".to_string());
     }
-    let ordering = if compare_rank(&left) == compare_rank(&right) {
-        match (&left, &right) {
+    let ordering = match (&left, &right) {
+        // Excel blank comparison coercion: a blank operand adapts to the other
+        // operand's type ("" for text, FALSE for logical, 0.0 for number).
+        (Value::Blank, Value::Blank) => Some(std::cmp::Ordering::Equal),
+        (Value::Blank, Value::Text(s)) => Some(if s.is_empty() {
+            std::cmp::Ordering::Equal
+        } else {
+            std::cmp::Ordering::Less
+        }),
+        (Value::Text(s), Value::Blank) => Some(if s.is_empty() {
+            std::cmp::Ordering::Equal
+        } else {
+            std::cmp::Ordering::Greater
+        }),
+        (Value::Blank, Value::Bool(b)) => Some(false.cmp(b)),
+        (Value::Bool(b), Value::Blank) => Some(b.cmp(&false)),
+        (Value::Blank, Value::Number(n)) => {
+            if !n.is_finite() {
+                return Value::Error("#NUM!".to_string());
+            }
+            0.0_f64.partial_cmp(n)
+        }
+        (Value::Number(n), Value::Blank) => {
+            if !n.is_finite() {
+                return Value::Error("#NUM!".to_string());
+            }
+            n.partial_cmp(&0.0)
+        }
+        _ if compare_rank(&left) == compare_rank(&right) => match (&left, &right) {
             (Value::Text(a), Value::Text(b)) => Some(
                 a.bytes()
                     .map(|byte| byte.to_ascii_uppercase())
                     .cmp(b.bytes().map(|byte| byte.to_ascii_uppercase())),
             ),
             (Value::Bool(a), Value::Bool(b)) => Some(a.cmp(b)),
-            // Number vs Number, Number vs Blank, or Blank vs Blank: compare
-            // numerically (blank reads as 0.0, matching `as_number`).
             _ => match (left.as_number(), right.as_number()) {
                 (Ok(a), Ok(b)) => a.partial_cmp(&b),
                 (Err(e), _) | (_, Err(e)) => return e,
             },
-        }
-    } else {
+        },
         // Different ranks: use Excel's fixed cross-type ordering, never
         // coercing text to a number for the comparison.
-        Some(compare_rank(&left).cmp(&compare_rank(&right)))
+        _ => Some(compare_rank(&left).cmp(&compare_rank(&right))),
     };
     let Some(ordering) = ordering else {
         return Value::Error("#VALUE!".to_string());
@@ -2500,21 +2775,21 @@ fn normalize_odf_endpoint(endpoint: &str) -> std::result::Result<String, Formula
 }
 
 fn parse_a1_ref(reference: &str) -> Option<(u32, u16)> {
-    let normalized = reference.replace('$', "");
-    let reference = normalized.as_str();
-    let split = reference.find(|c: char| c.is_ascii_digit())?;
-    if split == 0 {
+    let rest = reference.strip_prefix('$').unwrap_or(reference);
+    let col_len = rest
+        .bytes()
+        .take_while(|byte| byte.is_ascii_alphabetic())
+        .count();
+    if col_len == 0 || col_len > 3 {
         return None;
     }
-    let (letters, digits) = reference.split_at(split);
-    if letters.len() > 3 || digits.is_empty() || !digits.chars().all(|c| c.is_ascii_digit()) {
+    let (letters, rest) = rest.split_at(col_len);
+    let digits = rest.strip_prefix('$').unwrap_or(rest);
+    if digits.is_empty() || !digits.bytes().all(|byte| byte.is_ascii_digit()) {
         return None;
     }
     let mut col = 0u32;
     for b in letters.bytes() {
-        if !b.is_ascii_alphabetic() {
-            return None;
-        }
         col = col * 26 + u32::from(b.to_ascii_uppercase() - b'A' + 1);
     }
     let row = digits.parse::<u32>().ok()?;
@@ -3740,11 +4015,8 @@ mod tests {
     fn if_condition_error_propagates_but_untaken_branch_error_does_not() {
         // The condition's error always propagates.
         assert_div0("IF(1/0,1,2)");
-        // The evaluator evaluates every argument eagerly (it isn't lazy like
-        // real Excel), but IF still only *returns* the selected branch, so
-        // an error sitting in the branch that was NOT selected never
-        // surfaces in the result -- matching Excel's observable behavior
-        // even though the mechanism differs.
+        // IF short-circuits the unselected branch, so an error sitting in the
+        // branch that was NOT selected never surfaces in the result.
         assert_eq!(
             eval("IF(FALSE,1/0,5)"),
             FormulaEvaluation::Computed(Cell::Number(5.0))

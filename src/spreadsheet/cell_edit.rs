@@ -220,7 +220,7 @@ impl Spreadsheet {
         ))?;
         let path = worksheet_path(package, sheet_name)?;
         peek_part_tree(package, &path, Error::MissingWorkbook, |tree| {
-            validate_formula_group_replacement(tree, (row, col, row, col))
+            validate_range_targets(tree, (row, col, row, col))
         })?;
         let before = package.touched_parts();
         let tree = package.part_tree_mut(&path)?;
@@ -283,14 +283,14 @@ impl Spreadsheet {
             package,
             &path,
             Error::Zip("worksheet XML is missing"),
-            |tree| Ok(sml_cell_has_value(tree, row, col)),
+            |tree| {
+                validate_range_targets(tree, (row, col, row, col))?;
+                Ok(sml_cell_has_value(tree, row, col))
+            },
         )?;
         if !has_value {
             return Ok(());
         }
-        peek_part_tree(package, &path, Error::MissingWorkbook, |tree| {
-            validate_formula_group_replacement(tree, (row, col, row, col))
-        })?;
 
         let before = package.touched_parts();
         let tree = package.part_tree_mut(&path)?;
@@ -346,7 +346,7 @@ impl Spreadsheet {
         }
         if !values.is_empty() {
             peek_part_tree(package, &path, Error::MissingWorkbook, |tree| {
-                validate_formula_group_replacement(tree, (row, 0, row, values.len() as u16 - 1))
+                validate_range_targets(tree, (row, 0, row, values.len() as u16 - 1))
             })?;
         }
         let before = package.touched_parts();
@@ -412,7 +412,7 @@ impl Spreadsheet {
         ))?;
         let path = worksheet_path(package, sheet_name)?;
         peek_part_tree(package, &path, Error::MissingWorkbook, |tree| {
-            validate_formula_group_replacement(tree, (row0, col0, row1, col1))
+            validate_range_targets(tree, (row0, col0, row1, col1))
         })?;
         let before = package.touched_parts();
         let tree = package.part_tree_mut(&path)?;
@@ -536,6 +536,9 @@ fn validate_range_targets(tree: &XmlTree, range: (u32, u16, u32, u16)) -> Result
     let root = tree.root_element().ok_or(Error::MissingWorkbook)?;
     if let Some(merges) = tree.child_by_name(root, b"mergeCells") {
         for &merge in tree.children_of(merges) {
+            if tree.element_name(merge).is_none() {
+                continue;
+            }
             let (r0, c0, r1, c1) = tree
                 .attr_value(merge, b"ref")
                 .and_then(|value| std::str::from_utf8(value).ok())
@@ -894,6 +897,8 @@ fn sml_edit_cell_range(
                     }
                 }
                 tree.remove_attr(cell, b"t");
+                tree.remove_attr(cell, b"cm");
+                tree.remove_attr(cell, b"vm");
             }
         }
     }
@@ -958,10 +963,8 @@ fn validate_edit_cell_value(value: &Cell) -> Result<()> {
 // after a multibyte character" bug class from the old string-splicing
 // implementation cannot recur here by construction.
 
-/// Find (or create) the target worksheet's `<sheetData>` element. A
-/// worksheet missing it entirely (unusual, but the old string-splicing code
-/// tolerated it) gets one appended as the last child of `<worksheet>`,
-/// mirroring that same fallback.
+/// Find (or create at its ECMA-376 Part 1 §18.3.1.99 `CT_Worksheet` schema
+/// slot) the target worksheet's `<sheetData>` element.
 pub(super) fn sml_sheet_data(tree: &mut XmlTree) -> Result<NodeId> {
     let worksheet = tree
         .root_element()
@@ -969,8 +972,9 @@ pub(super) fn sml_sheet_data(tree: &mut XmlTree) -> Result<NodeId> {
     if let Some(sheet_data) = tree.child_by_name(worksheet, b"sheetData") {
         return Ok(sheet_data);
     }
-    let idx = tree.children_of(worksheet).len();
-    tree.insert_fragment_at(worksheet, idx, b"<sheetData></sheetData>")
+    // ECMA-376 Part 1 §18.3.1.99 (CT_Worksheet): <sheetData> has rank 5
+    // (after <cols>, before <sheetCalcPr>/<mergeCells>/<pageMargins>/<extLst>).
+    super::sheet_layout::insert_worksheet_fragment(tree, worksheet, 5, b"<sheetData></sheetData>")
 }
 
 /// A `<row>` child's parsed `r=` (1-based row number), or `None` if absent or
@@ -1131,15 +1135,9 @@ pub(super) fn sml_set_cell_value(tree: &mut XmlTree, cell: NodeId, value: &Cell)
                 Some(t) => CellTypeAttr::Set(t),
                 None => CellTypeAttr::Remove,
             };
-            let v_space = if matches!(cached.as_ref(), Cell::Text(_)) {
-                r#" xml:space="preserve""#
-            } else {
-                ""
-            };
-            (
-                type_attr,
-                format!("<f>{}</f><v{v_space}>{v}</v>", esc_text(formula)),
-            )
+            // ECMA-376 Part 1 §18.3.1.96 (v, ST_Xstring): `<v>` is a simple
+            // type and permits no attributes (`xml:space` is valid only on `<t>`).
+            (type_attr, format!("<f>{}</f><v>{v}</v>", esc_text(formula)))
         }
     };
 
@@ -1159,18 +1157,8 @@ fn sml_set_formula_cached_value(tree: &mut XmlTree, cell: NodeId, value: &Cell) 
             return Err(Error::Zip("formula cache must be a scalar cell value"))
         }
     };
-    let v_space = if matches!(value, Cell::Text(_)) {
-        r#" xml:space="preserve""#
-    } else {
-        ""
-    };
-    sml_replace_cell_value(
-        tree,
-        cell,
-        type_attr,
-        &format!("<v{v_space}>{encoded}</v>"),
-        false,
-    )
+    // ECMA-376 Part 1 §18.3.1.96 (v, ST_Xstring): `<v>` permits no attributes.
+    sml_replace_cell_value(tree, cell, type_attr, &format!("<v>{encoded}</v>"), false)
 }
 
 fn sml_replace_cell_value(
@@ -1212,7 +1200,33 @@ fn sml_replace_cell_value(
         CellTypeAttr::Set(val) => tree.set_attr(cell, b"t", val)?,
         CellTypeAttr::Remove => tree.remove_attr(cell, b"t"),
     }
-    let idx = tree.children_of(cell).len();
+    if replace_formula {
+        // ECMA-376 Part 1 §18.3.1.4 (CT_Cell): strip stale cell/value metadata
+        // indices (`cm`/`vm`) when replacing a cell's value or formula.
+        tree.remove_attr(cell, b"cm");
+        tree.remove_attr(cell, b"vm");
+    }
+    // ECMA-376 Part 1 §18.3.1.4 (CT_Cell): child sequence is `<f>?`, `<v>?`,
+    // `<is>?`, `<extLst>?`. Always insert value elements before `<extLst>`,
+    // and insert `<v>` after `<f>` when refreshing a formula cache in place.
+    let children = tree.children_of(cell);
+    let ext_lst_pos = children
+        .iter()
+        .position(|&node| tree.element_name(node).map(super::local) == Some(b"extLst"));
+    let idx = if !replace_formula {
+        let after_f = children
+            .iter()
+            .position(|&node| tree.element_name(node).map(super::local) == Some(b"f"))
+            .map(|pos| pos + 1);
+        match (after_f, ext_lst_pos) {
+            (Some(f_next), Some(ext_pos)) => f_next.min(ext_pos),
+            (Some(f_next), None) => f_next,
+            (None, Some(ext_pos)) => ext_pos,
+            (None, None) => children.len(),
+        }
+    } else {
+        ext_lst_pos.unwrap_or(children.len())
+    };
     tree.insert_fragment_at(cell, idx, frag.as_bytes())?;
     Ok(())
 }
@@ -1306,6 +1320,8 @@ fn sml_clear_cell_value(tree: &mut XmlTree, row: u32, col: u16) -> Result<()> {
         }
     }
     tree.remove_attr(cell, b"t");
+    tree.remove_attr(cell, b"cm");
+    tree.remove_attr(cell, b"vm");
     Ok(())
 }
 
