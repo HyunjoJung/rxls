@@ -1720,9 +1720,6 @@ fn evaluate_function(
         "AVERAGE" => Ok(eval_average(args)),
         "COUNT" => Ok(eval_count(args)),
         "COUNTA" => Ok(eval_counta(args)),
-        "IF" => eval_if(args),
-        "IFERROR" => eval_iferror(args, false),
-        "IFNA" => eval_iferror(args, true),
         "ROUND" => eval_round(args, RoundKind::Standard),
         "ROUNDUP" => eval_round(args, RoundKind::AwayFromZero),
         "ROUNDDOWN" => eval_round(args, RoundKind::TowardZero),
@@ -1930,36 +1927,6 @@ fn eval_counta(args: &[Value]) -> Value {
         return error;
     }
     Value::Number(count as f64)
-}
-
-fn eval_if(args: &[Value]) -> std::result::Result<Value, FormulaUnsupportedReason> {
-    if !(2..=3).contains(&args.len()) {
-        return Ok(Value::Error("#VALUE!".to_string()));
-    }
-    let condition = match args[0].as_bool() {
-        Ok(condition) => condition,
-        Err(error) => return Ok(error),
-    };
-    let true_value = args.get(1).cloned().unwrap_or(Value::Bool(false));
-    let false_value = args.get(2).cloned().unwrap_or(Value::Bool(false));
-    if condition { true_value } else { false_value }.into_selected_reference()
-}
-
-fn eval_iferror(
-    args: &[Value],
-    only_na: bool,
-) -> std::result::Result<Value, FormulaUnsupportedReason> {
-    if matches!(args[0], Value::Range(_)) {
-        return Err(FormulaUnsupportedReason::ArraySemantics);
-    }
-    let replace =
-        matches!(args[0].function_scalar(), Value::Error(error) if !only_na || error == "#N/A");
-    if replace {
-        args[1].clone()
-    } else {
-        args[0].clone()
-    }
-    .into_function_value()
 }
 
 fn eval_round(
@@ -2500,9 +2467,9 @@ fn required_text(args: &[Value], index: usize) -> std::result::Result<Cow<'_, st
 fn compare_rank(value: &Value) -> u8 {
     match value {
         Value::Number(_) => 0,
-        // A blank operand behaves like the number 0 in comparisons, matching
-        // how `Value::as_number` already treats blanks everywhere else in
-        // this evaluator.
+        // `compare_values` handles `Value::Blank` before consulting
+        // `compare_rank` so blanks coerce to `""`, `FALSE`, or `0.0` to match
+        // the opposite operand. Keep rank 0 here as a stable fallback.
         Value::Blank => 0,
         Value::Text(_) => 1,
         Value::Bool(_) => 2,
@@ -4048,11 +4015,8 @@ mod tests {
     fn if_condition_error_propagates_but_untaken_branch_error_does_not() {
         // The condition's error always propagates.
         assert_div0("IF(1/0,1,2)");
-        // The evaluator evaluates every argument eagerly (it isn't lazy like
-        // real Excel), but IF still only *returns* the selected branch, so
-        // an error sitting in the branch that was NOT selected never
-        // surfaces in the result -- matching Excel's observable behavior
-        // even though the mechanism differs.
+        // IF short-circuits the unselected branch, so an error sitting in the
+        // branch that was NOT selected never surfaces in the result.
         assert_eq!(
             eval("IF(FALSE,1/0,5)"),
             FormulaEvaluation::Computed(Cell::Number(5.0))

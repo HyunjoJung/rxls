@@ -1216,7 +1216,7 @@ fn sml_replace_cell_value(
     let idx = if !replace_formula {
         let after_f = children
             .iter()
-            .position(|&node| tree.element_name(node) == Some(b"f"))
+            .position(|&node| tree.element_name(node).map(super::local) == Some(b"f"))
             .map(|pos| pos + 1);
         match (after_f, ext_lst_pos) {
             (Some(f_next), Some(ext_pos)) => f_next.min(ext_pos),

@@ -740,7 +740,7 @@ fn sml_set_comment(
             tree.element_name(node)
                 .is_some_and(|name| local(name) == b"author")
         })
-        .position(|node| tree.text_of(node) == author)
+        .position(|node| crate::xstring::decode(&tree.text_of(node)) == author)
         .unwrap_or_else(|| {
             tree.children_of(authors)
                 .iter()
@@ -758,9 +758,10 @@ fn sml_set_comment(
             tree.element_name(node)
                 .is_some_and(|name| local(name) == b"author")
         })
-        .any(|node| tree.text_of(node) == author);
+        .any(|node| crate::xstring::decode(&tree.text_of(node)) == author);
     if !has_author {
-        let fragment = format!("<author>{}</author>", esc_text(author));
+        // ECMA-376 Part 1 §18.7.2 (`author` is `ST_Xstring`).
+        let fragment = format!("<author>{}</author>", crate::xstring::escape_xml(author));
         let index = tree.children_of(authors).len();
         tree.insert_fragment_at(authors, index, fragment.as_bytes())?;
     }

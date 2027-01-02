@@ -212,12 +212,35 @@ fn edit_05_calc_chain_invalidation_matches_relationship_type_and_comments_escape
     );
 
     let mut sp = Spreadsheet::open(&created).unwrap();
-    sp.set_comment("Data", 0, 0, "updated _x005F_x0042_", Some("Bob"))
-        .unwrap();
+    sp.set_comment(
+        "Data",
+        0,
+        0,
+        "updated _x005F_x0042_",
+        Some("Author _x0041_"),
+    )
+    .unwrap();
     let updated = sp.save().unwrap();
     let comments_xml = read_part(&updated, "xl/comments1.xml");
     assert!(
+        comments_xml.contains("<author>Author _x005F_x0041_</author>"),
+        "{comments_xml}"
+    );
+    assert!(
         comments_xml.contains(r#"<t xml:space="preserve">updated _x005F_x005F_x005F_x0042_</t>"#),
+        "{comments_xml}"
+    );
+    // Reusing the same `_xHHHH_`-containing author must not create a duplicate `<author>`.
+    let mut sp = Spreadsheet::open(&updated).unwrap();
+    sp.set_comment("Data", 0, 1, "second", Some("Author _x0041_"))
+        .unwrap();
+    let reused = sp.save().unwrap();
+    let comments_xml = read_part(&reused, "xl/comments1.xml");
+    assert_eq!(
+        comments_xml
+            .matches("<author>Author _x005F_x0041_</author>")
+            .count(),
+        1,
         "{comments_xml}"
     );
 }
