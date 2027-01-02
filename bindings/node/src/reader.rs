@@ -99,9 +99,13 @@ fn read_cells_impl(
     Ok(out)
 }
 
+fn closed_reader_err() -> ErrorDetails {
+    ErrorDetails::invalid_argument("WorkbookReader is closed", "workbook")
+}
+
 /// Libuv task streaming cells from one worksheet.
 pub struct ReadWorksheetCellsTask {
-    inner: Arc<Mutex<rxls::WorkbookReader<ReaderSource>>>,
+    inner: Arc<Mutex<Option<rxls::WorkbookReader<ReaderSource>>>>,
     selector: SheetSelector,
     limit: Option<usize>,
 }
@@ -115,7 +119,10 @@ impl Task for ReadWorksheetCellsTask {
             .inner
             .lock()
             .map_err(|_| ErrorDetails::internal_lock().into_napi_err())?;
-        read_cells_impl(&mut guard, &self.selector, self.limit).map_err(ErrorDetails::into_napi_err)
+        let reader = guard
+            .as_mut()
+            .ok_or_else(|| closed_reader_err().into_napi_err())?;
+        read_cells_impl(reader, &self.selector, self.limit).map_err(ErrorDetails::into_napi_err)
     }
 
     fn resolve(&mut self, _env: Env, output: Self::Output) -> Result<Self::JsValue> {
@@ -125,15 +132,32 @@ impl Task for ReadWorksheetCellsTask {
 
 /// Opaque native handle for a lazy workbook reader stored inside a JS `External`.
 pub struct ReaderHandle {
-    inner: Arc<Mutex<rxls::WorkbookReader<ReaderSource>>>,
+    inner: Arc<Mutex<Option<rxls::WorkbookReader<ReaderSource>>>>,
 }
 
 impl ReaderHandle {
     pub(crate) fn new(reader: rxls::WorkbookReader<ReaderSource>) -> Self {
         Self {
-            inner: Arc::new(Mutex::new(reader)),
+            inner: Arc::new(Mutex::new(Some(reader))),
         }
     }
+}
+
+/// Deterministically close the reader and release its underlying file handle.
+///
+/// Idempotent on repeated calls. Subsequent reads fail closed with
+/// `RxlsError(kind: "invalid_argument")`.
+#[allow(unsafe_code)]
+#[napi]
+pub fn reader_close(handle: &External<ReaderHandle>) -> Result<()> {
+    let mut guard = handle
+        .inner
+        .lock()
+        .map_err(|_| ErrorDetails::internal_lock().into_napi_err())?;
+    let dropped = guard.take();
+    drop(guard);
+    drop(dropped);
+    Ok(())
 }
 
 /// Return all sheet names without inflating worksheets.
@@ -144,7 +168,10 @@ pub fn reader_sheet_names(handle: &External<ReaderHandle>) -> Result<Vec<String>
         .inner
         .lock()
         .map_err(|_| ErrorDetails::internal_lock().into_napi_err())?;
-    Ok(guard
+    let reader = guard
+        .as_ref()
+        .ok_or_else(|| closed_reader_err().into_napi_err())?;
+    Ok(reader
         .sheet_names()
         .into_iter()
         .map(str::to_string)
@@ -159,7 +186,10 @@ pub fn reader_sheet_metadata(handle: &External<ReaderHandle>) -> Result<Vec<JsSh
         .inner
         .lock()
         .map_err(|_| ErrorDetails::internal_lock().into_napi_err())?;
-    Ok(guard
+    let reader = guard
+        .as_ref()
+        .ok_or_else(|| closed_reader_err().into_napi_err())?;
+    Ok(reader
         .sheet_metadata()
         .iter()
         .map(|entry| JsSheetMetadata {
@@ -190,7 +220,10 @@ pub fn reader_date1904(handle: &External<ReaderHandle>) -> Result<bool> {
         .inner
         .lock()
         .map_err(|_| ErrorDetails::internal_lock().into_napi_err())?;
-    Ok(guard.date1904())
+    let reader = guard
+        .as_ref()
+        .ok_or_else(|| closed_reader_err().into_napi_err())?;
+    Ok(reader.date1904())
 }
 
 /// Cumulative ZIP-inflated bytes consumed so far.
@@ -201,7 +234,10 @@ pub fn reader_inflated_bytes_used(handle: &External<ReaderHandle>) -> Result<f64
         .inner
         .lock()
         .map_err(|_| ErrorDetails::internal_lock().into_napi_err())?;
-    Ok(guard.inflated_bytes_used() as f64)
+    let reader = guard
+        .as_ref()
+        .ok_or_else(|| closed_reader_err().into_napi_err())?;
+    Ok(reader.inflated_bytes_used() as f64)
 }
 
 /// Remaining ZIP-inflated bytes before `maxInflatedBytes` is reached.
@@ -212,7 +248,10 @@ pub fn reader_remaining_inflated_bytes(handle: &External<ReaderHandle>) -> Resul
         .inner
         .lock()
         .map_err(|_| ErrorDetails::internal_lock().into_napi_err())?;
-    Ok(guard.remaining_inflated_bytes() as f64)
+    let reader = guard
+        .as_ref()
+        .ok_or_else(|| closed_reader_err().into_napi_err())?;
+    Ok(reader.remaining_inflated_bytes() as f64)
 }
 
 /// Stream worksheet cells asynchronously on the libuv threadpool.
@@ -246,5 +285,8 @@ pub fn reader_read_worksheet_cells_sync(
         .inner
         .lock()
         .map_err(|_| ErrorDetails::internal_lock().into_napi_err())?;
-    read_cells_impl(&mut guard, &selector, limit).map_err(ErrorDetails::into_napi_err)
+    let reader = guard
+        .as_mut()
+        .ok_or_else(|| closed_reader_err().into_napi_err())?;
+    read_cells_impl(reader, &selector, limit).map_err(ErrorDetails::into_napi_err)
 }

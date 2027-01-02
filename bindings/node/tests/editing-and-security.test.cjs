@@ -632,8 +632,58 @@ test("async path APIs snapshot relative path before process.chdir() and reject f
       () => reader.readWorksheetCells(0, { unknownOpt: true }),
       (err) => err instanceof rxls.RxlsError && err.kind === "invalid_argument"
     );
+    reader.close();
   } finally {
     process.chdir(prevCwd);
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
+});
+
+test("fromNativeError maps unexpected native errors to internal_error and preserves structured errors", () => {
+  const pkgDir = process.env.RXLS_PACKAGE_SPEC || path.resolve(__dirname, "..");
+  const { fromNativeError, RxlsError } = require(path.join(pkgDir, "lib", "errors.cjs"));
+
+  const unexpected = fromNativeError(new Error("unexpected napi crash"));
+  assert.ok(unexpected instanceof RxlsError);
+  assert.equal(unexpected.kind, "internal_error");
+  assert.equal(unexpected.location, "binding");
+  assert.equal(unexpected.message, "unexpected napi crash");
+
+  const structured = fromNativeError(
+    new Error(
+      '__RXLS_ERR__:{"kind":"zip","message":"bad zip","location":"container","cause":"truncated","sheet":"S1","row":1,"col":2}'
+    )
+  );
+  assert.ok(structured instanceof RxlsError);
+  assert.equal(structured.kind, "zip");
+  assert.equal(structured.location, "container");
+  assert.equal(structured.cause, "truncated");
+  assert.equal(structured.sheet, "S1");
+  assert.equal(structured.row, 1);
+  assert.equal(structured.col, 2);
+});
+
+test("index.d.cts and index.d.mts stay structurally synchronized and Spreadsheet.workbook() is pre-edit snapshot", async () => {
+  const pkgDir = process.env.RXLS_PACKAGE_SPEC || path.resolve(__dirname, "..");
+  const dCts = fs.readFileSync(path.join(pkgDir, "index.d.cts"), "utf-8").replace(/\r\n/g, "\n");
+  const dMts = fs.readFileSync(path.join(pkgDir, "index.d.mts"), "utf-8").replace(/\r\n/g, "\n");
+
+  const marker = "\ndeclare const rxls: {\n";
+  const markerIdx = dMts.indexOf(marker);
+  assert.ok(markerIdx > 0, "expected ESM default export block in index.d.mts");
+  assert.equal(
+    dMts.slice(0, markerIdx).trimEnd(),
+    dCts.trimEnd(),
+    "index.d.cts and index.d.mts declarations diverged"
+  );
+  assert.ok(dMts.includes("export default rxls;"));
+
+  // Spreadsheet.workbook() returns the pre-edit snapshot from open time
+  const wb = rxls.createWorkbook();
+  wb.addSheet("Snap").write(0, 0, "before-edit");
+  const sp = await rxls.openEditable(await wb.toXlsxChecked());
+  sp.setCell("Snap", 0, 0, "after-edit");
+  assert.equal(sp.workbook().sheet("Snap").cell(0, 0).value, "before-edit");
+  const reopened = await rxls.open(await sp.save());
+  assert.equal(reopened.sheet("Snap").cell(0, 0).value, "after-edit");
 });

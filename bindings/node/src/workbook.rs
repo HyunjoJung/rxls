@@ -1806,7 +1806,7 @@ pub fn workbook_sheet_set_column_width(
     width: f64,
 ) -> Result<()> {
     let col = parse_col(col, "cell").map_err(ErrorDetails::into_napi_err)?;
-    let width_f32 = width as f32;
+    let width_f32 = if width == 0.0 { 0.0 } else { width as f32 };
     if !width.is_finite() || width < 0.0 || !width_f32.is_finite() {
         return Err(ErrorDetails::invalid_argument(
             "column width must be finite within f32 range and >= 0",
@@ -1845,7 +1845,7 @@ pub fn workbook_sheet_set_row_height(
     row: u32,
     points: f64,
 ) -> Result<()> {
-    let points_f32 = points as f32;
+    let points_f32 = if points == 0.0 { 0.0 } else { points as f32 };
     if !points.is_finite() || points < 0.0 || !points_f32.is_finite() {
         return Err(ErrorDetails::invalid_argument(
             "row height must be finite within f32 range and >= 0",

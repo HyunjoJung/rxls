@@ -2,6 +2,7 @@
 
 const path = require("node:path");
 const { fileURLToPath } = require("node:url");
+const { types } = require("node:util");
 const { RxlsError } = require("./errors.cjs");
 
 const OPEN_OPTION_KEYS = new Set([
@@ -58,7 +59,7 @@ function isPlainObject(value) {
 }
 
 function assertBytes(data, fnName) {
-  if (!(data instanceof Uint8Array)) {
+  if (!types.isUint8Array(data)) {
     throw new RxlsError(
       `${fnName} expects a Buffer or Uint8Array`,
       { kind: "invalid_argument", location: "input" }

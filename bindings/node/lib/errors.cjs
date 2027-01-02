@@ -77,7 +77,7 @@ function fromNativeError(err) {
     }
   }
   return new RxlsError(message, {
-    kind: "invalid_argument",
+    kind: "internal_error",
     location: "binding",
   });
 }

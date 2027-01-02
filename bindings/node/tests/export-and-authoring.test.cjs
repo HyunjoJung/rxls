@@ -50,6 +50,16 @@ test("CSV export supports sheet, sheetName, A1 range, custom options, and limits
   });
   assert.equal(escaped, '\ufeffname;input\r\n;\r\n"a,""b""";"\'=1+1"');
 
+  // Literal "\r\n" and "\n" CsvNewline values match "crlf" and "lf"
+  assert.equal(
+    await reopened.toCsv({ sheetName: "Beta", range: "A1:B3", newline: "\r\n" }),
+    await reopened.toCsv({ sheetName: "Beta", range: "A1:B3", newline: "crlf" })
+  );
+  assert.equal(
+    await reopened.toCsv({ sheetName: "Beta", range: "A1:B3", newline: "\n" }),
+    await reopened.toCsv({ sheetName: "Beta", range: "A1:B3", newline: "lf" })
+  );
+
   // Invalid range rejected
   await assert.rejects(
     () => reopened.toCsv({ sheetName: "Beta", range: "B3:A1" }),
@@ -142,8 +152,10 @@ test("authors styled .xlsx workbooks with Format, rich text, URLs, merges, and s
     sheet.write(2, 0, true);
     sheet.writeDate(2, 1, 46388.0, { numFmt: "yyyy-mm-dd" });
     sheet.writeFormula(3, 1, "=B2*1.1", 1650.275, moneyFmt);
+    sheet.writeFormula(3, 2, "B2*2", moneyFmt);
     sheet.writeRichText(4, 0, [["Important: ", accentFmt], "review required"]);
     sheet.writeUrl(5, 0, "https://example.com/report", "External Report");
+    sheet.writeUrl(5, 1, "https://example.org/formatted", accentFmt);
     sheet.mergeRange(6, 0, 6, 1, "Footer Note", headerFmt);
     sheet.setColumnWidth(0, 24.0);
     sheet.setRowHeight(0, 24.0);
@@ -194,9 +206,13 @@ test("authors styled .xlsx workbooks with Format, rich text, URLs, merges, and s
     assert.equal(fcell.isFormula, true);
     assert.equal(fcell.formula, "B2*1.1");
     assert.ok(Math.abs(fcell.cachedValue - 1650.275) < 1e-9);
+    const fcell4 = rs.cell(3, 2);
+    assert.equal(fcell4.isFormula, true);
+    assert.equal(fcell4.formula, "B2*2");
     assert.equal(rs.cell(4, 0).value, "Important: review required");
     assert.deepEqual(rs.hyperlinks(), [
       [5, 0, "https://example.com/report"],
+      [5, 1, "https://example.org/formatted"],
     ]);
     assert.deepEqual(rs.mergedRanges(), [[6, 0, 6, 1]]);
     assert.equal(reopened.sheet("Notes").isHidden, true);

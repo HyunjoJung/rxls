@@ -37,17 +37,25 @@ impl Seek for ReaderSource {
 }
 
 /// Lazy workbook reader for `.xlsx` and `.xlsb` packages with bounded streaming.
+///
+/// Call `close()` or use `WorkbookReader` as a context manager (`with ... as r:`)
+/// to release the underlying OS file handle deterministically. Subsequent reads
+/// after `close()` fail closed with `RxlsError(kind="invalid_argument")`.
 #[pyclass(name = "WorkbookReader", module = "rxls")]
 pub(crate) struct PyWorkbookReader {
-    inner: Arc<Mutex<rxls::WorkbookReader<ReaderSource>>>,
+    inner: Arc<Mutex<Option<rxls::WorkbookReader<ReaderSource>>>>,
 }
 
 impl PyWorkbookReader {
     pub(crate) fn new(reader: rxls::WorkbookReader<ReaderSource>) -> Self {
         Self {
-            inner: Arc::new(Mutex::new(reader)),
+            inner: Arc::new(Mutex::new(Some(reader))),
         }
     }
+}
+
+fn closed_reader_err() -> ErrorDetails {
+    ErrorDetails::invalid_argument("WorkbookReader is closed", "workbook")
 }
 
 fn parse_reader_sheet_selector(
@@ -88,13 +96,57 @@ fn parse_reader_sheet_selector(
 
 #[pymethods]
 impl PyWorkbookReader {
+    /// Close the reader and deterministically release its underlying file handle.
+    ///
+    /// Idempotent when called multiple times. Any subsequent read raises
+    /// `RxlsError(kind="invalid_argument")`.
+    fn close(&self, py: Python<'_>) -> PyResult<()> {
+        let inner = Arc::clone(&self.inner);
+        py.detach(move || {
+            let mut guard = inner.lock().map_err(|_| ErrorDetails::internal_lock())?;
+            let dropped = guard.take();
+            drop(guard);
+            drop(dropped);
+            Ok(())
+        })
+        .map_err(|e: ErrorDetails| e.into_py_err(py))
+    }
+
+    /// Enter a `with` context, returning this `WorkbookReader`.
+    fn __enter__(slf: PyRef<'_, Self>) -> PyResult<PyRef<'_, Self>> {
+        let py = slf.py();
+        let guard = slf
+            .inner
+            .lock()
+            .map_err(|_| ErrorDetails::internal_lock().into_py_err(py))?;
+        if guard.is_none() {
+            return Err(closed_reader_err().into_py_err(py));
+        }
+        drop(guard);
+        Ok(slf)
+    }
+
+    /// Exit a `with` context by closing the reader and releasing its file handle.
+    fn __exit__(
+        &self,
+        py: Python<'_>,
+        _exc_type: Option<&Bound<'_, PyAny>>,
+        _exc_val: Option<&Bound<'_, PyAny>>,
+        _exc_tb: Option<&Bound<'_, PyAny>>,
+    ) -> PyResult<()> {
+        self.close(py)
+    }
+
     /// Return all sheet names in workbook order without inflating worksheets.
     fn sheet_names(&self, py: Python<'_>) -> PyResult<Vec<String>> {
         let guard = self
             .inner
             .lock()
             .map_err(|_| ErrorDetails::internal_lock().into_py_err(py))?;
-        Ok(guard
+        let reader = guard
+            .as_ref()
+            .ok_or_else(|| closed_reader_err().into_py_err(py))?;
+        Ok(reader
             .sheet_names()
             .into_iter()
             .map(str::to_string)
@@ -108,7 +160,10 @@ impl PyWorkbookReader {
                 .inner
                 .lock()
                 .map_err(|_| ErrorDetails::internal_lock().into_py_err(py))?;
-            guard.sheet_metadata().to_vec()
+            let reader = guard
+                .as_ref()
+                .ok_or_else(|| closed_reader_err().into_py_err(py))?;
+            reader.sheet_metadata().to_vec()
         };
         let mut out = Vec::with_capacity(meta.len());
         for entry in meta {
@@ -144,7 +199,10 @@ impl PyWorkbookReader {
             .inner
             .lock()
             .map_err(|_| ErrorDetails::internal_lock().into_py_err(py))?;
-        Ok(guard.date1904())
+        let reader = guard
+            .as_ref()
+            .ok_or_else(|| closed_reader_err().into_py_err(py))?;
+        Ok(reader.date1904())
     }
 
     /// Cumulative ZIP-inflated bytes consumed so far.
@@ -154,7 +212,10 @@ impl PyWorkbookReader {
             .inner
             .lock()
             .map_err(|_| ErrorDetails::internal_lock().into_py_err(py))?;
-        Ok(guard.inflated_bytes_used())
+        let reader = guard
+            .as_ref()
+            .ok_or_else(|| closed_reader_err().into_py_err(py))?;
+        Ok(reader.inflated_bytes_used())
     }
 
     /// Remaining ZIP-inflated bytes before `OpenOptions.max_inflated_bytes` is reached.
@@ -164,7 +225,10 @@ impl PyWorkbookReader {
             .inner
             .lock()
             .map_err(|_| ErrorDetails::internal_lock().into_py_err(py))?;
-        Ok(guard.remaining_inflated_bytes())
+        let reader = guard
+            .as_ref()
+            .ok_or_else(|| closed_reader_err().into_py_err(py))?;
+        Ok(reader.remaining_inflated_bytes())
     }
 
     /// Stream cells from one worksheet (selected by index or name), optionally stopping after `limit` cells.
@@ -179,12 +243,13 @@ impl PyWorkbookReader {
         let inner = Arc::clone(&self.inner);
         py.detach(move || {
             let mut guard = inner.lock().map_err(|_| ErrorDetails::internal_lock())?;
-            let date1904 = guard.date1904();
+            let reader = guard.as_mut().ok_or_else(closed_reader_err)?;
+            let date1904 = reader.date1904();
             let mut cells_reader = match &selector {
-                SheetSelector::Index(idx) => guard
+                SheetSelector::Index(idx) => reader
                     .worksheet_cells_at(*idx)
                     .map_err(|e| ErrorDetails::from_rxls_error(&e))?,
-                SheetSelector::Name(name) => guard
+                SheetSelector::Name(name) => reader
                     .worksheet_cells(name)
                     .map_err(|e| ErrorDetails::from_rxls_error(&e).with_sheet(name.clone()))?,
             };
@@ -213,7 +278,16 @@ impl PyWorkbookReader {
     }
 
     fn __repr__(&self, py: Python<'_>) -> PyResult<String> {
-        let names = self.sheet_names(py)?;
-        Ok(format!("WorkbookReader(sheets={})", names.len()))
+        let guard = self
+            .inner
+            .lock()
+            .map_err(|_| ErrorDetails::internal_lock().into_py_err(py))?;
+        match guard.as_ref() {
+            Some(reader) => Ok(format!(
+                "WorkbookReader(sheets={})",
+                reader.sheet_names().len()
+            )),
+            None => Ok("WorkbookReader(closed=True)".to_string()),
+        }
     }
 }

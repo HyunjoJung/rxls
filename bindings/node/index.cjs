@@ -1070,6 +1070,13 @@ class Spreadsheet {
     return wrapSync(() => native.spreadsheetEditedParts(this[NATIVE_HANDLE]));
   }
 
+  /**
+   * Return the pre-edit `Workbook` snapshot captured when this `Spreadsheet` was opened.
+   *
+   * Mutations made via `setCell()` and other edit methods are staged in the
+   * retained OOXML package and are not applied in-place to this snapshot; call
+   * `save()` and reopen to inspect edited values.
+   */
   workbook() {
     this._assertHandleUsable();
     const wbHandle = wrapSync(() => native.spreadsheetWorkbook(this[NATIVE_HANDLE]));
@@ -1685,10 +1692,25 @@ function parseReadWorksheetCellsArgs(first, second) {
 
 /**
  * Lazy streaming workbook reader for `.xlsx` and `.xlsb` files.
+ *
+ * Call `close()` (or use `Symbol.dispose` on runtimes with explicit resource
+ * management) to deterministically release the underlying OS file handle.
+ * Subsequent reads after `close()` fail closed with
+ * `RxlsError(kind: "invalid_argument")`.
  */
 class WorkbookReader {
   constructor(nativeHandle) {
     this[NATIVE_HANDLE] = nativeHandle;
+  }
+
+  /**
+   * Deterministically close the reader and release its underlying file handle.
+   *
+   * Idempotent on repeated calls. Subsequent reads after `close()` fail closed
+   * with `RxlsError(kind: "invalid_argument")`.
+   */
+  close() {
+    wrapSync(() => native.readerClose(this[NATIVE_HANDLE]));
   }
 
   get date1904() {
@@ -1736,6 +1758,12 @@ class WorkbookReader {
       return raw.map((c) => new Cell(c));
     });
   }
+}
+
+if (typeof Symbol.dispose === "symbol") {
+  WorkbookReader.prototype[Symbol.dispose] = function dispose() {
+    this.close();
+  };
 }
 
 // ---------- Top-level functions ----------

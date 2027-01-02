@@ -46,7 +46,7 @@ use crate::options::{
 };
 use crate::reader::ReaderSource;
 pub use crate::reader::{
-    reader_date1904, reader_inflated_bytes_used, reader_read_worksheet_cells_async,
+    reader_close, reader_date1904, reader_inflated_bytes_used, reader_read_worksheet_cells_async,
     reader_read_worksheet_cells_sync, reader_remaining_inflated_bytes, reader_sheet_metadata,
     reader_sheet_names, JsSheetMetadata, ReadWorksheetCellsTask, ReaderHandle,
 };

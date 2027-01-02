@@ -4,15 +4,48 @@ use pyo3::prelude::*;
 
 /// Configuration options for opening workbooks and streaming readers.
 #[pyclass(name = "OpenOptions", module = "rxls")]
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone)]
 pub(crate) struct PyOpenOptions {
     inner: rxls::OpenOptions,
+    explicit_codepage: bool,
+    explicit_max_retained_bytes: bool,
+    explicit_max_style_bytes: bool,
+    explicit_max_image_bytes: bool,
+    explicit_sheet_names: bool,
 }
+
+impl PartialEq for PyOpenOptions {
+    fn eq(&self, other: &Self) -> bool {
+        self.inner == other.inner
+    }
+}
+
+impl Eq for PyOpenOptions {}
 
 impl PyOpenOptions {
     /// Borrow the underlying `rxls::OpenOptions`.
     pub(crate) fn as_rust(&self) -> &rxls::OpenOptions {
         &self.inner
+    }
+
+    pub(crate) fn has_explicit_codepage(&self) -> bool {
+        self.explicit_codepage
+    }
+
+    pub(crate) fn has_explicit_max_retained_bytes(&self) -> bool {
+        self.explicit_max_retained_bytes
+    }
+
+    pub(crate) fn has_explicit_max_style_bytes(&self) -> bool {
+        self.explicit_max_style_bytes
+    }
+
+    pub(crate) fn has_explicit_max_image_bytes(&self) -> bool {
+        self.explicit_max_image_bytes
+    }
+
+    pub(crate) fn has_explicit_sheet_names(&self) -> bool {
+        self.explicit_sheet_names
     }
 }
 
@@ -39,6 +72,12 @@ impl PyOpenOptions {
         max_sheets: Option<usize>,
         sheet_names: Option<Vec<String>>,
     ) -> Self {
+        let explicit_codepage = codepage.is_some();
+        let explicit_max_retained_bytes = max_retained_bytes.is_some();
+        let explicit_max_style_bytes = max_style_bytes.is_some();
+        let explicit_max_image_bytes = max_image_bytes.is_some();
+        let explicit_sheet_names = sheet_names.is_some();
+
         let mut opts = rxls::OpenOptions::new();
         if let Some(cp) = codepage {
             opts = opts.codepage(cp);
@@ -61,7 +100,14 @@ impl PyOpenOptions {
         if let Some(names) = sheet_names {
             opts = opts.sheet_names(names);
         }
-        Self { inner: opts }
+        Self {
+            inner: opts,
+            explicit_codepage,
+            explicit_max_retained_bytes,
+            explicit_max_style_bytes,
+            explicit_max_image_bytes,
+            explicit_sheet_names,
+        }
     }
 
     /// Forced ANSI codepage override for legacy BIFF5/7 `.xls` files.

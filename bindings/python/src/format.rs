@@ -1,5 +1,8 @@
 //! Python wrapper for `rxls::Format` (styled `.xlsx` authoring).
 
+use std::collections::hash_map::DefaultHasher;
+use std::hash::{Hash, Hasher};
+
 use pyo3::prelude::*;
 
 use crate::error::ErrorDetails;
@@ -244,6 +247,48 @@ impl PyFormat {
         }
     }
 
+    /// Return a new format with underline enabled or disabled.
+    #[pyo3(signature = (enabled = true))]
+    fn with_underline(&self, enabled: bool) -> Self {
+        if enabled {
+            Self {
+                inner: self.inner.clone().underline(),
+            }
+        } else {
+            let mut style = self.inner.as_cell_style().clone();
+            if let Some(font) = style.font.as_mut() {
+                font.underline = false;
+                if *font == rxls::Font::default() {
+                    style.font = None;
+                }
+            }
+            Self {
+                inner: rxls::Format::from_cell_style(style),
+            }
+        }
+    }
+
+    /// Return a new format with strikethrough enabled or disabled.
+    #[pyo3(signature = (enabled = true))]
+    fn with_strikethrough(&self, enabled: bool) -> Self {
+        if enabled {
+            Self {
+                inner: self.inner.clone().strikethrough(),
+            }
+        } else {
+            let mut style = self.inner.as_cell_style().clone();
+            if let Some(font) = style.font.as_mut() {
+                font.strikethrough = false;
+                if *font == rxls::Font::default() {
+                    style.font = None;
+                }
+            }
+            Self {
+                inner: rxls::Format::from_cell_style(style),
+            }
+        }
+    }
+
     /// Return a new format with the given font family name.
     fn with_font_name(&self, name: &str) -> Self {
         Self {
@@ -313,6 +358,12 @@ impl PyFormat {
 
     fn __eq__(&self, other: &Self) -> bool {
         self.inner == other.inner
+    }
+
+    fn __hash__(&self) -> u64 {
+        let mut hasher = DefaultHasher::new();
+        self.inner.hash(&mut hasher);
+        hasher.finish()
     }
 
     fn __repr__(&self) -> String {

@@ -159,7 +159,11 @@ impl PySpreadsheet {
         Ok(guard.spreadsheet.edited_parts().to_vec())
     }
 
-    /// Return a read-only `Workbook` snapshot of the parsed workbook view.
+    /// Return a read-only `Workbook` snapshot captured when this `Spreadsheet` was opened.
+    ///
+    /// Mutations made via `set_cell` and other edit methods are staged in the
+    /// retained OOXML package and are not applied in-place to this pre-edit
+    /// snapshot; call `save()` and reopen to inspect edited values.
     fn workbook(&self, py: Python<'_>) -> PyResult<PyWorkbook> {
         let inner = Arc::clone(&self.inner);
         let (wb, fmt) = py
@@ -423,10 +427,18 @@ impl PySpreadsheet {
         py: Python<'_>,
         sheet_name: String,
         row: u32,
-        points: f32,
+        points: f64,
     ) -> PyResult<()> {
+        let points_f32 = if points == 0.0 { 0.0 } else { points as f32 };
+        if !points.is_finite() || points < 0.0 || !points_f32.is_finite() {
+            return Err(ErrorDetails::invalid_argument(
+                "row height must be finite within f32 range and >= 0",
+                "edit",
+            )
+            .into_py_err(py));
+        }
         self.run_edit(py, move |sp| {
-            sp.set_row_height(&sheet_name, row, points)
+            sp.set_row_height(&sheet_name, row, points_f32)
                 .map_err(|e| ErrorDetails::from_rxls_error(&e).with_sheet(sheet_name))
         })
     }
@@ -451,10 +463,18 @@ impl PySpreadsheet {
         py: Python<'_>,
         sheet_name: String,
         col: u16,
-        width: f32,
+        width: f64,
     ) -> PyResult<()> {
+        let width_f32 = if width == 0.0 { 0.0 } else { width as f32 };
+        if !width.is_finite() || width < 0.0 || !width_f32.is_finite() {
+            return Err(ErrorDetails::invalid_argument(
+                "column width must be finite within f32 range and >= 0",
+                "edit",
+            )
+            .into_py_err(py));
+        }
         self.run_edit(py, move |sp| {
-            sp.set_column_width(&sheet_name, col, width)
+            sp.set_column_width(&sheet_name, col, width_f32)
                 .map_err(|e| ErrorDetails::from_rxls_error(&e).with_sheet(sheet_name))
         })
     }

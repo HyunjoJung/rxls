@@ -137,3 +137,55 @@ def test_invalid_hex_colors_never_panic(bad_color: str) -> None:
         assert exc_info.value.kind == "invalid_argument"
         assert exc_info.value.location == "format"
 
+
+def test_sheet_width_height_validation_and_format_parity_and_hash() -> None:
+    wb = rxls.create_workbook()
+    sheet = wb.add_sheet("Layout")
+
+    # Non-negative finite values (including 0.0) are accepted
+    sheet.set_column_width(0, 0.0)
+    sheet.set_column_width(1, 18.5)
+    sheet.set_row_height(0, 0.0)
+    sheet.set_row_height(1, 22.0)
+
+    # NaN, +/-inf, negative, and f32-overflow values fail closed with invalid_argument
+    for bad in (float("nan"), float("inf"), float("-inf"), -0.1, -10.0, 1e308):
+        with pytest.raises(rxls.RxlsError) as exc_info:
+            sheet.set_column_width(0, bad)
+        assert exc_info.value.kind == "invalid_argument"
+        assert exc_info.value.location == "cell"
+
+        with pytest.raises(rxls.RxlsError) as exc_info:
+            sheet.set_row_height(0, bad)
+        assert exc_info.value.kind == "invalid_argument"
+        assert exc_info.value.location == "cell"
+
+    # Format.with_underline / with_strikethrough (default True and explicit False)
+    base = rxls.Format()
+    u = base.with_underline()
+    assert u == rxls.Format(underline=True)
+    assert u.with_underline(False) == base
+    assert hash(u) == hash(rxls.Format(underline=True))
+    assert hash(u.with_underline(False)) == hash(base)
+
+    s = base.with_strikethrough()
+    assert s == rxls.Format(strikethrough=True)
+    assert s.with_strikethrough(False) == base
+    assert hash(s) == hash(rxls.Format(strikethrough=True))
+    assert hash(s.with_strikethrough(False)) == hash(base)
+
+    combined = base.with_bold().with_underline().with_strikethrough()
+    assert combined == rxls.Format(bold=True, underline=True, strikethrough=True)
+    assert combined.with_underline(False) == rxls.Format(bold=True, strikethrough=True)
+    assert combined.with_strikethrough(False) == rxls.Format(bold=True, underline=True)
+
+    # Immutable Format works as set/dict key
+    fmt_set = {base, u, rxls.Format(underline=True), s, combined}
+    assert len(fmt_set) == 4
+    fmt_map = {combined: "accent"}
+    assert fmt_map[rxls.Format(bold=True, underline=True, strikethrough=True)] == "accent"
+
+    sheet.write(0, 0, "styled", format=combined)
+    reopened = rxls.open(wb.to_xlsx_checked())
+    assert reopened.sheet("Layout").cell(0, 0).value == "styled"
+
