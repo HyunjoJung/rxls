@@ -299,6 +299,19 @@ test("SVG validation allows embedded pixels and passive links only", () => {
     '<svg><rect fill="url(#ok) url(https://example.com/pattern.svg)"/></svg>',
     '<svg><rect fill="&#117;rl(https://example.com/pattern.svg)"/></svg>',
     '<svg><rect fill="url(https://example.com/unclosed"/></svg>',
+    '<svg><path d="M0 0L10 10" marker="url(https://evil.test/m.svg#m)"/></svg>',
+    '<svg><rect width="10" height="10" mask-image="url(https://evil.test/m.svg#m)"/></svg>',
+    '<svg><rect width="10" height="10" offset-path="url(https://evil.test/p.svg#p)"/></svg>',
+    '<svg><rect width="10" height="10" fill="\\75 rl(https://evil.test/p.svg#p)"/></svg>',
+    '<svg><rect width="10" height="10" clip-path="u\\72 l(https://evil.test/c.svg#c)"/></svg>',
+    '<svg><rect width="10" height="10" filter="\\75 rl(https://evil.test/f.svg#f)"/></svg>',
+    '<svg><rect width="10" height="10" cursor="\\75 rl(https://evil.test/c.cur), auto"/></svg>',
+    '<svg><rect width="10" height="10" mask="image-set(\'https://evil.test/m.png\' 1x)"/></svg>',
+    '<svg><rect width="10" height="10" mask="-webkit-image-set(\'https://evil.test/m.png\' 1x)"/></svg>',
+    '<svg><rect width="10" height="10" mask="image(\'https://evil.test/m.png\')"/></svg>',
+    '<svg><rect width="10" height="10" mask="cross-fade(url(#a), \'https://evil.test/m.png\')"/></svg>',
+    '<svg><rect fill="url(#ok) \\75 rl(https://evil.test/x)"/></svg>',
+    '<svg><a href="https://example.com" ping="https://evil.test/track"><text>x</text></a></svg>',
     '<svg><image href=data:image/png;base64,iVBORw0KGgo=/></svg>',
     '<svg><rect onclick="alert(1)"/></svg>',
     '<svg><text onload="alert(1)">hi</text></svg>',
@@ -333,6 +346,7 @@ test("SVG validation accepts benign spreadsheet text containing attribute-like t
     "see href=foo",
     "a href='https://example.com'",
     "note fill='url(http://x)'",
+    "marker='url(https://evil.test/m.svg)' \\75 rl(http://x) image-set('x')",
     "unicode 한글 😀 one=1 style=bold"
   ];
   for (const text of benignTextCases) {

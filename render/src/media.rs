@@ -118,8 +118,11 @@ fn decode_png(data: &[u8], max_decoded_bytes: u64) -> Option<DecodedImage> {
     let mut reader = decoder.read_info().ok()?;
     let mut buffer = vec![0_u8; reader.output_buffer_size()?];
     let output = reader.next_frame(&mut buffer).ok()?;
+    if output.bit_depth != png::BitDepth::Eight {
+        return None;
+    }
     buffer.truncate(output.buffer_size());
-    let rgba = expand_png_rgba(buffer, output.color_type)?;
+    let rgba = expand_png_rgba(buffer, output.color_type, output.width, output.height)?;
     Some(DecodedImage {
         width: output.width,
         height: output.height,
@@ -127,21 +130,26 @@ fn decode_png(data: &[u8], max_decoded_bytes: u64) -> Option<DecodedImage> {
     })
 }
 
-fn expand_png_rgba(bytes: Vec<u8>, color: png::ColorType) -> Option<Vec<u8>> {
-    if color == png::ColorType::Rgba {
-        return bytes.len().is_multiple_of(4).then_some(bytes);
-    }
+fn expand_png_rgba(
+    bytes: Vec<u8>,
+    color: png::ColorType,
+    width: u32,
+    height: u32,
+) -> Option<Vec<u8>> {
     let channels = match color {
-        png::ColorType::Grayscale => 1,
+        png::ColorType::Grayscale => 1_usize,
         png::ColorType::Rgb => 3,
         png::ColorType::Indexed => return None,
         png::ColorType::GrayscaleAlpha => 2,
-        png::ColorType::Rgba => unreachable!("handled above"),
+        png::ColorType::Rgba => 4,
     };
-    if !bytes.len().is_multiple_of(channels) {
+    let pixels = usize::try_from(u64::from(width).checked_mul(u64::from(height))?).ok()?;
+    if bytes.len() != pixels.checked_mul(channels)? {
         return None;
     }
-    let pixels = bytes.len() / channels;
+    if color == png::ColorType::Rgba {
+        return Some(bytes);
+    }
     let mut rgba = Vec::with_capacity(pixels.checked_mul(4)?);
     for pixel in bytes.chunks_exact(channels) {
         match color {

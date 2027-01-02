@@ -48,10 +48,13 @@ const URL_REFERENCE_ATTRIBUTES = new Set([
   "stroke",
   "filter",
   "mask",
+  "mask-image",
+  "marker",
   "marker-start",
   "marker-mid",
   "marker-end",
-  "cursor"
+  "cursor",
+  "offset-path"
 ]);
 const OPERATIONS = new Set([
   "viewport-capabilities",
@@ -822,6 +825,9 @@ function validateSvgAttribute(tagLower, attrLower, attrValue) {
     attrLower === "xml:base" ||
     attrLower === "srcdoc" ||
     attrLower === "formaction" ||
+    attrLower === "ping" ||
+    attrLower === "action" ||
+    attrLower === "poster" ||
     (attrLower.startsWith("xlink:") && attrLower !== "xlink:href")
   ) {
     throw new RenderProtocolError(
@@ -871,7 +877,16 @@ function validateSvgAttribute(tagLower, attrLower, attrValue) {
     return;
   }
   if (URL_REFERENCE_ATTRIBUTES.has(attrLower)) {
-    if (attrValue.includes("&")) {
+    // Reject XML entities (`&`), CSS backslash escapes (`\`), CSS comments
+    // (`/*`), and non-`url()` CSS image/resource functions.
+    if (
+      attrValue.includes("&") ||
+      attrValue.includes("\\") ||
+      attrValue.includes("/*") ||
+      /(?:^|[^a-z0-9_-])(?:-webkit-)?(?:image-set|image|cross-fade|element|src|attr)\s*\(/i.test(
+        attrValue
+      )
+    ) {
       throw new RenderProtocolError(
         "external_svg_resource",
         "SVG URL references must target an in-document fragment",

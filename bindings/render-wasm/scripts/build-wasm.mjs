@@ -175,14 +175,29 @@ function buildCargoEnvironment(baseEnv, cargo, rustc, toolchain, extraFlags) {
   if (extraFlags.length === 0) {
     return env;
   }
+  let existingEncoded = "";
+  let existingPlain = "";
+  for (const key of Object.keys(env)) {
+    const upper = key.toUpperCase();
+    if (upper === "CARGO_ENCODED_RUSTFLAGS") {
+      if (env[key]) {
+        existingEncoded = env[key];
+      }
+      delete env[key];
+    } else if (upper === "RUSTFLAGS") {
+      if (env[key]) {
+        existingPlain = env[key];
+      }
+      delete env[key];
+    }
+  }
   const encodedParts = [];
-  if (env.CARGO_ENCODED_RUSTFLAGS) {
-    encodedParts.push(...env.CARGO_ENCODED_RUSTFLAGS.split("\x1f").filter(Boolean));
-  } else if (env.RUSTFLAGS) {
-    encodedParts.push(...env.RUSTFLAGS.trim().split(/\s+/).filter(Boolean));
+  if (existingEncoded) {
+    encodedParts.push(...existingEncoded.split("\x1f").filter(Boolean));
+  } else if (existingPlain) {
+    encodedParts.push(...existingPlain.trim().split(/\s+/).filter(Boolean));
   }
   encodedParts.push(...extraFlags);
-  delete env.RUSTFLAGS;
   env.CARGO_ENCODED_RUSTFLAGS = encodedParts.join("\x1f");
   return env;
 }

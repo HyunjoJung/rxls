@@ -82,7 +82,7 @@ fn render_print_page_png_impl(
     pixmap.fill(color(page.scene.background));
     let scale = dpi as f32 / 96.0;
     let base_transform = Transform::from_scale(scale, scale);
-    let mut scratch_mask = ScratchClipMask::new(width, height);
+    let mut scratch_mask = ScratchClipMask::new(width, height, scale);
     draw_scene_nodes(
         &mut pixmap,
         &page.scene.nodes,
@@ -217,8 +217,7 @@ fn draw_scene_nodes(
                 let Some(rect) = sk_rect(node.rect) else {
                     continue;
                 };
-                let active_mask =
-                    scratch_mask.prepare_optional(active_clip, scale, base_transform)?;
+                let active_mask = scratch_mask.prepare_optional(active_clip)?;
                 if let Some(fill) = node.fill {
                     let paint = solid_paint(fill, false);
                     pixmap.fill_rect(rect, &paint, base_transform, active_mask);
@@ -243,8 +242,7 @@ fn draw_scene_nodes(
                 let Some(path) = builder.finish() else {
                     continue;
                 };
-                let active_mask =
-                    scratch_mask.prepare_optional(active_clip, scale, base_transform)?;
+                let active_mask = scratch_mask.prepare_optional(active_clip)?;
                 let paint = solid_paint(node.color, true);
                 let stroke = Stroke {
                     width: fixed_f32(node.width),
@@ -257,8 +255,7 @@ fn draw_scene_nodes(
             }
             SceneNode::Path(node) => {
                 let mut path_trace = trace.is_some().then(|| BackendPathTraceBuilder::new(node));
-                let active_mask =
-                    scratch_mask.prepare_optional(active_clip, scale, base_transform)?;
+                let active_mask = scratch_mask.prepare_optional(active_clip)?;
                 draw_path_node(
                     pixmap,
                     node,
@@ -273,8 +270,7 @@ fn draw_scene_nodes(
                 }
             }
             SceneNode::Image(node) => {
-                let active_mask =
-                    scratch_mask.prepare_optional(active_clip, scale, base_transform)?;
+                let active_mask = scratch_mask.prepare_optional(active_clip)?;
                 draw_image_node(pixmap, node, dpi, active_mask)?;
                 if let Some(trace) = trace.as_deref_mut() {
                     trace.push(BackendNodeTrace::Image(backend_image_trace(node)));
@@ -287,7 +283,7 @@ fn draw_scene_nodes(
                     Some(active_clip) => intersect_rects(active_clip, node.clip_bounds)?,
                     None => normalize_clip(node.clip_bounds),
                 };
-                let mask = scratch_mask.prepare(effective_clip, scale, base_transform)?;
+                let mask = scratch_mask.prepare(effective_clip)?;
                 if let Some(trace) = glyph_trace.as_mut() {
                     trace.record_clip(node.clip_bounds).map_err(trace_error)?;
                     // PNG cannot serialize an interactive annotation, but it
@@ -648,6 +644,8 @@ struct DirtyPixelRect {
 struct ScratchClipMask {
     width: u32,
     height: u32,
+    scale: f32,
+    transform: Transform,
     mask: Option<Mask>,
     current_clip: Option<Rect>,
     dirty: Option<DirtyPixelRect>,
@@ -656,10 +654,12 @@ struct ScratchClipMask {
 }
 
 impl ScratchClipMask {
-    fn new(width: u32, height: u32) -> Self {
+    fn new(width: u32, height: u32, scale: f32) -> Self {
         Self {
             width,
             height,
+            scale,
+            transform: Transform::from_scale(scale, scale),
             mask: None,
             current_clip: None,
             dirty: None,
@@ -668,22 +668,11 @@ impl ScratchClipMask {
         }
     }
 
-    fn prepare_optional(
-        &mut self,
-        rect: Option<Rect>,
-        scale: f32,
-        transform: Transform,
-    ) -> Result<Option<&Mask>, RenderError> {
-        rect.map(|rect| self.prepare(rect, scale, transform))
-            .transpose()
+    fn prepare_optional(&mut self, rect: Option<Rect>) -> Result<Option<&Mask>, RenderError> {
+        rect.map(|rect| self.prepare(rect)).transpose()
     }
 
-    fn prepare(
-        &mut self,
-        rect: Rect,
-        scale: f32,
-        transform: Transform,
-    ) -> Result<&Mask, RenderError> {
+    fn prepare(&mut self, rect: Rect) -> Result<&Mask, RenderError> {
         let normalized = if rect.width.raw() <= 0 || rect.height.raw() <= 0 {
             Rect {
                 x: Fixed::ZERO,
@@ -722,8 +711,13 @@ impl ScratchClipMask {
                 }
             }
             if let Some(path) = path {
-                mask.fill_path(&path, FillRule::Winding, false, transform);
-                self.dirty = Some(dirty_pixel_rect(normalized, scale, self.width, self.height));
+                mask.fill_path(&path, FillRule::Winding, false, self.transform);
+                self.dirty = Some(dirty_pixel_rect(
+                    normalized,
+                    self.scale,
+                    self.width,
+                    self.height,
+                ));
             }
             self.current_clip = Some(normalized);
         }
@@ -1145,7 +1139,7 @@ mod tests {
 
         let mut actual = Pixmap::new(width, height).unwrap();
         actual.fill(tiny_skia::Color::WHITE);
-        let mut scratch = ScratchClipMask::new(width, height);
+        let mut scratch = ScratchClipMask::new(width, height, scale);
         draw_scene_nodes(
             &mut actual,
             &nodes,
@@ -1168,16 +1162,12 @@ mod tests {
 
         // Clearing the final dirty rect via an empty clip must leave zero stale bytes.
         let cleared = scratch
-            .prepare(
-                Rect {
-                    x: Fixed::ZERO,
-                    y: Fixed::ZERO,
-                    width: Fixed::ZERO,
-                    height: Fixed::ZERO,
-                },
-                scale,
-                transform,
-            )
+            .prepare(Rect {
+                x: Fixed::ZERO,
+                y: Fixed::ZERO,
+                width: Fixed::ZERO,
+                height: Fixed::ZERO,
+            })
             .unwrap();
         assert!(cleared.data().iter().all(|&byte| byte == 0));
     }

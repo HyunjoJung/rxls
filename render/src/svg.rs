@@ -1711,6 +1711,42 @@ mod tests {
     use std::sync::Arc;
 
     use super::*;
+
+    #[test]
+    fn rgba_images_are_self_contained_accessible_and_rotated() {
+        let scene = Scene {
+            title: "image".to_string(),
+            width: Fixed::from_pixels(20),
+            height: Fixed::from_pixels(20),
+            background: Rgb::WHITE,
+            nodes: vec![SceneNode::Image(ImageNode {
+                rect: Rect {
+                    x: Fixed::from_pixels(2),
+                    y: Fixed::from_pixels(4),
+                    width: Fixed::from_pixels(8),
+                    height: Fixed::from_pixels(10),
+                },
+                pixel_width: 1,
+                pixel_height: 1,
+                rgba: Arc::from([255, 0, 0, 128]),
+                rotation_mdeg: 45_000,
+                alt_text: Some("A <logo>".to_string()),
+            })],
+        };
+        let first = render_scene_svg(&scene, 1 << 20).unwrap();
+        let second = render_scene_svg(&scene, 1 << 20).unwrap();
+        assert_eq!(first, second);
+        assert!(first.contains("aria-label=\"A &lt;logo&gt;\""));
+        assert!(first.contains("transform=\"rotate(45 6 9)\""));
+        assert!(first.contains("href=\"data:image/png;base64,iVBORw0KGgo"));
+        assert!(!first.contains("file:"));
+        assert!(!first.contains("href=\"http"));
+    }
+}
+
+#[cfg(all(test, feature = "parity-metadata"))]
+mod parity_metadata_tests {
+    use super::*;
     use crate::scene::{GlyphCluster, GlyphClusterMetrics, GlyphPaint, GlyphSemanticGroup};
 
     fn rectangle_commands(left: i64, right: i64) -> Vec<PathCommand> {
@@ -1836,37 +1872,6 @@ mod tests {
         ]);
         assert!(node.metadata_is_valid());
         node
-    }
-
-    #[test]
-    fn rgba_images_are_self_contained_accessible_and_rotated() {
-        let scene = Scene {
-            title: "image".to_string(),
-            width: Fixed::from_pixels(20),
-            height: Fixed::from_pixels(20),
-            background: Rgb::WHITE,
-            nodes: vec![SceneNode::Image(ImageNode {
-                rect: Rect {
-                    x: Fixed::from_pixels(2),
-                    y: Fixed::from_pixels(4),
-                    width: Fixed::from_pixels(8),
-                    height: Fixed::from_pixels(10),
-                },
-                pixel_width: 1,
-                pixel_height: 1,
-                rgba: Arc::from([255, 0, 0, 128]),
-                rotation_mdeg: 45_000,
-                alt_text: Some("A <logo>".to_string()),
-            })],
-        };
-        let first = render_scene_svg(&scene, 1 << 20).unwrap();
-        let second = render_scene_svg(&scene, 1 << 20).unwrap();
-        assert_eq!(first, second);
-        assert!(first.contains("aria-label=\"A &lt;logo&gt;\""));
-        assert!(first.contains("transform=\"rotate(45 6 9)\""));
-        assert!(first.contains("href=\"data:image/png;base64,iVBORw0KGgo"));
-        assert!(!first.contains("file:"));
-        assert!(!first.contains("href=\"http"));
     }
 
     #[test]

@@ -33,7 +33,7 @@ rustybuzz = "0.20.1"
 serde_json = "1.0.157"
 sha2 = { version = "0.11.1", default-features = false }
 ttf-parser = "0.25.1"
-tiny-skia = { version = "0.12", default-features = false, features = ["std"], optional = true }
+tiny-skia = { version = "0.12", default-features = false, features = ["std", "simd"], optional = true }
 unicode-bidi = "0.3.18"
 unicode-linebreak = "0.1.5"
 unicode-script = "0.5.8"
