@@ -1,6 +1,11 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { gridCells, gridPointer, inlineCellValue } from "../src/grid-editor.js";
+import {
+  gridCells,
+  gridPointer,
+  inlineCellValue,
+  inlineEditText,
+} from "../src/grid-editor.js";
 
 import {
   setup,
@@ -585,7 +590,8 @@ test("typing replaces a selected cell and Enter commits before navigating down",
 });
 
 test("native IME Enter confirms composition without committing the cell", async () => {
-  const { grid, input, calls } = setup();
+  let clock = 1000;
+  const { grid, input, calls } = setup({ now: () => clock });
   await flush();
   await input.fire("compositionstart");
   input.value = "한글";
@@ -599,8 +605,62 @@ test("native IME Enter confirms composition without committing the cell", async 
   assert.deepEqual(calls.commits, []);
   await input.fire("compositionend");
   assert.equal(grid.hasDraft(), true);
+  clock += 60;
   await input.fire("keydown", { key: "Enter" });
   assert.deepEqual(calls.commits[0][1], { kind: "text", value: "한글" });
+});
+
+test("Safari/WebKit and Linux IME Enter immediately after compositionend does not commit", async () => {
+  let clock = 1000;
+  const { grid, input, outline, calls } = setup({ now: () => clock });
+  await flush();
+  await input.fire("compositionstart");
+  input.value = "한글";
+  await input.fire("input");
+  await input.fire("compositionend");
+  // Immediate post-compositionend Enter (same tick, isComposing=false) is absorbed.
+  const immediate = await input.fire("keydown", {
+    key: "Enter",
+    isComposing: false,
+  });
+  assert.equal(immediate.prevented, true);
+  assert.equal(immediate.stopped, true);
+  assert.equal(grid.hasDraft(), true);
+  assert.equal(outline.dataset.reference, "A1");
+  assert.deepEqual(calls.commits, []);
+  // A subsequent intentional Enter commits cleanly and advances down.
+  await input.fire("keydown", { key: "Enter", isComposing: false });
+  assert.equal(grid.hasDraft(), false);
+  assert.deepEqual(calls.commits[0][1], { kind: "text", value: "한글" });
+  assert.equal(outline.dataset.reference, "A3");
+
+  // Also guard within the 50ms window (e.g. 40ms later on IBus/Fcitx) and clear on non-Enter keys.
+  await input.fire("compositionstart");
+  input.value = "조합";
+  await input.fire("input");
+  await input.fire("compositionend");
+  clock += 40;
+  const delayed = await input.fire("keydown", {
+    key: "Enter",
+    isComposing: false,
+  });
+  assert.equal(delayed.prevented, true);
+  assert.equal(grid.hasDraft(), true);
+  assert.equal(calls.commits.length, 1);
+  // keyCode 229 is also ignored without committing.
+  await input.fire("keydown", { key: "Enter", keyCode: 229 });
+  assert.equal(calls.commits.length, 1);
+  // Typing a non-Enter key clears any guard and allows immediate Enter commit.
+  await input.fire("compositionstart");
+  input.value = "완료";
+  await input.fire("input");
+  await input.fire("compositionend");
+  await input.fire("keydown", { key: "a" });
+  input.value = "완료a";
+  await input.fire("input");
+  await input.fire("keydown", { key: "Enter" });
+  assert.equal(calls.commits.length, 2);
+  assert.deepEqual(calls.commits[1][1], { kind: "text", value: "완료a" });
 });
 
 test("an out-of-order read never replaces the selected cell or typed draft", async () => {
@@ -838,4 +898,337 @@ test("invalidate clears read-only overlay cleanly for plain-SVG fallback", async
   await env.surface.fire("keydown", { key: "ArrowRight" });
   assert.equal(env.calls.selections.length, count);
   assert.deepEqual(env.calls.errors, []);
+});
+
+test("inline editing escapes ambiguous text cells and preserves Excel error literals", async () => {
+  for (const [cell, expectedEdit, editedInput, expectedCommitted] of [
+    [
+      { kind: "text", value: "'notes" },
+      "''notes",
+      "''notes!",
+      { kind: "text", value: "'notes!" },
+    ],
+    [
+      { kind: "text", value: "=1+1" },
+      "'=1+1",
+      "'=1+2",
+      { kind: "text", value: "=1+2" },
+    ],
+    [
+      { kind: "text", value: "100" },
+      "'100",
+      "'1000",
+      { kind: "text", value: "1000" },
+    ],
+    [
+      { kind: "text", value: "-2.5" },
+      "'-2.5",
+      "'-2.50",
+      { kind: "text", value: "-2.50" },
+    ],
+    [
+      { kind: "text", value: "TRUE" },
+      "'TRUE",
+      "'FALSE",
+      { kind: "text", value: "FALSE" },
+    ],
+    [
+      { kind: "text", value: "false" },
+      "'false",
+      "'true",
+      { kind: "text", value: "true" },
+    ],
+    [
+      { kind: "text", value: "#N/A" },
+      "'#N/A",
+      "'#REF!",
+      { kind: "text", value: "#REF!" },
+    ],
+    [
+      { kind: "text", value: "#div/0!" },
+      "'#div/0!",
+      "'#VALUE!",
+      { kind: "text", value: "#VALUE!" },
+    ],
+    [
+      { kind: "text", value: "00123" },
+      "00123",
+      "00124",
+      { kind: "text", value: "00124" },
+    ],
+    [
+      { kind: "text", value: "plain text" },
+      "plain text",
+      "plain text!",
+      { kind: "text", value: "plain text!" },
+    ],
+    [
+      { kind: "error", value: "#DIV/0!" },
+      "#DIV/0!",
+      "#ref!",
+      { kind: "error", value: "#REF!" },
+    ],
+    [
+      { kind: "error", value: "#N/A" },
+      "#N/A",
+      "#SPILL!",
+      { kind: "error", value: "#SPILL!" },
+    ],
+    [
+      { kind: "error", value: "#VALUE!" },
+      "#VALUE!",
+      "'#VALUE!",
+      { kind: "text", value: "#VALUE!" },
+    ],
+  ]) {
+    assert.equal(inlineEditText(cell), expectedEdit);
+    assert.deepEqual(inlineCellValue(inlineEditText(cell), cell), cell);
+    assert.deepEqual(inlineCellValue(editedInput, cell), expectedCommitted);
+
+    const env = setup({ readCell: async () => ({ value: cell, formatted: String(cell.value ?? "") }) });
+    await flush();
+    await env.input.fire("keydown", { key: "F2" });
+    assert.equal(env.input.value, expectedEdit);
+    env.input.value = editedInput;
+    await env.input.fire("input");
+    await env.input.fire("keydown", { key: "Enter" });
+    assert.deepEqual(env.calls.commits[0][1], expectedCommitted);
+  }
+  for (const literal of [
+    "#NULL!",
+    "#DIV/0!",
+    "#VALUE!",
+    "#REF!",
+    "#NAME?",
+    "#NUM!",
+    "#N/A",
+    "#GETTING_DATA",
+    "#SPILL!",
+    "#CALC!",
+  ]) {
+    assert.deepEqual(inlineCellValue(literal), { kind: "error", value: literal });
+    assert.deepEqual(inlineCellValue(literal.toLowerCase()), {
+      kind: "error",
+      value: literal,
+    });
+  }
+});
+
+test("Ctrl+C copy writes selected cell text in read-only and editable modes without intercepting active selections", async () => {
+  for (const mode of ["readonly-host", "readonly-format", "editable"]) {
+    const env = setup({
+      readOnly: mode === "readonly-host",
+      readCell: async (_id, _sheet, row, col) =>
+        row === 0 && col === 2
+          ? {
+              value: {
+                kind: "formula",
+                formula: "SUM(A1:A2)",
+                cached: { kind: "number", value: 1200 },
+              },
+              formatted: "$1,200",
+            }
+          : {
+              value: { kind: "text", value: "'notes" },
+              formatted: "'notes",
+            },
+    });
+    if (mode === "readonly-format") {
+      env.state.editState.capability = "read-only";
+      env.grid.update();
+    }
+    await flush();
+
+    // Copy A1 (literal "'notes" must NOT include the inline edit escape quote).
+    const copiedA1 = new Map();
+    const copyEventA1 = await env.surface.fire("copy", {
+      target: mode === "editable" ? env.input : env.surface,
+      clipboardData: { setData: (type, val) => copiedA1.set(type, val) },
+    });
+    assert.equal(copyEventA1.prevented, true, mode);
+    assert.equal(copiedA1.get("text/plain"), "'notes", mode);
+    assert.equal(env.grid.hasDraft(), false, mode);
+    assert.deepEqual(env.calls.commits, [], mode);
+
+    // Move to C1 and copy formatted formula display value.
+    await env.grid.select(0, 2);
+    const copiedC1 = new Map();
+    const copyEventC1 = await env.surface.fire("copy", {
+      target: mode === "editable" ? env.input : env.surface,
+      clipboardData: { setData: (type, val) => copiedC1.set(type, val) },
+    });
+    assert.equal(copyEventC1.prevented, true, mode);
+    assert.equal(copiedC1.get("text/plain"), "$1,200", mode);
+
+    // Do not intercept when a browser text selection is active.
+    env.surface.ownerDocument = {
+      getSelection: () => ({ toString: () => "selected text" }),
+    };
+    const skipped = new Map();
+    const skippedEvent = await env.surface.fire("copy", {
+      target: env.surface,
+      clipboardData: { setData: (type, val) => skipped.set(type, val) },
+    });
+    assert.equal(skippedEvent.prevented, false, mode);
+    assert.equal(skipped.size, 0, mode);
+    env.surface.ownerDocument = null;
+  }
+
+  // Do not intercept copy when editing a cell draft in editable mode.
+  const editable = setup();
+  await flush();
+  await editable.grid.beginEdit("draft text");
+  const draftCopied = new Map();
+  const draftEvent = await editable.surface.fire("copy", {
+    target: editable.input,
+    clipboardData: { setData: (type, val) => draftCopied.set(type, val) },
+  });
+  assert.equal(draftEvent.prevented, false);
+  assert.equal(draftCopied.size, 0);
+});
+
+test("row-indexed hit-testing and 4-way navigation match linear scan on merged cells, gaps, and large grids", async () => {
+  // Complex layout with horizontal merge, vertical merge, 2D merge, and gaps.
+  const complexInteraction = {
+    schemaVersion: 1,
+    width: 300,
+    height: 160,
+    cells: [
+      // Row 0: A1:A4 vertical merge (0..50, 0..80), B1:C1 horizontal merge (50..150, 0..20), E1 (200..250, 0..20)
+      [0, 0, 0, 0, 50, 80],
+      [0, 1, 50, 0, 100, 20],
+      [0, 4, 200, 0, 50, 20],
+      // Row 1: B2 (50..100, 20..40), C2:D3 2D merge (100..200, 20..60), E2 (200..250, 20..40)
+      [1, 1, 50, 20, 50, 20],
+      [1, 2, 100, 20, 100, 40],
+      [1, 4, 200, 20, 50, 20],
+      // Row 2: B3 (50..100, 40..60), E3 (200..250, 40..60)
+      [2, 1, 50, 40, 50, 20],
+      [2, 4, 200, 40, 50, 20],
+      // Row 3: B4 (50..100, 60..80), C4 (100..150, 60..80), D4 (150..200, 60..80)
+      [3, 1, 50, 60, 50, 20],
+      [3, 2, 100, 60, 50, 20],
+      [3, 3, 150, 60, 50, 20],
+      // Row 6 (gap over rows 4-5): A7:E7 full-width merge (0..250, 120..140)
+      [6, 0, 0, 120, 250, 20],
+    ],
+  };
+  const parsed = gridCells(complexInteraction);
+  const bruteHit = (px, py) =>
+    parsed.find(
+      (c) => px >= c.x && px < c.x + c.width && py >= c.y && py < c.y + c.height,
+    ) ?? null;
+  const bruteAdjacent = (sel, direction) => {
+    const x = sel.x + Math.min(1, sel.width / 2);
+    const y = sel.y + Math.min(1, sel.height / 2);
+    let nearest = sel;
+    let nearestDistance = Infinity;
+    for (const cell of parsed) {
+      const ok =
+        direction === "right"
+          ? cell.x >= sel.x + sel.width - 0.001 && y >= cell.y && y < cell.y + cell.height
+          : direction === "left"
+            ? cell.x + cell.width <= sel.x + 0.001 && y >= cell.y && y < cell.y + cell.height
+            : direction === "down"
+              ? cell.y >= sel.y + sel.height - 0.001 && x >= cell.x && x < cell.x + cell.width
+              : cell.y + cell.height <= sel.y + 0.001 && x >= cell.x && x < cell.x + cell.width;
+      if (!ok) continue;
+      const dist =
+        direction === "right"
+          ? cell.x - sel.x
+          : direction === "left"
+            ? sel.x - cell.x - cell.width
+            : direction === "down"
+              ? cell.y - sel.y
+              : sel.y - cell.y - cell.height;
+      if (dist < nearestDistance) {
+        nearest = cell;
+        nearestDistance = dist;
+      }
+    }
+    return nearest;
+  };
+
+  const env = setup({ readOnly: true });
+  env.grid.mount(complexInteraction, env.svg);
+  await flush();
+
+  // Verify pointer hit-testing across a dense grid of sample points (including merged interiors & gaps).
+  for (let py = 5; py < 155; py += 10) {
+    for (let px = 10; px < 260; px += 25) {
+      const expected = bruteHit(px, py);
+      if (!expected) continue;
+      // svg CTM is scale(2) + translate(100, 50)
+      await env.surface.fire("pointerdown", {
+        clientX: px * 2 + 100,
+        clientY: py * 2 + 50,
+        button: 0,
+      });
+      assert.equal(
+        env.outline.dataset.reference,
+        expected.reference,
+        `hit (${px}, ${py})`,
+      );
+    }
+  }
+
+  // Verify 4-way arrow navigation from every single cell matches brute-force oracle.
+  for (const cell of parsed) {
+    for (const [key, dir] of [
+      ["ArrowRight", "right"],
+      ["ArrowLeft", "left"],
+      ["ArrowDown", "down"],
+      ["ArrowUp", "up"],
+    ]) {
+      await env.grid.select(cell.row, cell.col);
+      await env.surface.fire("keydown", { key });
+      const expected = bruteAdjacent(cell, dir);
+      assert.equal(
+        env.outline.dataset.reference,
+        expected.reference,
+        `${cell.reference} + ${key}`,
+      );
+    }
+  }
+
+  // Large 50,000-cell grid (500 rows x 100 cols) hit-test and 4-way navigation without array scans.
+  const largeCells = Array.from({ length: 50_000 }, (_, i) => [
+    Math.floor(i / 100),
+    i % 100,
+    (i % 100) * 50,
+    Math.floor(i / 100) * 20,
+    50,
+    20,
+  ]);
+  env.grid.mount(
+    { schemaVersion: 1, width: 5000, height: 10000, cells: largeCells },
+    env.svg,
+  );
+  await flush();
+  const origFind = Array.prototype.find;
+  let findCalls = 0;
+  Array.prototype.find = function (...args) {
+    if (this.length >= 100) findCalls++;
+    return Reflect.apply(origFind, this, args);
+  };
+  try {
+    // Hit row 420, col 73 -> x=3650..3700, y=8400..8420
+    await env.surface.fire("pointerdown", {
+      clientX: 3675 * 2 + 100,
+      clientY: 8410 * 2 + 50,
+      button: 0,
+    });
+    assert.equal(env.outline.dataset.reference, "BV421");
+    await env.surface.fire("keydown", { key: "ArrowRight" });
+    assert.equal(env.outline.dataset.reference, "BW421");
+    await env.surface.fire("keydown", { key: "ArrowDown" });
+    assert.equal(env.outline.dataset.reference, "BW422");
+    await env.surface.fire("keydown", { key: "ArrowLeft" });
+    assert.equal(env.outline.dataset.reference, "BV422");
+    await env.surface.fire("keydown", { key: "ArrowUp" });
+    assert.equal(env.outline.dataset.reference, "BV421");
+    assert.equal(findCalls, 0);
+  } finally {
+    Array.prototype.find = origFind;
+  }
 });

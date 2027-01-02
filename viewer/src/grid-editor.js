@@ -2,6 +2,61 @@ import { describeError } from "./core.js";
 
 const MAX_CELLS = 250_000;
 const DECIMAL = /^[+-]?(?:(?:0|[1-9]\d*)(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?$/;
+const COMPOSITION_END_ENTER_GUARD_MS = 50;
+// ECMA-376 / MS-XLS error literals plus modern dynamic-array errors.
+const EXCEL_ERROR_LITERALS = new Set([
+  "#NULL!",
+  "#DIV/0!",
+  "#VALUE!",
+  "#REF!",
+  "#NAME?",
+  "#NUM!",
+  "#N/A",
+  "#GETTING_DATA",
+  "#SPILL!",
+  "#CALC!",
+]);
+
+function needsTextEscape(text) {
+  return (
+    text.startsWith("'") ||
+    text.startsWith("=") ||
+    /^(?:TRUE|FALSE)$/i.test(text) ||
+    DECIMAL.test(text) ||
+    EXCEL_ERROR_LITERALS.has(text.toUpperCase())
+  );
+}
+
+/** Format a source cell for inline editing so committing preserves literal text and apostrophes. */
+export function inlineEditText(cell) {
+  let text;
+  if (!cell || cell.kind === "blank") text = "";
+  else if (cell.kind === "formula") text = `=${cell.formula}`;
+  else if (cell.kind === "boolean") text = cell.value ? "TRUE" : "FALSE";
+  else if (cell.kind === "text") {
+    const raw = String(cell.value ?? "").replace(/\r\n?/g, "\n");
+    return needsTextEscape(raw) ? `'${raw}` : raw;
+  } else text = String(cell.value ?? "");
+  // Match native textarea line endings for comparisons, without rewriting source cells.
+  return text.replace(/\r\n?/g, "\n");
+}
+
+function plainCellText(cell) {
+  if (!cell || cell.kind === "blank") return "";
+  if (cell.kind === "formula") {
+    if (cell.cached) return plainCellText(cell.cached);
+    return `=${cell.formula}`;
+  }
+  if (cell.kind === "boolean") return cell.value ? "TRUE" : "FALSE";
+  return String(cell.value ?? "");
+}
+
+function copyText(entry) {
+  if (!entry) return "";
+  if (typeof entry.formatted === "string" && entry.formatted !== "")
+    return entry.formatted;
+  return plainCellText(entry.value);
+}
 
 /** Parse only unambiguous scalar input; formula caches are calculated by the worker. */
 export function inlineCellValue(text, previous = { kind: "blank" }) {
@@ -14,6 +69,9 @@ export function inlineCellValue(text, previous = { kind: "blank" }) {
   }
   if (/^(?:TRUE|FALSE)$/i.test(text))
     return { kind: "boolean", value: /^true$/i.test(text) };
+  const upperError = text.toUpperCase();
+  if (EXCEL_ERROR_LITERALS.has(upperError))
+    return { kind: "error", value: upperError };
   if (DECIMAL.test(text)) {
     const value = Number(text);
     if (!Number.isFinite(value)) throw new RangeError("Enter a finite number.");
@@ -111,6 +169,124 @@ export function gridPointer(svg, clientX, clientY) {
   }
 }
 
+function buildRowIndex(cells) {
+  const bands = [];
+  let current = null;
+  for (let order = 0; order < cells.length; order++) {
+    const cell = cells[order];
+    cell.order = order;
+    if (!current || current.row !== cell.row) {
+      current = {
+        row: cell.row,
+        cells: [],
+        minX: Infinity,
+        maxRight: -Infinity,
+        minY: Infinity,
+        maxY: -Infinity,
+        maxBottom: -Infinity,
+        prefixMaxRight: null,
+        prefixMaxTop: -Infinity,
+        prefixMaxBottom: -Infinity,
+      };
+      bands.push(current);
+    }
+    current.cells.push(cell);
+    const right = cell.x + cell.width;
+    const bottom = cell.y + cell.height;
+    if (cell.x < current.minX) current.minX = cell.x;
+    if (right > current.maxRight) current.maxRight = right;
+    if (cell.y < current.minY) current.minY = cell.y;
+    if (cell.y > current.maxY) current.maxY = cell.y;
+    if (bottom > current.maxBottom) current.maxBottom = bottom;
+  }
+  let bandsSorted = true;
+  for (let i = 0; i < bands.length; i++) {
+    const band = bands[i];
+    if (i > 0 && band.minY < bands[i - 1].minY) bandsSorted = false;
+    let cellsSorted = true;
+    for (let j = 1; j < band.cells.length; j++) {
+      if (band.cells[j].x < band.cells[j - 1].x) {
+        cellsSorted = false;
+        break;
+      }
+    }
+    if (!cellsSorted) band.cells.sort((a, b) => a.x - b.x || a.order - b.order);
+    const prefix = new Float64Array(band.cells.length);
+    let maxRight = -Infinity;
+    for (let j = 0; j < band.cells.length; j++) {
+      const right = band.cells[j].x + band.cells[j].width;
+      if (right > maxRight) maxRight = right;
+      prefix[j] = maxRight;
+    }
+    band.prefixMaxRight = prefix;
+  }
+  if (!bandsSorted) bands.sort((a, b) => a.minY - b.minY || a.row - b.row);
+  let runningTop = -Infinity;
+  let runningBottom = -Infinity;
+  for (let i = 0; i < bands.length; i++) {
+    const band = bands[i];
+    if (band.maxY > runningTop) runningTop = band.maxY;
+    if (band.maxBottom > runningBottom) runningBottom = band.maxBottom;
+    band.prefixMaxTop = runningTop;
+    band.prefixMaxBottom = runningBottom;
+  }
+  return bands;
+}
+
+function upperBoundBandsMinY(bands, y) {
+  let lo = 0;
+  let hi = bands.length - 1;
+  let result = -1;
+  while (lo <= hi) {
+    const mid = (lo + hi) >>> 1;
+    if (bands[mid].minY <= y) {
+      result = mid;
+      lo = mid + 1;
+    } else {
+      hi = mid - 1;
+    }
+  }
+  return result;
+}
+
+function lowerBoundBandsPrefixTop(bands, minY) {
+  let lo = 0;
+  let hi = bands.length;
+  while (lo < hi) {
+    const mid = (lo + hi) >>> 1;
+    if (bands[mid].prefixMaxTop < minY) lo = mid + 1;
+    else hi = mid;
+  }
+  return lo;
+}
+
+function upperBoundCellsX(bandCells, x) {
+  let lo = 0;
+  let hi = bandCells.length - 1;
+  let result = -1;
+  while (lo <= hi) {
+    const mid = (lo + hi) >>> 1;
+    if (bandCells[mid].x <= x) {
+      result = mid;
+      lo = mid + 1;
+    } else {
+      hi = mid - 1;
+    }
+  }
+  return result;
+}
+
+function lowerBoundCellsX(bandCells, minX) {
+  let lo = 0;
+  let hi = bandCells.length;
+  while (lo < hi) {
+    const mid = (lo + hi) >>> 1;
+    if (bandCells[mid].x < minX) lo = mid + 1;
+    else hi = mid;
+  }
+  return lo;
+}
+
 /** A single native textarea handles selection, keyboard entry, and IME over rendered cell boxes. */
 export function createGridEditor({
   state,
@@ -121,6 +297,7 @@ export function createGridEditor({
   focusOutsideGrid = () => false,
   showError,
   readOnly = false,
+  now = () => globalThis.performance?.now?.() ?? Date.now(),
 }) {
   const surface = elements["document-surface"];
   const layer = elements["grid-layer"];
@@ -128,6 +305,7 @@ export function createGridEditor({
   const input = elements["grid-input"];
   const status = elements["grid-status"];
   let cells = [];
+  let rowIndex = [];
   const cellIndices = new Map();
   let svg = null;
   let context = null;
@@ -137,9 +315,11 @@ export function createGridEditor({
   let readPromise = null;
   let draft = null;
   let composing = false;
+  let lastCompositionEndAt = -Infinity;
   let committing = false;
 
   surface.addEventListener("pointerdown", (event) => void pointer(event));
+  surface.addEventListener("copy", onCopy);
   surface.addEventListener("keydown", (event) => {
     if (event.target !== input) void keydown(event);
   });
@@ -153,9 +333,11 @@ export function createGridEditor({
     if (!available()) return;
     if (!draft) startDraft("");
     composing = true;
+    lastCompositionEndAt = -Infinity;
   });
   input.addEventListener("compositionend", () => {
     composing = false;
+    lastCompositionEndAt = now();
     if (draft) draft.touched = true;
     notifyDraft();
   });
@@ -172,6 +354,7 @@ export function createGridEditor({
     invalidate,
     update,
     reposition,
+    hasSelection: () => Boolean(selected),
     hasDraft: () => Boolean(draft),
     hasChanges,
     cancel,
@@ -239,7 +422,7 @@ export function createGridEditor({
     );
   }
 
-  function notifyDraft() {
+  function notifyDraft(options) {
     onDraft(
       draft
         ? {
@@ -248,6 +431,7 @@ export function createGridEditor({
             text: input.value,
           }
         : null,
+      options,
     );
   }
 
@@ -262,6 +446,7 @@ export function createGridEditor({
         return false;
       }
       cells = nextCells;
+      rowIndex = buildRowIndex(cells);
       cellIndices.clear();
       for (let index = 0; index < cells.length; index++)
         cellIndices.set(cells[index].key, index);
@@ -299,8 +484,10 @@ export function createGridEditor({
     request += 1;
     loaded = null;
     readPromise = null;
+    lastCompositionEndAt = -Infinity;
     svg = null;
     cells = [];
+    rowIndex = [];
     cellIndices.clear();
     if (!preserveSelection) selected = null;
     layer.hidden = true;
@@ -389,16 +576,93 @@ export function createGridEditor({
     }
   }
 
-  async function select(row, col, { focus = true } = {}) {
+  function onCopy(event) {
+    if (
+      event.defaultPrevented ||
+      draft ||
+      composing ||
+      !selectable() ||
+      !selected
+    )
+      return;
+    if (
+      !event.clipboardData ||
+      typeof event.clipboardData.setData !== "function"
+    )
+      return;
+    if (
+      event.target === input &&
+      typeof input.selectionStart === "number" &&
+      typeof input.selectionEnd === "number" &&
+      input.selectionStart !== input.selectionEnd
+    )
+      return;
+    if (
+      event.target &&
+      event.target !== surface &&
+      event.target !== input &&
+      typeof event.target.matches === "function" &&
+      event.target.matches("input, textarea, select")
+    )
+      return;
+    const selectionText =
+      surface.ownerDocument?.getSelection?.()?.toString?.() ??
+      surface.ownerDocument?.defaultView?.getSelection?.()?.toString?.() ??
+      "";
+    if (selectionText.length > 0) return;
+    if (!loaded || loaded.key !== selected.key || !sameContext(loaded)) return;
+    event.clipboardData.setData("text/plain", copyText(loaded));
+    event.preventDefault();
+    announce(`${selected.reference} copied.`);
+  }
+
+  function cachedReadPromise(targetKey) {
+    if (loaded && loaded.key === targetKey && sameContext(loaded)) {
+      return Promise.resolve({
+        value: loaded.value,
+        formatted: loaded.formatted,
+      });
+    }
+    return null;
+  }
+
+  function refreshSelected() {
+    if (!selected || !selectable()) return null;
+    const read = readSelected();
+    onSelection({
+      row: selected.row,
+      col: selected.col,
+      reference: selected.reference,
+      read,
+    });
+    return read;
+  }
+
+  async function select(row, col, { focus = true, readResult = undefined } = {}) {
     if (!selectable()) return false;
     if (!Number.isInteger(row) || !Number.isInteger(col)) return false;
     const next = cells[cellIndices.get(`${row}:${col}`)];
     if (!next) return false;
     if (selected?.key === next.key) {
+      if (readResult !== undefined) {
+        request += 1;
+        readPromise = null;
+        loaded = {
+          ...snapshot(),
+          row: next.row,
+          col: next.col,
+          key: next.key,
+          openGeneration: state.openGeneration,
+          value: readResult.value,
+          formatted: readResult.formatted ?? "",
+        };
+      }
       if (focus) {
         outline.scrollIntoView?.({ block: "nearest", inline: "nearest" });
         focusTarget().focus({ preventScroll: true });
-        onSelection({ row, col, reference: next.reference });
+        const read =
+          cachedReadPromise(next.key) ?? readPromise ?? readSelected();
+        onSelection({ row, col, reference: next.reference, read });
       }
       return true;
     }
@@ -416,8 +680,24 @@ export function createGridEditor({
       outline.scrollIntoView?.({ block: "nearest", inline: "nearest" });
       focusTarget().focus({ preventScroll: true });
     }
-    onSelection({ row, col, reference: next.reference });
-    await readSelected();
+    if (readResult !== undefined) {
+      request += 1;
+      readPromise = null;
+      loaded = {
+        ...snapshot(),
+        row: next.row,
+        col: next.col,
+        key: next.key,
+        openGeneration: state.openGeneration,
+        value: readResult.value,
+        formatted: readResult.formatted ?? "",
+      };
+      announce(`${selected.reference}: ${copyText(loaded) || "Blank cell"}`);
+      return true;
+    }
+    const read = readSelected();
+    onSelection({ row, col, reference: next.reference, read });
+    await read;
     return true;
   }
 
@@ -446,7 +726,11 @@ export function createGridEditor({
           target.key !== selected?.key
         )
           return null;
-        loaded = { ...target, value: result.value };
+        loaded = {
+          ...target,
+          value: result.value,
+          formatted: result.formatted ?? "",
+        };
         if (
           draft &&
           draft.target.key === target.key &&
@@ -458,10 +742,8 @@ export function createGridEditor({
           update();
           notifyDraft();
         }
-        announce(
-          `${selected.reference}: ${result.formatted || editText(result.value) || "Blank cell"}`,
-        );
-        return loaded;
+        announce(`${selected.reference}: ${copyText(loaded) || "Blank cell"}`);
+        return { value: result.value, formatted: result.formatted ?? "" };
       } catch (error) {
         if (
           token === request &&
@@ -470,6 +752,7 @@ export function createGridEditor({
         ) {
           announce(describeError(error));
           showError(error);
+          return { error };
         }
         return null;
       }
@@ -479,18 +762,7 @@ export function createGridEditor({
   }
 
   function editText(cell) {
-    const text =
-      cell.kind === "blank"
-        ? ""
-        : cell.kind === "formula"
-          ? `=${cell.formula}`
-          : cell.kind === "boolean"
-            ? cell.value
-              ? "TRUE"
-              : "FALSE"
-            : String(cell.value ?? "");
-    // Match native textarea line endings for comparisons, without rewriting source cells.
-    return text.replace(/\r\n?/g, "\n");
+    return inlineEditText(cell);
   }
 
   function startDraft(replacement) {
@@ -544,11 +816,24 @@ export function createGridEditor({
 
   function cancel() {
     if (committing) return false;
+    const hadDraft = Boolean(draft);
     draft = null;
     composing = false;
+    lastCompositionEndAt = -Infinity;
     input.value = "";
     update();
-    notifyDraft();
+    const cached =
+      hadDraft && selected
+        ? (cachedReadPromise(selected.key) ?? readPromise)
+        : null;
+    notifyDraft(
+      cached
+        ? { read: cached }
+        : hadDraft && selected
+          ? { refresh: false }
+          : undefined,
+    );
+    if (hadDraft && selected && !cached) void refreshSelected();
     if (selected) announce(`${selected.reference} selected. Edit cancelled.`);
     return true;
   }
@@ -583,7 +868,7 @@ export function createGridEditor({
       draft = null;
       input.value = "";
       loaded = null;
-      notifyDraft();
+      notifyDraft({ refresh: false });
       announce("Pasted range updated. Undo restores the entire range.");
       return true;
     } catch (error) {
@@ -606,11 +891,11 @@ export function createGridEditor({
         sameContext(target) &&
         target.openGeneration === state.openGeneration
       )
-        void readSelected();
+        void refreshSelected();
     }
   }
 
-  async function commit() {
+  async function commit({ deferRead = false } = {}) {
     if (committing || composing) return false;
     if (!draft) return true;
     if (!available() || !sameContext(draft.target)) {
@@ -656,7 +941,7 @@ export function createGridEditor({
       draft = null;
       input.value = "";
       loaded = null;
-      notifyDraft();
+      notifyDraft({ refresh: false });
       announce(`${selected?.reference ?? "Cell"} updated.`);
       return true;
     } catch (error) {
@@ -682,9 +967,42 @@ export function createGridEditor({
           ownerDocument.activeElement === input)
       )
         input.focus({ preventScroll: true });
-      if (!draft && available() && generation === state.openGeneration)
-        void readSelected();
+      if (
+        !draft &&
+        !deferRead &&
+        available() &&
+        generation === state.openGeneration
+      )
+        void refreshSelected();
     }
+  }
+
+  function hitTest(px, py) {
+    let match = null;
+    let matchOrder = Infinity;
+    for (let r = upperBoundBandsMinY(rowIndex, py); r >= 0; r--) {
+      const band = rowIndex[r];
+      if (band.prefixMaxBottom <= py) break;
+      if (band.maxBottom <= py || px < band.minX || px >= band.maxRight)
+        continue;
+      const bandCells = band.cells;
+      const prefix = band.prefixMaxRight;
+      for (let j = upperBoundCellsX(bandCells, px); j >= 0; j--) {
+        if (prefix[j] <= px) break;
+        const cell = bandCells[j];
+        if (
+          cell.order < matchOrder &&
+          px >= cell.x &&
+          px < cell.x + cell.width &&
+          py >= cell.y &&
+          py < cell.y + cell.height
+        ) {
+          match = cell;
+          matchOrder = cell.order;
+        }
+      }
+    }
+    return match;
   }
 
   async function pointer(event) {
@@ -700,13 +1018,7 @@ export function createGridEditor({
     }
     const point = gridPointer(svg, event.clientX, event.clientY);
     if (!point) return;
-    const cell = cells.find(
-      (candidate) =>
-        point.x >= candidate.x &&
-        point.x < candidate.x + candidate.width &&
-        point.y >= candidate.y &&
-        point.y < candidate.y + candidate.height,
-    );
+    const cell = hitTest(point.x, point.y);
     if (!cell) return;
     event.preventDefault();
     // select changes the target synchronously; create its draft before awaiting a read.
@@ -724,47 +1036,96 @@ export function createGridEditor({
     }
     const x = selected.x + Math.min(1, selected.width / 2);
     const y = selected.y + Math.min(1, selected.height / 2);
-    const eligible = (cell) => {
-      if (direction === "right")
-        return (
-          cell.x >= selected.x + selected.width - 0.001 &&
-          y >= cell.y &&
-          y < cell.y + cell.height
-        );
-      if (direction === "left")
-        return (
-          cell.x + cell.width <= selected.x + 0.001 &&
-          y >= cell.y &&
-          y < cell.y + cell.height
-        );
-      if (direction === "down")
-        return (
-          cell.y >= selected.y + selected.height - 0.001 &&
-          x >= cell.x &&
-          x < cell.x + cell.width
-        );
-      return (
-        cell.y + cell.height <= selected.y + 0.001 &&
-        x >= cell.x &&
-        x < cell.x + cell.width
-      );
-    };
-    const distance = (cell) =>
-      direction === "right"
-        ? cell.x - selected.x
-        : direction === "left"
-          ? selected.x - cell.x - cell.width
-          : direction === "down"
-            ? cell.y - selected.y
-            : selected.y - cell.y - cell.height;
     let nearest = selected;
     let nearestDistance = Infinity;
-    for (const cell of cells) {
-      if (!eligible(cell)) continue;
-      const nextDistance = distance(cell);
-      if (nextDistance < nearestDistance) {
+    let nearestOrder = Infinity;
+    const consider = (cell, nextDistance) => {
+      if (
+        nextDistance < nearestDistance ||
+        (nextDistance === nearestDistance && cell.order < nearestOrder)
+      ) {
         nearest = cell;
         nearestDistance = nextDistance;
+        nearestOrder = cell.order;
+      }
+    };
+    if (direction === "right") {
+      const minX = selected.x + selected.width - 0.001;
+      for (let r = upperBoundBandsMinY(rowIndex, y); r >= 0; r--) {
+        const band = rowIndex[r];
+        if (band.prefixMaxBottom <= y) break;
+        if (band.maxBottom <= y || band.maxRight < minX) continue;
+        const bandCells = band.cells;
+        for (
+          let j = lowerBoundCellsX(bandCells, minX);
+          j < bandCells.length;
+          j++
+        ) {
+          const cell = bandCells[j];
+          const nextDistance = cell.x - selected.x;
+          if (nextDistance > nearestDistance) break;
+          if (y >= cell.y && y < cell.y + cell.height) {
+            consider(cell, nextDistance);
+          }
+        }
+      }
+      return nearest;
+    }
+    if (direction === "left") {
+      const maxRight = selected.x + 0.001;
+      for (let r = upperBoundBandsMinY(rowIndex, y); r >= 0; r--) {
+        const band = rowIndex[r];
+        if (band.prefixMaxBottom <= y) break;
+        if (band.maxBottom <= y || band.minX > maxRight) continue;
+        const bandCells = band.cells;
+        const prefix = band.prefixMaxRight;
+        for (let j = upperBoundCellsX(bandCells, maxRight); j >= 0; j--) {
+          if (selected.x - prefix[j] > nearestDistance) break;
+          const cell = bandCells[j];
+          const right = cell.x + cell.width;
+          if (right <= maxRight && y >= cell.y && y < cell.y + cell.height) {
+            consider(cell, selected.x - right);
+          }
+        }
+      }
+      return nearest;
+    }
+    if (direction === "down") {
+      const minY = selected.y + selected.height - 0.001;
+      for (
+        let r = lowerBoundBandsPrefixTop(rowIndex, minY);
+        r < rowIndex.length;
+        r++
+      ) {
+        const band = rowIndex[r];
+        if (band.minY - selected.y > nearestDistance) break;
+        if (x < band.minX || x >= band.maxRight) continue;
+        const bandCells = band.cells;
+        const prefix = band.prefixMaxRight;
+        for (let j = upperBoundCellsX(bandCells, x); j >= 0; j--) {
+          if (prefix[j] <= x) break;
+          const cell = bandCells[j];
+          if (cell.y >= minY && x >= cell.x && x < cell.x + cell.width) {
+            consider(cell, cell.y - selected.y);
+          }
+        }
+      }
+      return nearest;
+    }
+    const maxBottom = selected.y + 0.001;
+    for (let r = upperBoundBandsMinY(rowIndex, maxBottom); r >= 0; r--) {
+      const band = rowIndex[r];
+      if (selected.y - band.prefixMaxBottom > nearestDistance) break;
+      if (x < band.minX || x >= band.maxRight) continue;
+      const bandCells = band.cells;
+      const prefix = band.prefixMaxRight;
+      for (let j = upperBoundCellsX(bandCells, x); j >= 0; j--) {
+        if (prefix[j] <= x) break;
+        const cell = bandCells[j];
+        const bottom = cell.y + cell.height;
+        if (bottom <= maxBottom && x >= cell.x && x < cell.x + cell.width) {
+          consider(cell, selected.y - bottom);
+        }
       }
     }
     return nearest;
@@ -773,6 +1134,20 @@ export function createGridEditor({
   async function keydown(event) {
     if (!selectable() || !selected) return;
     if (composing || event.isComposing || event.keyCode === 229) return;
+    if (
+      event.key === "Enter" &&
+      now() - lastCompositionEndAt <= COMPOSITION_END_ENTER_GUARD_MS
+    ) {
+      // Safari/WebKit and some Linux IBus/Fcitx engines emit keydown("Enter") right after
+      // compositionend for the same confirmation press; absorb it without committing or adding a newline.
+      lastCompositionEndAt = -Infinity;
+      event.preventDefault();
+      event.stopPropagation();
+      return;
+    }
+    if (event.key !== "Enter" && event.key !== "Process") {
+      lastCompositionEndAt = -Infinity;
+    }
     if (!available()) {
       if (event.ctrlKey || event.metaKey || event.altKey) return;
       if (event.key.startsWith("Arrow")) {
@@ -812,13 +1187,16 @@ export function createGridEditor({
       const exit = event.key === "Tab" && !adjacent(direction);
       const ownerDocument = input.ownerDocument;
       const activeElement = ownerDocument?.activeElement;
+      const hadDraft = Boolean(draft);
+      const committed = await commit({ deferRead: true });
       if (
-        (await commit()) &&
+        committed &&
         available() &&
         sameContext(target) &&
         (selected?.key === target.key || (exit && !selected))
       ) {
         if (exit) {
+          if (hadDraft && selected && !loaded) void refreshSelected();
           // The native Tab action cannot resume after an asynchronous commit.
           // Move to an actual outside control, unless the user moved focus meanwhile.
           const currentFocus = ownerDocument?.activeElement;
@@ -833,7 +1211,10 @@ export function createGridEditor({
           return;
         }
         const next = adjacent(direction);
-        if (next) await select(next.row, next.col);
+        if (next && next.key !== target.key) await select(next.row, next.col);
+        else if (hadDraft && selected && !loaded) void refreshSelected();
+      } else if (committed && hadDraft && !draft && available() && selected && !loaded) {
+        void refreshSelected();
       }
       return;
     }

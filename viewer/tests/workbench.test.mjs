@@ -1,6 +1,8 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { createWorkbench, inspectorText } from "../src/workbench.js";
+import { createGridEditor } from "../src/grid-editor.js";
+import { element as gridElement, interaction as gridInteraction, flush as gridFlush } from "./support/grid-editor.mjs";
 
 function classList() {
   const values = new Set();
@@ -428,4 +430,156 @@ test("ribbon commands delegate open/save/reset without mutating workbook data", 
     ui["workbook-mode"].textContent,
     "Unsaved changes · save a copy",
   );
+});
+
+test("grid-editor and workbench share a single readCell IPC per mount, click, arrow, commit, and manual inspect", async () => {
+  const cells = new Map([
+    ["0:0", { value: { kind: "text", value: "Alpha" }, formatted: "Alpha" }],
+    ["0:2", { value: { kind: "number", value: 42 }, formatted: "42" }],
+    ["2:0", { value: { kind: "text", value: "Beta" }, formatted: "Beta" }],
+    [
+      "2:2",
+      {
+        value: {
+          kind: "formula",
+          formula: "SUM(A1:A2)",
+          cached: { kind: "number", value: 99 },
+        },
+        formatted: "99",
+      },
+    ],
+  ]);
+  for (const readOnly of [true, false]) {
+    const env = setup({
+      readOnly,
+      readCell: async (_doc, _sheet, row, col) =>
+        cells.get(`${row}:${col}`) ?? { value: { kind: "blank" }, formatted: "" },
+    });
+    env.state.mode = "sheet";
+    const gridElements = Object.fromEntries(
+      [
+        "document-surface",
+        "grid-layer",
+        "grid-selection",
+        "grid-input",
+        "grid-status",
+      ].map((id) => [id, gridElement()]),
+    );
+    const svg = {
+      getScreenCTM: () => ({
+        a: 2,
+        b: 0,
+        c: 0,
+        d: 2,
+        e: 100,
+        f: 50,
+        inverse: () => ({ a: 0.5, b: 0, c: 0, d: 0.5, e: -50, f: -25 }),
+      }),
+    };
+    let grid = null;
+    const workbench = createWorkbench({
+      state: env.state,
+      readOnly,
+      dom: env.dom,
+      editing: {
+        openCellEditor: async () => {},
+        saveWorkbookCopy: async () => {},
+      },
+      openFile: () => {},
+      setZoom: () => {},
+      onInspect: ({ row, col, result }) => {
+        void grid.select(row, col, { focus: false, readResult: result });
+      },
+    });
+    grid = createGridEditor({
+      state: env.state,
+      readOnly,
+      elements: gridElements,
+      editing: {
+        commitCellEdit: async (target, value) => {
+          cells.set(`${target.row}:${target.col}`, {
+            value,
+            formatted: String(value.value ?? ""),
+          });
+          return true;
+        },
+        commitRangeEdit: async () => true,
+      },
+      onSelection: (selection) => {
+        void workbench.selectCell(selection);
+      },
+      onDraft: (draft, options) => {
+        workbench.setDraft(draft, options);
+      },
+      showError: (error) => {
+        throw error;
+      },
+    });
+
+    // 1. Mount selects A1 with a single readCell IPC and syncs inspector.
+    grid.mount(gridInteraction, svg);
+    await gridFlush();
+    assert.equal(env.calls.reads.length, 1, `mount (${readOnly})`);
+    assert.equal(env.ui["inspector-reference"].value, "A1");
+    assert.equal(env.ui["inspector-value"].value, "Alpha");
+
+    // 2. Pointer click on C1 issues exactly 1 readCell IPC.
+    await gridElements["document-surface"].fire("pointerdown", {
+      clientX: 320,
+      clientY: 60,
+      button: 0,
+    });
+    await gridFlush();
+    assert.equal(env.calls.reads.length, 2, `click C1 (${readOnly})`);
+    assert.equal(env.ui["inspector-reference"].value, "C1");
+    if (readOnly) {
+      assert.equal(env.ui["inspector-value"].value, "42");
+    } else {
+      // One-click opens draft; Escape restores inspector from cache with 0 extra reads.
+      assert.equal(env.ui["inspector-value"].value, "42");
+      grid.cancel();
+      await gridFlush();
+      assert.equal(env.calls.reads.length, 2, "cancel reuses cached cell read");
+      assert.equal(env.ui["inspector-value"].value, "42");
+    }
+
+    // 3. ArrowDown to C3 issues exactly 1 readCell IPC.
+    const keyTarget = readOnly
+      ? gridElements["document-surface"]
+      : gridElements["grid-input"];
+    await keyTarget.fire("keydown", { key: "ArrowDown" });
+    await gridFlush();
+    assert.equal(env.calls.reads.length, 3, `arrow down (${readOnly})`);
+    assert.equal(env.ui["inspector-reference"].value, "C3");
+    assert.equal(env.ui["inspector-value"].value, "=SUM(A1:A2)");
+
+    // 4. Manual inspector lookup of A3 issues exactly 1 readCell IPC and syncs grid without re-reading.
+    env.ui["inspector-reference"].value = "A3";
+    await workbench.inspect();
+    await gridFlush();
+    assert.equal(env.calls.reads.length, 4, `manual inspect (${readOnly})`);
+    assert.equal(gridElements["grid-selection"].dataset.reference, "A3");
+    assert.equal(env.ui["inspector-value"].value, "Beta");
+
+    // 5. In editable mode, inline commit + Enter or direct commit issues only 1 readCell IPC.
+    if (!readOnly) {
+      await grid.beginEdit("Gamma");
+      await gridElements["grid-input"].fire("keydown", { key: "Enter" });
+      await gridFlush();
+      // A3 is on the bottom row so Enter stays on A3 and refreshes it once.
+      assert.equal(env.calls.reads.length, 5, "commit bottom row refreshes once");
+      assert.equal(env.ui["inspector-value"].value, "Gamma");
+
+      // Edit A1 and press Enter -> moves directly to A3 with 1 readCell IPC (for A3, not A1).
+      await grid.select(0, 0);
+      await gridFlush();
+      assert.equal(env.calls.reads.length, 6);
+      await grid.beginEdit("Alpha2");
+      await gridElements["grid-input"].fire("keydown", { key: "Enter" });
+      await gridFlush();
+      assert.equal(env.calls.reads.length, 7, "commit + move down issues 1 read for destination");
+      assert.equal(gridElements["grid-selection"].dataset.reference, "A3");
+      assert.equal(env.ui["inspector-value"].value, "Gamma");
+    }
+  }
 });

@@ -74,6 +74,8 @@ export async function exerciseCdpComposition(page, helpers) {
     // Input.insertText emits compositionend with isTrusted=false in the tested
     // Chrome build. Record that boundary rather than claiming every event is trusted.
     assert.ok(committedInput.events.some((e) => e.type === "compositionend"));
+    // Wait past the 50ms post-compositionend Safari/Linux IME Enter guard before the intentional commit.
+    await page.waitForTimeout(60);
     await input.press("Enter");
     await helpers.waitForViewerState(page, (s) => !s.busy && s.dirty, "CDP text cell committed");
     const committedCell = await snapshot();

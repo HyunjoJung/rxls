@@ -54,7 +54,9 @@ function element() {
       },
     },
     addEventListener(type, listener) {
-      listeners.set(type, listener);
+      const list = listeners.get(type) ?? [];
+      list.push(listener);
+      listeners.set(type, list);
     },
     async fire(type, details = {}) {
       const event = {
@@ -69,7 +71,9 @@ function element() {
         },
         ...details,
       };
-      await listeners.get(type)?.(event);
+      for (const listener of listeners.get(type) ?? []) {
+        await listener(event);
+      }
       await flush();
       return event;
     },
@@ -99,6 +103,9 @@ function setup({
   commitCellEdit,
   commitRangeEdit,
   focusOutsideGrid,
+  onSelection,
+  onDraft,
+  now,
 } = {}) {
   const calls = {
     reads: [],
@@ -159,7 +166,12 @@ function setup({
         return commitRangeEdit ? commitRangeEdit(...args) : true;
       },
     },
-    onSelection: (value) => calls.selections.push(value),
+    onSelection: (value) => {
+      calls.selections.push(value);
+      onSelection?.(value);
+    },
+    onDraft,
+    now,
     focusOutsideGrid: (direction) => {
       calls.exits.push(direction);
       if (focusOutsideGrid) return focusOutsideGrid(direction);
