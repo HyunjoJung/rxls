@@ -10,6 +10,8 @@ XLS, XLSX, XLSB, ODS를 하나의 타입 모델로 읽습니다. XLSX를 새로 
 
 [![Crates.io](https://img.shields.io/crates/v/rxls.svg)](https://crates.io/crates/rxls)
 [![Docs.rs](https://docs.rs/rxls/badge.svg)](https://docs.rs/rxls)
+[![PyPI](https://img.shields.io/pypi/v/rxls-py.svg)](https://pypi.org/project/rxls-py/)
+[![npm](https://img.shields.io/npm/v/@rxls/node.svg)](https://www.npmjs.com/package/@rxls/node)
 [![Live viewer](https://img.shields.io/badge/live-viewer-176b3a.svg)](https://hyunjojung.github.io/rxls/)
 [![CI](https://github.com/HyunjoJung/rxls/actions/workflows/ci.yml/badge.svg)](https://github.com/HyunjoJung/rxls/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
@@ -71,7 +73,7 @@ Cargo 기능, CLI, 내보내기, WASM, 로컬 MCP의 정확한 범위는
 
 ## 빠른 시작
 
-[첫 파일 작업 안내(English)](docs/first-success.md)에서 Rust, CLI, 브라우저, MCP별 시작 경로를 확인할 수 있습니다.
+[첫 파일 작업 안내(English)](docs/first-success.md)에서 Rust, CLI, Python, Node.js, 브라우저, MCP별 시작 경로를 확인할 수 있습니다.
 
 ### XLS, XLSX, XLSB, ODS 읽기
 
@@ -152,6 +154,95 @@ std::fs::write("book-edited.xlsx", spreadsheet.save()?)?;
 XLSM도 입력과 출력 확장자를 XLSM으로 유지하면 같은 흐름으로 VBA 프로젝트를
 보존합니다. 불완전하거나 패키지 메타데이터가 손실된 OOXML 파일은 읽을 수
 있더라도 보존 계약을 지킬 수 없는 편집은 거절합니다.
+
+### Python (`rxls-py`)
+
+[PyPI](https://pypi.org/project/rxls-py/)에 배포된 `cp39-abi3` 휠은 Rust
+툴체인, JVM, Office 설치 없이 바로 설치됩니다(Python 3.9+, `manylinux_2_28`
+x86_64/aarch64, macOS arm64/x86_64, Windows x64). 배포 패키지 이름은 `rxls-py`,
+import 이름은 `rxls`입니다.
+
+```sh
+pip install rxls-py
+```
+
+```python
+import rxls
+
+# 서식이 있는 .xlsx 통합문서 만들기
+wb = rxls.create_workbook()
+header = rxls.Format(bold=True, color="#FFFFFF", fill="#1F4E78", align="center")
+sheet = wb.add_sheet("Summary")
+sheet.write(0, 0, "Item", format=header)
+sheet.write(0, 1, "Amount", format=header)
+sheet.write(1, 0, "Hardware")
+sheet.write(1, 1, 1250.5, format=rxls.Format(num_fmt="#,##0.00"))
+wb.save_xlsx("report.xlsx")
+
+# 읽기(.xls, .xlsx, .xlsm, .xlsb, .ods) 및 CSV / Markdown 내보내기
+opened = rxls.open_path("report.xlsx")
+print(opened.format, opened.sheet_names())
+print(opened.to_csv(0))
+print(opened.to_markdown(0))
+
+# 원자적 롤백을 지원하는 원본 보존 .xlsx / .xlsm 편집
+sp = rxls.open_editable_path("report.xlsx")
+with sp.transaction():
+    sp.set_cell("Summary", 1, 1, 1500.0)
+sp.save_to("report-edited.xlsx")
+```
+
+`OpenOptions` 리소스 한도, 지연 `WorkbookReader` 스트리밍, `RxlsError` 코드,
+소스 휠 빌드는 [Python 바인딩 가이드(English)](bindings/python/README.md)를
+참고하세요.
+
+### Node.js (`@rxls/node`)와 브라우저 (`rxls-wasm`)
+
+Node.js 20+(CommonJS, ESM, TypeScript)에서는
+[npm](https://www.npmjs.com/package/@rxls/node)에 배포된 네이티브 애드온을
+설치할 수 있습니다. Linux(`linux-x64-gnu`, `linux-arm64-gnu`),
+macOS(`darwin-x64`, `darwin-arm64`), Windows(`win32-x64-msvc`)용 미리 빌드된
+`@rxls/node-*` 플랫폼 패키지가 함께 제공됩니다.
+
+```sh
+npm install @rxls/node
+```
+
+```js
+import { createWorkbook, Format, openEditablePath, openPath } from "@rxls/node";
+
+// 서식이 있는 .xlsx 통합문서 만들기
+const wb = createWorkbook();
+const header = new Format({ bold: true, color: "#FFFFFF", fill: "#1F4E78", align: "center" });
+const sheet = wb.addSheet("Summary");
+sheet.write(0, 0, "Item", header);
+sheet.write(0, 1, "Amount", header);
+sheet.write(1, 0, "Hardware");
+sheet.write(1, 1, 1250.5, new Format({ numFmt: "#,##0.00" }));
+await wb.saveXlsx("report.xlsx");
+
+// 읽기(.xls, .xlsx, .xlsm, .xlsb, .ods) 및 CSV / Markdown 내보내기
+const opened = await openPath("report.xlsx");
+console.log(opened.format, opened.sheetNames());
+console.log(await opened.toCsv({ sheet: 0 }));
+console.log(await opened.toMarkdown({ sheet: 0 }));
+
+// 원자적 롤백을 지원하는 원본 보존 .xlsx / .xlsm 편집
+const sp = await openEditablePath("report.xlsx");
+await sp.transaction((tx) => {
+  tx.setCell("Summary", 1, 1, 1500.0);
+});
+await sp.saveTo("report-edited.xlsx");
+```
+
+무거운 작업은 libuv 스레드풀에서 비동기로 실행되며, 입력 크기가 제한된 `*Sync`
+메서드도 함께 제공합니다. `OpenOptions`, `WorkbookReader` 스트리밍,
+`RxlsError`, 소스 빌드는
+[Node.js 바인딩 가이드(English)](bindings/node/README.md)를 참고하세요.
+
+브라우저 및 WebAssembly 환경에서는 별도로 배포되는 읽기 전용 WASM 패키지
+[`rxls-wasm`](https://www.npmjs.com/package/rxls-wasm)
+([WASM 패키지 가이드(English)](bindings/wasm/npm/README.md))를 사용하세요.
 
 ## 원본 보존 편집
 
@@ -249,6 +340,9 @@ XLSX/XLSM 복사본은 호스트 애플리케이션에서 저장합니다.
 | [Validation and reproducibility](docs/validation.md) | 공개 코퍼스, oracle, 릴리스 증거, 재현 명령 |
 | [Format internals](docs/format-internals.md) | BIFF, 코드페이지, OOXML/ODS 파싱, 입력 한도와 실패 동작 |
 | [Formula support](docs/formulas.md) | 캐시된 수식, 결정론적 평가, 타입 fallback 사유 |
+| [Python 바인딩](bindings/python/README.md) | 배포된 `rxls-py`(`import rxls`) 휠, 읽기·내보내기·저작·원본 보존 편집 |
+| [Node.js 네이티브 바인딩](bindings/node/README.md) | 배포된 `@rxls/node` 네이티브 애드온, 비동기·동기 API, 플랫폼별 패키지, 편집 |
+| [WASM 바인딩](bindings/wasm/npm/README.md) | 배포된 `rxls-wasm` 브라우저·WebAssembly 읽기 전용 패키지 |
 
 위 상세 문서는 영문 단일 원본입니다. Rust API 문서는
 [docs.rs](https://docs.rs/rxls), 릴리스별 변경 내용은
@@ -280,12 +374,15 @@ XLSX/XLSM 복사본은 호스트 애플리케이션에서 저장합니다.
 - **내보내기와 진단:** CSV, HTML, Markdown 출력과 함께 시트·셀·수식 수,
   문서 속성, 기능 목록, parse provenance를 담은 `WorkbookReport` JSON을
   제공합니다.
-- **이식 가능한 인터페이스:** 네이티브 CLI, 분리된 Node/브라우저 WASM
-  어댑터, Python 바인딩(`rxls-py` / `import rxls`), Node.js 네이티브
-  바인딩(`@rxls/node` / `napi-rs`), 로컬 stdio MCP 서버, 읽기 전용 VS Code 미리보기가
-  같은 코어 모델을 사용합니다. MCP 세션은 허용 경로 안에서만 동작하고 구조화
-  결과를 반환하며 XLSX/XLSM 패키지를 보존합니다. 워크북 바이트는 프로토콜
-  메시지나 네트워크로 나가지 않습니다.
+- **이식 가능한 인터페이스:** 네이티브 CLI, PyPI에 배포된 Python
+  바인딩([`rxls-py`](https://pypi.org/project/rxls-py/) / `import rxls`), npm에
+  배포된 Node.js 네이티브 바인딩([`@rxls/node`](https://www.npmjs.com/package/@rxls/node)
+  / `napi-rs`), npm에 배포된 브라우저·WASM 어댑터
+  ([`rxls-wasm`](https://www.npmjs.com/package/rxls-wasm)), 소스에서 빌드하는
+  로컬 stdio MCP 서버, 읽기 전용 VS Code 미리보기가 같은 코어 모델을 사용합니다.
+  MCP 세션은 허용 경로 안에서만 동작하고 구조화 결과를 반환하며 XLSX/XLSM
+  패키지를 보존합니다. 워크북 바이트는 프로토콜 메시지나 네트워크로 나가지
+  않습니다.
 
 ```sh
 cargo install rxls --version =0.3.1 --locked
@@ -294,21 +391,26 @@ rxls diagnose book.xlsx
 rxls csv book.xlsx --sheet 0 --max-output-bytes 1048576
 ```
 
-소스 워크스페이스에는 별도 버전으로 관리하는 Python 바인딩(`bindings/python`,
-PyPI 패키지 `rxls-py`, `import rxls`), Node.js 네이티브 바인딩(`bindings/node`,
-npm 패키지 `@rxls/node` 및 플랫폼별 `@rxls/node-*`), 그리고 아직 별도 배포하지 않은
-로컬 MCP 서버도 있습니다.
+별도 버전으로 배포되는 언어 바인딩은 PyPI와 npm에서 바로 설치할 수 있습니다.
 
 ```sh
-maturin build --manifest-path bindings/python/Cargo.toml --release --locked
-cargo build --release --manifest-path bindings/node/Cargo.toml --locked
+pip install rxls-py
+npm install @rxls/node
+npm install rxls-wasm
+```
+
+로컬 stdio MCP 서버(`bindings/mcp`)는 아직 별도 배포하지 않았으며 소스
+체크아웃에서 직접 빌드해 사용합니다.
+
+```sh
 cargo build --release --manifest-path bindings/mcp/Cargo.toml --locked
 bindings/mcp/target/release/rxls-mcp --root /path/to/spreadsheets
 ```
 
-휠·네이티브 애드온 빌드·읽기·저작·원본 보존 편집 예제는
-[Python 바인딩 가이드(English)](bindings/python/README.md)와
-[Node.js 바인딩 가이드(English)](bindings/node/README.md)에, 9개 도구와
+패키지 API, 리소스 한도, 소스 빌드, 오류 계약은
+[Python 바인딩 가이드(English)](bindings/python/README.md),
+[Node.js 바인딩 가이드(English)](bindings/node/README.md),
+[WASM 패키지 가이드(English)](bindings/wasm/npm/README.md)에, 9개 도구와
 파일시스템 경계는 [MCP 서버 가이드(English)](bindings/mcp/README.md)에
 정리되어 있습니다.
 

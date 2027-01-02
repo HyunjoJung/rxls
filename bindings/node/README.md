@@ -27,7 +27,8 @@ structured `RxlsError` without panicking.
 
 ## Installation
 
-Once published to npm:
+Install from [npm](https://www.npmjs.com/package/@rxls/node) (Node.js 20+;
+installs the matching `@rxls/node-*` prebuilt platform binary automatically):
 
 ```console
 npm install @rxls/node

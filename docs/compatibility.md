@@ -11,7 +11,9 @@ have different format requirements.
 Core 0.3.1 requires Rust 1.88. For a Rust 1.85 project, pin
 [`rxls = "=0.1.4"`](https://crates.io/crates/rxls/0.1.4). Use
 `cargo install rxls --version =0.1.4 --locked` for that CLI.
-Adapter versions below refer to the 2026-10-13 registry snapshot.
+WASM and render-worker versions below refer to the 2026-10-13 registry
+snapshot; native Python and Node.js bindings are versioned and published
+independently.
 
 | Surface | Version | Installation boundary |
 |---|---|---|
@@ -19,8 +21,8 @@ Adapter versions below refer to the 2026-10-13 registry snapshot.
 | General WASM adapter | [0.1.4](https://www.npmjs.com/package/rxls-wasm/v/0.1.4) | `npm install rxls-wasm@0.1.4`; read-only synchronous Node/browser API |
 | Render worker | [0.3.0](https://www.npmjs.com/package/@rxls/render-worker/v/0.3.0) | `npm install @rxls/render-worker@0.3.0`; protocol `rxls.render-worker.v2` |
 | Local MCP server | Unpublished | Build `bindings/mcp` from a reviewed source revision; see the [walkthrough](../bindings/mcp/README.md#open-read-edit-and-save-a-copy) |
-| Python bindings (`rxls-py`) | Unpublished (0.1.0 source) | Separate PyPI package boundary (`import rxls`, Python 3.9+ `abi3-py39`); build from `bindings/python` via `maturin` until published via `python-v*` |
-| Node.js native bindings (`@rxls/node`) | Unpublished (0.1.0 source) | Separate npm package boundary (`npm install @rxls/node`, Node.js 20+, CJS/ESM/TypeScript, prebuilt `@rxls/node-*` platform packages); build from `bindings/node` until published via `node-v*` |
+| Python bindings (`rxls-py`) | [0.1.0](https://pypi.org/project/rxls-py/0.1.0/) | `pip install rxls-py` (`import rxls`, Python 3.9+ `cp39-abi3` wheels); separate PyPI package boundary |
+| Node.js native bindings (`@rxls/node`) | [0.1.0](https://www.npmjs.com/package/@rxls/node/v/0.1.0) | `npm install @rxls/node` (Node.js 20+, CJS/ESM/TypeScript, prebuilt `@rxls/node-*` platform packages); separate npm package boundary |
 | VS Code preview | [0.1.0](https://github.com/HyunjoJung/rxls/releases/tag/vscode-v0.1.0) | Marketplace, Open VSX, or the checksum-verified release VSIX |
 
 The general WASM API and rendering worker are separate packages. Their
