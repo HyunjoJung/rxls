@@ -212,3 +212,51 @@ async fn spawned_binary_serves_a_bounded_stdio_journey() {
         .expect("wait for rxls-mcp process");
     assert!(status.success(), "rxls-mcp exited with {status}");
 }
+
+#[tokio::test]
+async fn spawned_binary_accepts_root_equals_flag() {
+    let root = TempDir::new().expect("create allowed root");
+    let source = root.path().join("equals-flag.xlsx");
+    write_sample_xlsx(&source);
+
+    let mut root_arg = std::ffi::OsString::from("--root=");
+    root_arg.push(root.path());
+    let mut child = Command::new(env!("CARGO_BIN_EXE_rxls-mcp"))
+        .arg(root_arg)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::inherit())
+        .kill_on_drop(true)
+        .spawn()
+        .expect("spawn rxls-mcp binary with --root=<DIR>");
+    let stdout = child.stdout.take().expect("capture rxls-mcp stdout");
+    let stdin = child.stdin.take().expect("capture rxls-mcp stdin");
+    let transport = AsyncRwTransport::<RoleClient, _, _>::new_client(stdout, stdin);
+    let client = timeout(STEP_TIMEOUT, ().serve(transport))
+        .await
+        .expect("MCP initialize timed out")
+        .expect("initialize spawned MCP server");
+
+    let arguments = json!({ "path": source.to_string_lossy() })
+        .as_object()
+        .expect("open arguments object")
+        .clone();
+    let opened = timeout(
+        STEP_TIMEOUT,
+        client.call_tool(CallToolRequestParams::new("workbook_open").with_arguments(arguments)),
+    )
+    .await
+    .expect("workbook_open timed out")
+    .expect("open workbook through spawned MCP server");
+    assert_ne!(opened.is_error, Some(true));
+
+    timeout(STEP_TIMEOUT, client.cancel())
+        .await
+        .expect("MCP client shutdown timed out")
+        .expect("shut down spawned MCP client");
+    let status = timeout(STEP_TIMEOUT, child.wait())
+        .await
+        .expect("rxls-mcp process exit timed out")
+        .expect("wait for rxls-mcp process");
+    assert!(status.success(), "rxls-mcp exited with {status}");
+}

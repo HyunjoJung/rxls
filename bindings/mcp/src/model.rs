@@ -23,6 +23,9 @@ pub(crate) struct ReadRangeParams {
     pub(crate) sheet: String,
     /// Inclusive A1 range, for example `A1:D20`.
     pub(crate) range: String,
+    /// Omit cells that have neither a typed value nor a formatted display string. Default: false.
+    #[serde(default)]
+    pub(crate) skip_empty: Option<bool>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -99,12 +102,17 @@ pub(crate) enum CellEdit {
         /// Cached value returned before recalculation.
         cached: InputValue,
     },
+    /// Clear a cell's value or formula while retaining its existing style.
+    Clear {
+        /// A1 cell address.
+        cell: String,
+    },
 }
 
 impl CellEdit {
     pub(crate) fn address(&self) -> &str {
         match self {
-            Self::Set { cell, .. } | Self::Formula { cell, .. } => cell,
+            Self::Set { cell, .. } | Self::Formula { cell, .. } | Self::Clear { cell } => cell,
         }
     }
 }
