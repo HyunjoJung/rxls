@@ -1293,7 +1293,7 @@ impl PySheet {
 
     /// Set column width in character units.
     fn set_column_width(&self, py: Python<'_>, col: u16, width: f64) -> PyResult<()> {
-        let width_f32 = width as f32;
+        let width_f32 = if width == 0.0 { 0.0 } else { width as f32 };
         if !width.is_finite() || width < 0.0 || !width_f32.is_finite() {
             return Err(ErrorDetails::invalid_argument(
                 "column width must be finite within f32 range and >= 0",
@@ -1317,7 +1317,7 @@ impl PySheet {
 
     /// Set row height in points.
     fn set_row_height(&self, py: Python<'_>, row: u32, points: f64) -> PyResult<()> {
-        let points_f32 = points as f32;
+        let points_f32 = if points == 0.0 { 0.0 } else { points as f32 };
         if !points.is_finite() || points < 0.0 || !points_f32.is_finite() {
             return Err(ErrorDetails::invalid_argument(
                 "row height must be finite within f32 range and >= 0",
