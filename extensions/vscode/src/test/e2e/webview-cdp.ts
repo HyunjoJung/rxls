@@ -1,4 +1,7 @@
 import assert from "node:assert/strict";
+import { createHash, randomBytes } from "node:crypto";
+import * as http from "node:http";
+import type { Duplex } from "node:stream";
 
 interface CdpMessage {
   id?: number;
@@ -16,8 +19,12 @@ interface CdpTargetInfo {
   title?: string;
 }
 
+const WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
+
 class CdpConnection {
-  private readonly socket: WebSocket;
+  private readonly socket: Duplex;
+  private buffer: Buffer = Buffer.alloc(0);
+  private fragments: Buffer[] = [];
   private nextId = 1;
   private readonly pending = new Map<
     number,
@@ -25,57 +32,57 @@ class CdpConnection {
   >();
   private readonly eventListeners = new Set<(message: CdpMessage) => void>();
 
-  private constructor(socket: WebSocket) {
+  private constructor(socket: Duplex, head: Buffer) {
     this.socket = socket;
-    socket.addEventListener("message", (event) => {
-      const raw = typeof event.data === "string" ? event.data : String(event.data);
-      const parsed = JSON.parse(raw) as CdpMessage;
-      if (typeof parsed.id === "number") {
-        const entry = this.pending.get(parsed.id);
-        if (entry) {
-          this.pending.delete(parsed.id);
-          if (parsed.error) {
-            entry.reject(new Error(parsed.error.message ?? "CDP command failed"));
-          } else {
-            entry.resolve(parsed.result ?? {});
-          }
-        }
-        return;
-      }
-      for (const listener of this.eventListeners) {
-        listener(parsed);
-      }
-    });
-    socket.addEventListener("close", () => {
-      for (const entry of this.pending.values()) {
-        entry.reject(new Error("CDP connection closed"));
-      }
-      this.pending.clear();
-    });
+    socket.on("data", (chunk: Buffer) => this.onData(chunk));
+    socket.on("close", () => this.failAll(new Error("CDP connection closed")));
+    socket.on("error", (error: Error) => this.failAll(error));
+    if (head.length > 0) {
+      this.onData(head);
+    }
   }
 
-  public static async connect(url: string): Promise<CdpConnection> {
-    const socket = new WebSocket(url);
-    await new Promise<void>((resolve, reject) => {
-      const timer = setTimeout(() => reject(new Error("Timed out connecting to CDP")), 10_000);
-      socket.addEventListener(
-        "open",
-        () => {
-          clearTimeout(timer);
-          resolve();
-        },
-        { once: true }
-      );
-      socket.addEventListener(
-        "error",
-        () => {
-          clearTimeout(timer);
-          reject(new Error("Failed to connect to CDP WebSocket"));
-        },
-        { once: true }
-      );
+  public static async connect(rawUrl: string): Promise<CdpConnection> {
+    const parsed = new URL(rawUrl);
+    const key = randomBytes(16).toString("base64");
+    const expectedAccept = createHash("sha1").update(key + WS_GUID).digest("base64");
+    return new Promise<CdpConnection>((resolve, reject) => {
+      const request = http.request({
+        host: parsed.hostname,
+        port: Number(parsed.port || 80),
+        path: `${parsed.pathname}${parsed.search}`,
+        method: "GET",
+        headers: {
+          Connection: "Upgrade",
+          Upgrade: "websocket",
+          "Sec-WebSocket-Version": "13",
+          "Sec-WebSocket-Key": key
+        }
+      });
+      const timer = setTimeout(() => {
+        request.destroy();
+        reject(new Error("Timed out connecting to CDP"));
+      }, 10_000);
+      request.once("upgrade", (response, socket, head) => {
+        clearTimeout(timer);
+        if (response.statusCode !== 101 || response.headers["sec-websocket-accept"] !== expectedAccept) {
+          socket.destroy();
+          reject(new Error("CDP WebSocket handshake failed"));
+          return;
+        }
+        resolve(new CdpConnection(socket, head));
+      });
+      request.once("response", (response) => {
+        clearTimeout(timer);
+        response.resume();
+        reject(new Error(`CDP WebSocket upgrade rejected with HTTP ${response.statusCode ?? 0}`));
+      });
+      request.once("error", (error) => {
+        clearTimeout(timer);
+        reject(error);
+      });
+      request.end();
     });
-    return new CdpConnection(socket);
   }
 
   public onEvent(listener: (message: CdpMessage) => void): () => void {
@@ -108,12 +115,120 @@ class CdpConnection {
           reject(error);
         }
       });
-      this.socket.send(JSON.stringify(payload));
+      this.writeFrame(0x1, Buffer.from(JSON.stringify(payload), "utf8"));
     });
   }
 
   public close(): void {
-    this.socket.close();
+    if (!this.socket.destroyed) {
+      this.writeFrame(0x8, Buffer.alloc(0));
+      this.socket.end();
+    }
+  }
+
+  private failAll(error: Error): void {
+    for (const entry of this.pending.values()) {
+      entry.reject(error);
+    }
+    this.pending.clear();
+  }
+
+  private writeFrame(opcode: number, payload: Buffer): void {
+    const mask = randomBytes(4);
+    const length = payload.length;
+    let header: Buffer;
+    if (length < 126) {
+      header = Buffer.alloc(2);
+      header[0] = 0x80 | opcode;
+      header[1] = 0x80 | length;
+    } else if (length < 65_536) {
+      header = Buffer.alloc(4);
+      header[0] = 0x80 | opcode;
+      header[1] = 0x80 | 126;
+      header.writeUInt16BE(length, 2);
+    } else {
+      header = Buffer.alloc(10);
+      header[0] = 0x80 | opcode;
+      header[1] = 0x80 | 127;
+      header.writeBigUInt64BE(BigInt(length), 2);
+    }
+    const masked = Buffer.allocUnsafe(length);
+    for (let i = 0; i < length; i++) {
+      masked[i] = payload[i]! ^ mask[i & 3]!;
+    }
+    this.socket.write(Buffer.concat([header, mask, masked]));
+  }
+
+  private onData(chunk: Buffer): void {
+    this.buffer = this.buffer.length === 0 ? chunk : Buffer.concat([this.buffer, chunk]);
+    while (this.buffer.length >= 2) {
+      const b0 = this.buffer[0]!;
+      const b1 = this.buffer[1]!;
+      const fin = (b0 & 0x80) !== 0;
+      const opcode = b0 & 0x0f;
+      const masked = (b1 & 0x80) !== 0;
+      let length = b1 & 0x7f;
+      let offset = 2;
+      if (length === 126) {
+        if (this.buffer.length < offset + 2) return;
+        length = this.buffer.readUInt16BE(offset);
+        offset += 2;
+      } else if (length === 127) {
+        if (this.buffer.length < offset + 8) return;
+        length = Number(this.buffer.readBigUInt64BE(offset));
+        offset += 8;
+      }
+      const maskOffset = offset;
+      if (masked) {
+        offset += 4;
+      }
+      if (this.buffer.length < offset + length) return;
+      let payload = this.buffer.subarray(offset, offset + length);
+      if (masked) {
+        const unmasked = Buffer.allocUnsafe(length);
+        for (let i = 0; i < length; i++) {
+          unmasked[i] = payload[i]! ^ this.buffer[maskOffset + (i & 3)]!;
+        }
+        payload = unmasked;
+      }
+      this.buffer = this.buffer.subarray(offset + length);
+      if (opcode === 0x8) {
+        this.socket.end();
+        return;
+      }
+      if (opcode === 0x9) {
+        this.writeFrame(0xA, payload);
+        continue;
+      }
+      if (opcode === 0xA) {
+        continue;
+      }
+      this.fragments.push(Buffer.from(payload));
+      if (fin) {
+        const raw = Buffer.concat(this.fragments).toString("utf8");
+        this.fragments = [];
+        this.handleText(raw);
+      }
+    }
+  }
+
+  private handleText(raw: string): void {
+    const parsed = JSON.parse(raw) as CdpMessage;
+    if (typeof parsed.id === "number") {
+      const entry = this.pending.get(parsed.id);
+      if (entry) {
+        this.pending.delete(parsed.id);
+        if (parsed.error) {
+          entry.reject(new Error(parsed.error.message ?? "CDP command failed"));
+        } else {
+          entry.resolve(parsed.result ?? {});
+        }
+      }
+      return;
+    }
+    for (const listener of this.eventListeners) {
+      listener(parsed);
+    }
   }
 }
 
