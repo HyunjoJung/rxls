@@ -406,7 +406,8 @@ pub(crate) fn open_with_options(bytes: &[u8], options: &crate::OpenOptions) -> R
     let mut sheet_formula_indices: Vec<HashMap<(u32, u16), usize>> = Vec::new();
     let mut sheet_style_remaps: Vec<Vec<Option<Option<u32>>>> = Vec::new();
     let mut sheet_row_style_remaps: Vec<Vec<Option<u32>>> = Vec::new();
-    let mut sheet_blank_style_remaps: Vec<Vec<Option<u32>>> = Vec::new();
+    let mut sheet_blank_style_remaps: Vec<Vec<Option<(u32, usize)>>> = Vec::new();
+    let mut string_utf16_scratch: Vec<u16> = Vec::new();
     let mut pending_note_obj: Option<(usize, u16)> = None;
     let mut pending_sst: Option<Vec<&[u8]>> = None;
     let mut active_sheet = None;
@@ -1010,6 +1011,7 @@ pub(crate) fn open_with_options(bytes: &[u8], options: &crate::OpenOptions) -> R
                             &mut formats,
                             &xls_styles,
                             &mut wb_budget.style_remaining,
+                            &mut string_utf16_scratch,
                         );
                     }
                 }

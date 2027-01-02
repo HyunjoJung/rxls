@@ -347,7 +347,7 @@ impl Formats {
                 compiled.kind.is_datetime(),
                 crate::model::CellText::Explicit(text),
             )
-        } else if matches!(ifmt, 0 | 49) {
+        } else if is_plain_general_builtin(ifmt) {
             (false, crate::model::CellText::LazyNumber)
         } else {
             let kind = classify_builtin(ifmt);
@@ -376,7 +376,7 @@ impl Formats {
                 compiled.kind.is_datetime(),
                 crate::model::CellText::Explicit(text),
             )
-        } else if matches!(ifmt, 0 | 49) {
+        } else if is_plain_general_builtin(ifmt) {
             (false, crate::model::CellText::LazyNumber)
         } else {
             let kind = classify_builtin(ifmt);
@@ -431,6 +431,14 @@ impl Formats {
             None => value.to_string(),
         }
     }
+}
+
+/// Whether a built-in format index (without a custom override) renders
+/// identically to unformatted General (`crate::format_number`).
+#[inline]
+pub(crate) fn is_plain_general_builtin(ifmt: u16) -> bool {
+    matches!(ifmt, 0 | 49)
+        || (built_in_format_code(ifmt).is_none() && classify_builtin(ifmt) == Kind::Plain)
 }
 
 pub(crate) fn built_in_format_code(ifmt: u16) -> Option<&'static str> {

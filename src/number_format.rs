@@ -65,8 +65,8 @@ struct FixedPlan {
     percent_scale: f64,
     scaling_divisor: f64,
     decimal: Option<usize>,
-    prefix_end: usize,
-    suffix_start: usize,
+    prefix: String,
+    suffix: String,
     integer_end: usize,
     integer_pattern: Vec<char>,
     integer_required: usize,
@@ -448,14 +448,19 @@ fn build_fixed_plan(atoms: &[Atom]) -> Option<FixedPlan> {
     });
     let fraction_has_zero = fraction_pattern.contains(&'0');
 
+    let mut prefix = String::new();
+    render_atoms_literal(&mut prefix, &atoms[..prefix_end], &[]);
+    let mut suffix = String::new();
+    render_atoms_literal(&mut suffix, &atoms[suffix_start..], &[]);
+
     Some(FixedPlan {
         first,
         last,
         percent_scale,
         scaling_divisor,
         decimal,
-        prefix_end,
-        suffix_start,
+        prefix,
+        suffix,
         integer_end,
         integer_pattern,
         integer_required,
@@ -669,6 +674,50 @@ impl std::fmt::Write for StackDecimalBuf {
     }
 }
 
+/// Fast stack-buffered decimal rendering for ordinary non-negative fixed-point
+/// values (`precision <= 6`, `scaled * 10^precision < 10^13`), matching
+/// `write!("{:.precision$}", round_to_precision(scaled, precision))` bit-for-bit
+/// without invoking `core::fmt::float`.
+#[inline]
+fn format_fixed_fast(buf: &mut [u8; 64], scaled: f64, precision: usize) -> Option<&str> {
+    const POW10: [u64; 7] = [1, 10, 100, 1_000, 10_000, 100_000, 1_000_000];
+    if precision >= POW10.len() || !scaled.is_finite() || scaled < 0.0 || scaled.is_sign_negative()
+    {
+        return None;
+    }
+    let pow10 = POW10[precision];
+    let scaled_up = scaled * (pow10 as f64);
+    if !scaled_up.is_finite() || scaled_up >= 10_000_000_000_000.0 {
+        return None;
+    }
+    let n = scaled_up.round() as u64;
+    let mut int_part = n / pow10;
+    let mut tmp = [0u8; 20];
+    let mut int_pos = tmp.len();
+    loop {
+        int_pos -= 1;
+        tmp[int_pos] = b'0' + (int_part % 10) as u8;
+        int_part /= 10;
+        if int_part == 0 {
+            break;
+        }
+    }
+    let int_len = tmp.len() - int_pos;
+    buf[..int_len].copy_from_slice(&tmp[int_pos..]);
+    let mut len = int_len;
+    if precision > 0 {
+        buf[len] = b'.';
+        len += 1;
+        let mut frac = n % pow10;
+        for offset in (0..precision).rev() {
+            buf[len + offset] = b'0' + (frac % 10) as u8;
+            frac /= 10;
+        }
+        len += precision;
+    }
+    std::str::from_utf8(&buf[..len]).ok()
+}
+
 fn render_fixed(
     atoms: &[Atom],
     plan: Option<&FixedPlan>,
@@ -684,25 +733,29 @@ fn render_fixed(
 
     let scaled = value * plan.percent_scale / plan.scaling_divisor;
     let precision = plan.fraction_pattern.len();
-    let rounded = round_to_precision(scaled, precision);
     let mut stack = StackDecimalBuf {
         buf: [0; 64],
         len: 0,
     };
     let heap_rendered: String;
-    let rendered: &str = if write!(&mut stack, "{rounded:.precision$}").is_ok() {
-        std::str::from_utf8(&stack.buf[..stack.len]).unwrap_or_default()
+    let rendered: &str = if let Some(fast) = format_fixed_fast(&mut stack.buf, scaled, precision) {
+        fast
     } else {
-        heap_rendered = format!("{rounded:.precision$}");
-        &heap_rendered
+        let rounded = round_to_precision(scaled, precision);
+        if write!(&mut stack, "{rounded:.precision$}").is_ok() {
+            std::str::from_utf8(&stack.buf[..stack.len]).unwrap_or_default()
+        } else {
+            heap_rendered = format!("{rounded:.precision$}");
+            &heap_rendered
+        }
     };
     let (integer_digits, fraction_digits) = rendered.split_once('.').unwrap_or((rendered, ""));
 
-    let mut out = String::with_capacity(rendered.len() + 16);
+    let mut out = String::with_capacity(rendered.len() + plan.prefix.len() + plan.suffix.len() + 8);
     if automatic_minus {
         out.push('-');
     }
-    render_atoms_literal(&mut out, &atoms[..plan.prefix_end], &[]);
+    out.push_str(&plan.prefix);
     if plan.integer_has_embedded_literal {
         let integer_atoms = if plan.first < plan.integer_end {
             &atoms[plan.first..plan.integer_end]
@@ -754,17 +807,21 @@ fn render_fixed(
             }
             if non_empty {
                 let frac_bytes = fraction_digits.as_bytes();
-                for (index, &placeholder) in plan.fraction_pattern.iter().enumerate() {
-                    if index < visible_end {
-                        out.push(frac_bytes.get(index).copied().unwrap_or(b'0') as char);
-                    } else if placeholder == '?' {
-                        out.push(' ');
+                if !has_q && visible_end <= frac_bytes.len() {
+                    out.push_str(&fraction_digits[..visible_end]);
+                } else {
+                    for (index, &placeholder) in plan.fraction_pattern.iter().enumerate() {
+                        if index < visible_end {
+                            out.push(frac_bytes.get(index).copied().unwrap_or(b'0') as char);
+                        } else if placeholder == '?' {
+                            out.push(' ');
+                        }
                     }
                 }
             }
         }
     }
-    render_atoms_literal(&mut out, &atoms[plan.suffix_start..], &[]);
+    out.push_str(&plan.suffix);
     Some(out)
 }
 
@@ -789,15 +846,42 @@ fn push_integer_fast(
     } else {
         0
     };
-    for _ in 0..leading_spaces {
-        out.push(' ');
-    }
     if !grouping || total_digits <= 3 {
+        for _ in 0..leading_spaces {
+            out.push(' ');
+        }
         for _ in 0..leading_zeros {
             out.push('0');
         }
         out.push_str(digits);
         return;
+    }
+    let commas = (total_digits - 1) / 3;
+    let total_bytes = leading_spaces + total_digits + commas;
+    let first = total_digits % 3;
+    let mut group_rem = if first == 0 { 3 } else { first };
+    let mut remaining = total_digits;
+    if total_bytes <= 64 && digits.is_ascii() {
+        let mut buf = [b' '; 64];
+        let mut pos = leading_spaces;
+        for byte in std::iter::repeat_n(b'0', leading_zeros).chain(digits.bytes()) {
+            buf[pos] = byte;
+            pos += 1;
+            remaining -= 1;
+            group_rem -= 1;
+            if group_rem == 0 && remaining > 0 {
+                buf[pos] = b',';
+                pos += 1;
+                group_rem = 3;
+            }
+        }
+        if let Ok(s) = std::str::from_utf8(&buf[..pos]) {
+            out.push_str(s);
+            return;
+        }
+    }
+    for _ in 0..leading_spaces {
+        out.push(' ');
     }
     let first = total_digits % 3;
     let mut group_rem = if first == 0 { 3 } else { first };
@@ -1512,7 +1596,7 @@ fn format_month(out: &mut String, month: u32, width: usize, locale: Locale) {
     }
 }
 
-fn month_name(month: u32, long: bool, locale: Locale) -> String {
+fn month_name(month: u32, long: bool, locale: Locale) -> std::borrow::Cow<'static, str> {
     const SHORT: [&str; 12] = [
         "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
     ];
@@ -1532,9 +1616,11 @@ fn month_name(month: u32, long: bool, locale: Locale) -> String {
     ];
     let index = month.saturating_sub(1).min(11) as usize;
     match locale {
-        Locale::Korean | Locale::Japanese | Locale::Chinese => format!("{month}월"),
-        Locale::English if long => LONG[index].to_string(),
-        Locale::English => SHORT[index].to_string(),
+        Locale::Korean | Locale::Japanese | Locale::Chinese => {
+            std::borrow::Cow::Owned(format!("{month}월"))
+        }
+        Locale::English if long => std::borrow::Cow::Borrowed(LONG[index]),
+        Locale::English => std::borrow::Cow::Borrowed(SHORT[index]),
     }
 }
 
@@ -1783,5 +1869,34 @@ mod tests {
         let fmt = format!("h:mm {}", "AM/PM ".repeat(120));
         let rendered = render_number(45366.5, &fmt, false).expect("valid datetime format");
         assert!(rendered.starts_with("12:00 PM PM"));
+    }
+
+    #[test]
+    fn format_fixed_fast_matches_std_fmt_across_precisions_and_boundaries() {
+        for precision in 0..=6usize {
+            for scaled in [
+                0.0_f64,
+                0.004,
+                0.005,
+                0.995,
+                0.9999994,
+                1.005,
+                12.345678,
+                999.995,
+                1_234_567.89,
+                9_999_999_999.99,
+                99_999_999_999.9,
+            ] {
+                let mut buf = [0u8; 64];
+                if let Some(fast) = format_fixed_fast(&mut buf, scaled, precision) {
+                    let rounded = round_to_precision(scaled, precision);
+                    assert_eq!(fast, format!("{rounded:.precision$}"));
+                }
+            }
+        }
+        let mut buf = [0u8; 64];
+        assert!(format_fixed_fast(&mut buf, -0.0, 2).is_none());
+        assert_eq!(number(1_234_567.89, "#,##0.00"), "1,234,567.89");
+        assert_eq!(number(-0.0, "#,##0.00"), "-0.00");
     }
 }

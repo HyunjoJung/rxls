@@ -26,43 +26,105 @@ use crate::{Cell, Error, OpenOptions, Result, SheetMetadata, SheetType};
 #[derive(Debug, Default)]
 pub(crate) struct StreamNumberFormats {
     pub(crate) xf_numfmt: Vec<u16>,
-    pub(crate) custom: HashMap<u16, String>,
+    xf_kind: Vec<crate::format::Kind>,
+    xf_compiled_custom: Vec<Option<u32>>,
+    compiled_custom_slots: Vec<crate::format::CompiledCustomFormat>,
+    has_text_section: bool,
 }
 
 impl StreamNumberFormats {
-    #[inline]
-    pub(crate) fn format_id(&self, style_idx: usize) -> u16 {
-        self.xf_numfmt.get(style_idx).copied().unwrap_or(0)
+    pub(crate) fn from_parts(xf_numfmt: Vec<u16>, custom: HashMap<u16, String>) -> Self {
+        let mut id_to_slot = HashMap::with_capacity(custom.len());
+        let mut compiled_custom_slots = Vec::with_capacity(custom.len());
+        let mut has_text_section = false;
+        for (id, code) in &custom {
+            let compiled = crate::format::CompiledCustomFormat::compile(code);
+            has_text_section |= compiled
+                .compiled
+                .as_ref()
+                .is_some_and(crate::format::CompiledNumberFormat::has_text_section);
+            if let Ok(slot) = u32::try_from(compiled_custom_slots.len()) {
+                id_to_slot.insert(*id, slot);
+                compiled_custom_slots.push(compiled);
+            }
+        }
+        let mut xf_compiled_custom = Vec::with_capacity(xf_numfmt.len());
+        let mut xf_kind = Vec::with_capacity(xf_numfmt.len());
+        for &id in &xf_numfmt {
+            let slot = id_to_slot.get(&id).copied();
+            xf_kind.push(match slot {
+                Some(s) => compiled_custom_slots[s as usize].kind,
+                None => crate::format::classify(id, None),
+            });
+            xf_compiled_custom.push(slot);
+        }
+        Self {
+            xf_numfmt,
+            xf_kind,
+            xf_compiled_custom,
+            compiled_custom_slots,
+            has_text_section,
+        }
     }
 
     #[inline]
-    pub(crate) fn custom_format(&self, style_idx: usize) -> Option<&str> {
-        let id = self.xf_numfmt.get(style_idx).copied()?;
-        self.custom.get(&id).map(String::as_str)
+    pub(crate) fn compiled_custom(
+        &self,
+        style_idx: usize,
+    ) -> Option<&crate::format::CompiledCustomFormat> {
+        let slot = self.xf_compiled_custom.get(style_idx).copied().flatten()?;
+        self.compiled_custom_slots.get(slot as usize)
     }
 
     #[inline]
-    pub(crate) fn kind(&self, style_idx: usize) -> crate::format::Kind {
-        let id = self.format_id(style_idx);
-        crate::format::classify(id, self.custom.get(&id).map(String::as_str))
+    pub(crate) fn has_custom_format(&self, style_idx: usize) -> bool {
+        self.xf_compiled_custom
+            .get(style_idx)
+            .copied()
+            .flatten()
+            .is_some()
     }
 
-    pub(crate) fn format_numeric(&self, value: f64, style_idx: usize, date1904: bool) -> String {
-        if let Some(code) = self.custom_format(style_idx) {
-            crate::format::render_format(value, code, date1904)
+    #[inline]
+    pub(crate) fn is_datetime(&self, style_idx: usize) -> bool {
+        self.xf_kind
+            .get(style_idx)
+            .copied()
+            .unwrap_or(crate::format::Kind::Plain)
+            .is_datetime()
+    }
+
+    pub(crate) fn format_numeric(
+        &self,
+        value: f64,
+        style_idx: usize,
+        date1904: bool,
+    ) -> Cow<'static, str> {
+        if let Some(compiled) = self.compiled_custom(style_idx) {
+            if compiled.is_bare_general() && value.to_bits() != (-0.0_f64).to_bits() {
+                return format_general_cow(value);
+            }
+            Cow::Owned(compiled.render_number(value, date1904))
         } else {
-            let fmt_id = self.format_id(style_idx);
-            if matches!(fmt_id, 0 | 49) {
-                crate::format_number(value)
+            let fmt_id = self.xf_numfmt.get(style_idx).copied().unwrap_or(0);
+            if crate::format::is_plain_general_builtin(fmt_id) {
+                format_general_cow(value)
             } else {
-                crate::format::render_indexed(value, fmt_id, date1904)
+                Cow::Owned(crate::format::render_indexed(value, fmt_id, date1904))
             }
         }
     }
 
+    #[inline]
     pub(crate) fn format_text<'s>(&self, text: &'s str, style_idx: usize) -> Cow<'s, str> {
-        match self.custom_format(style_idx) {
-            Some(code) => Cow::Owned(crate::format::render_text_format(text, code)),
+        if !self.has_text_section {
+            return Cow::Borrowed(text);
+        }
+        match self
+            .compiled_custom(style_idx)
+            .and_then(|c| c.render_text(text))
+        {
+            Some(rendered) => Cow::Owned(rendered),
             None => Cow::Borrowed(text),
         }
     }
@@ -273,16 +335,38 @@ impl<'a> StreamCell<'a> {
     fn format_value_display<'s>(&'s self, value: &'s StreamValue<'a>) -> Cow<'s, str> {
         match value {
             StreamValue::Text(text) => self.formats.format_text(text.as_ref(), self.style_idx),
-            StreamValue::Number(n) | StreamValue::Date(n) => Cow::Owned(
+            StreamValue::Number(n) | StreamValue::Date(n) => {
                 self.formats
-                    .format_numeric(*n, self.style_idx, self.date1904),
-            ),
+                    .format_numeric(*n, self.style_idx, self.date1904)
+            }
             StreamValue::Bool(true) => Cow::Borrowed("TRUE"),
             StreamValue::Bool(false) => Cow::Borrowed("FALSE"),
             StreamValue::Error(code) => Cow::Borrowed(code.as_ref()),
             StreamValue::Formula { cached, .. } => self.format_value_display(cached),
         }
     }
+}
+
+/// Zero-allocation static borrow for small General integer display values
+/// (`0..=99`), avoiding per-cell `String` heap allocations during streaming.
+#[inline]
+fn format_general_cow(value: f64) -> Cow<'static, str> {
+    const SMALL_INTS: [&str; 100] = [
+        "0", "1", "2", "3", "4", "5", "6", "7", "8", "9", "10", "11", "12", "13", "14", "15", "16",
+        "17", "18", "19", "20", "21", "22", "23", "24", "25", "26", "27", "28", "29", "30", "31",
+        "32", "33", "34", "35", "36", "37", "38", "39", "40", "41", "42", "43", "44", "45", "46",
+        "47", "48", "49", "50", "51", "52", "53", "54", "55", "56", "57", "58", "59", "60", "61",
+        "62", "63", "64", "65", "66", "67", "68", "69", "70", "71", "72", "73", "74", "75", "76",
+        "77", "78", "79", "80", "81", "82", "83", "84", "85", "86", "87", "88", "89", "90", "91",
+        "92", "93", "94", "95", "96", "97", "98", "99",
+    ];
+    if value == 0.0 {
+        return Cow::Borrowed("0");
+    }
+    if value.is_finite() && (0.0..100.0).contains(&value) && value.fract() == 0.0 {
+        return Cow::Borrowed(SMALL_INTS[value as usize]);
+    }
+    Cow::Owned(crate::format_number(value))
 }
 
 /// Static borrow for standard Excel error literals to avoid per-cell `String`
@@ -543,8 +627,7 @@ impl<R: Read + Seek> WorkbookReader<R> {
                         inner: SheetCellsReaderInner::Empty,
                     });
                 }
-                let Some(part_idx) = crate::xlsx::part_index(&mut self.zip, &entry.part_path)
-                else {
+                let Some(part_idx) = meta.parts.index(&entry.part_path) else {
                     return Ok(SheetCellsReader {
                         inner: SheetCellsReaderInner::Empty,
                     });

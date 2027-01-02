@@ -83,7 +83,7 @@ pub(super) fn build_cell(
     ctype: CellType,
     style_idx: usize,
     value: &str,
-    formula: &str,
+    formula: String,
     shared: &[SharedString],
     styles: &Styles,
     date1904: bool,
@@ -182,7 +182,7 @@ pub(super) fn build_cell(
                 (cell, CellText::Explicit(display))
             } else {
                 let fmt_id = styles.format_id(style_idx);
-                if matches!(fmt_id, 0 | 49) {
+                if format::is_plain_general_builtin(fmt_id) {
                     (Cell::Number(f), CellText::LazyNumber)
                 } else {
                     let kind = styles.kind(style_idx);
@@ -205,14 +205,14 @@ pub(super) fn build_cell(
         (Some((cell, text)), true) => (cell, text),
         (Some((cell, text)), false) => (
             Cell::Formula {
-                formula: formula.to_string(),
+                formula,
                 cached: Box::new(cell),
             },
             text,
         ),
         (None, false) => (
             Cell::Formula {
-                formula: formula.to_string(),
+                formula,
                 cached: Box::new(Cell::Text(String::new())),
             },
             CellText::SameAsValue,

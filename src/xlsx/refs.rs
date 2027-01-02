@@ -3,17 +3,12 @@ pub(crate) type SheetRange = (u32, u16, u32, u16);
 
 /// A1-style reference -> 0-based `(row, col)`.
 pub(crate) fn parse_ref(r: &str) -> Option<(u32, u16)> {
-    let mut col: u32 = 0;
-    let mut row: u32 = 0;
-    let mut seen_col = false;
-    let mut seen_row = false;
+    let (mut col, mut row, mut seen_col, mut seen_row) = (0u32, 0u32, false, false);
     for &b in r.as_bytes() {
         if b.is_ascii_alphabetic() {
             if seen_row {
                 return None;
             }
-            // Checked arithmetic keeps hostile references within the crate's
-            // panic-free contract.
             let upper = b & !0x20;
             col = col
                 .checked_mul(26)?
@@ -24,7 +19,6 @@ pub(crate) fn parse_ref(r: &str) -> Option<(u32, u16)> {
             seen_row = true;
         }
     }
-    // Reject anything past Excel's grid (XFD = col 16384 1-based, 1048576 rows).
     if !seen_col || !seen_row || col == 0 || row == 0 || col > 16_384 || row > 1_048_576 {
         return None;
     }
@@ -42,18 +36,36 @@ pub(crate) fn parse_range(s: &str) -> Option<SheetRange> {
     Some((first.0, first.1, last.0, last.1))
 }
 
-/// Convert a 0-based column index to A1 letters (0 -> `A`, 25 -> `Z`).
-fn col_letters(mut idx: u32) -> String {
-    let mut s = Vec::new();
+#[inline]
+fn push_col_letters(out: &mut String, mut idx: u32) {
+    let mut buf = [0u8; 3];
+    let mut pos = 3;
     loop {
-        s.push(b'A' + (idx % 26) as u8);
+        pos -= 1;
+        buf[pos] = b'A' + (idx % 26) as u8;
         if idx < 26 {
             break;
         }
         idx = idx / 26 - 1;
     }
-    s.reverse();
-    String::from_utf8(s).unwrap_or_default()
+    if let Ok(s) = std::str::from_utf8(&buf[pos..]) {
+        out.push_str(s);
+    }
+}
+
+#[inline]
+fn letters_col_bytes(bytes: &[u8]) -> Option<u32> {
+    if bytes.is_empty() || bytes.len() > 3 {
+        return None;
+    }
+    let mut idx: u32 = 0;
+    for &b in bytes {
+        if !b.is_ascii_uppercase() {
+            return None;
+        }
+        idx = idx.checked_mul(26)?.checked_add(u32::from(b - b'A') + 1)?;
+    }
+    Some(idx - 1)
 }
 
 /// Parse 1-3 A1 column letters to a 0-based index.
@@ -73,232 +85,324 @@ pub(super) fn letters_col(s: &[char]) -> Option<u32> {
     Some(idx - 1)
 }
 
-/// Try to read an A1 cell reference at `ch[start]` and shift its relative parts.
-fn try_shift_ref(ch: &[char], start: usize, drow: i64, dcol: i64) -> Option<(usize, String)> {
-    if !token_boundary_before(ch, start) {
+#[inline]
+fn parse_u32_ascii(bytes: &[u8]) -> Option<u32> {
+    if bytes.is_empty() {
         return None;
     }
-    let mut i = start;
-    let col_abs = ch.get(i) == Some(&'$');
-    if col_abs {
+    let mut acc: u32 = 0;
+    for &b in bytes {
+        if !b.is_ascii_digit() {
+            return None;
+        }
+        acc = acc.checked_mul(10)?.checked_add(u32::from(b - b'0'))?;
+    }
+    Some(acc)
+}
+
+#[inline]
+fn bound_before(b: &[u8], i: usize) -> bool {
+    i == 0 || !(b[i - 1].is_ascii_alphanumeric() || b[i - 1] == b'_')
+}
+
+#[inline]
+fn bound_after(b: &[u8], i: usize) -> bool {
+    !matches!(b.get(i), Some(&c) if c == b'(' || c.is_ascii_alphanumeric() || c == b'_')
+}
+
+#[derive(Clone, Copy)]
+enum ShiftPiece {
+    Lit(u32, u32),
+    Cell(bool, u16, bool, u32),
+    Row(bool, u32, bool, u32),
+    Col(bool, u16, bool, u16),
+}
+
+fn parse_row_tok(b: &[u8], mut i: usize) -> Option<(bool, u32, usize)> {
+    let abs = b.get(i) == Some(&b'$');
+    i += usize::from(abs);
+    let s = i;
+    while i < b.len() && b[i].is_ascii_digit() {
         i += 1;
     }
-    let lstart = i;
-    while i < ch.len() && ch[i].is_ascii_uppercase() && i - lstart < 3 {
+    let row = parse_u32_ascii(&b[s..i])?;
+    (1..=1_048_576).contains(&row).then_some((abs, row, i))
+}
+
+fn parse_col_tok(b: &[u8], mut i: usize) -> Option<(bool, u16, usize)> {
+    let abs = b.get(i) == Some(&b'$');
+    i += usize::from(abs);
+    let s = i;
+    while i < b.len() && b[i].is_ascii_uppercase() && i - s < 3 {
         i += 1;
     }
-    let letters = &ch[lstart..i];
-    if letters.is_empty() {
+    let col = letters_col_bytes(&b[s..i])?;
+    (col <= 16_383).then_some((abs, col as u16, i))
+}
+
+fn match_ref_token(b: &[u8], start: usize) -> Option<(usize, ShiftPiece)> {
+    if !bound_before(b, start) {
         return None;
     }
-    let row_abs = ch.get(i) == Some(&'$');
-    if row_abs {
-        i += 1;
-    }
-    let dstart = i;
-    while i < ch.len() && ch[i].is_ascii_digit() {
-        i += 1;
-    }
-    if i == dstart || !token_boundary_after(ch, i) {
+    if let Some((a0, r0, i)) = parse_row_tok(b, start) {
+        if b.get(i) == Some(&b':') {
+            if let Some((a1, r1, end)) = parse_row_tok(b, i + 1) {
+                if bound_after(b, end) {
+                    return Some((end - start, ShiftPiece::Row(a0, r0, a1, r1)));
+                }
+            }
+        }
         return None;
     }
-    let col = letters_col(letters)?;
-    let row: u32 = ch[dstart..i].iter().collect::<String>().parse().ok()?;
-    // An A1-shaped name outside the grid is not a cell reference.
-    if row == 0 || col > 16_383 || row > 1_048_576 {
+    let (ca, col, mut i) = parse_col_tok(b, start)?;
+    if b.get(i) == Some(&b':') {
+        if let Some((a1, c1, end)) = parse_col_tok(b, i + 1) {
+            if bound_after(b, end) {
+                return Some((end - start, ShiftPiece::Col(ca, col, a1, c1)));
+            }
+        }
         return None;
     }
-    let new_col = if col_abs {
-        col as i64
+    let ra = b.get(i) == Some(&b'$');
+    i += usize::from(ra);
+    let ds = i;
+    while i < b.len() && b[i].is_ascii_digit() {
+        i += 1;
+    }
+    if i == ds || !bound_after(b, i) {
+        return None;
+    }
+    let row = parse_u32_ascii(&b[ds..i])?;
+    (1..=1_048_576)
+        .contains(&row)
+        .then_some((i - start, ShiftPiece::Cell(ca, col, ra, row)))
+}
+
+#[inline]
+fn shift_bound(val: u32, abs: bool, delta: i64, lo: i64, hi: i64) -> Option<u32> {
+    let v = if abs {
+        i64::from(val)
     } else {
-        col as i64 + dcol
+        i64::from(val) + delta
     };
-    let new_row = if row_abs {
-        row as i64
-    } else {
-        row as i64 + drow
-    };
-    if !(0..=16_383).contains(&new_col) || !(1..=1_048_576).contains(&new_row) {
-        return Some((i - start, "#REF!".to_string()));
-    }
-    let mut out = String::new();
-    if col_abs {
-        out.push('$');
-    }
-    out.push_str(&col_letters(new_col as u32));
-    if row_abs {
-        out.push('$');
-    }
-    out.push_str(&new_row.to_string());
-    Some((i - start, out))
+    (lo..=hi).contains(&v).then_some(v as u32)
 }
 
-fn token_boundary_before(ch: &[char], start: usize) -> bool {
-    start == 0 || {
-        let p = ch[start - 1];
-        !(p.is_ascii_alphanumeric() || p == '_')
+#[inline]
+fn emit_piece(out: &mut String, src: &str, piece: ShiftPiece, drow: i64, dcol: i64) {
+    match piece {
+        ShiftPiece::Lit(s, len) => out.push_str(&src[s as usize..(s + len) as usize]),
+        ShiftPiece::Cell(ca, col, ra, row) => {
+            let (Some(c), Some(r)) = (
+                shift_bound(u32::from(col), ca, dcol, 0, 16_383),
+                shift_bound(row, ra, drow, 1, 1_048_576),
+            ) else {
+                out.push_str("#REF!");
+                return;
+            };
+            if ca {
+                out.push('$');
+            }
+            push_col_letters(out, c);
+            if ra {
+                out.push('$');
+            }
+            crate::ptg::push_u32(out, r);
+        }
+        ShiftPiece::Row(a0, r0, a1, r1) => {
+            let (Some(r0), Some(r1)) = (
+                shift_bound(r0, a0, drow, 1, 1_048_576),
+                shift_bound(r1, a1, drow, 1, 1_048_576),
+            ) else {
+                out.push_str("#REF!");
+                return;
+            };
+            if a0 {
+                out.push('$');
+            }
+            crate::ptg::push_u32(out, r0);
+            out.push(':');
+            if a1 {
+                out.push('$');
+            }
+            crate::ptg::push_u32(out, r1);
+        }
+        ShiftPiece::Col(a0, c0, a1, c1) => {
+            let (Some(c0), Some(c1)) = (
+                shift_bound(u32::from(c0), a0, dcol, 0, 16_383),
+                shift_bound(u32::from(c1), a1, dcol, 0, 16_383),
+            ) else {
+                out.push_str("#REF!");
+                return;
+            };
+            if a0 {
+                out.push('$');
+            }
+            push_col_letters(out, c0);
+            out.push(':');
+            if a1 {
+                out.push('$');
+            }
+            push_col_letters(out, c1);
+        }
     }
 }
 
-fn token_boundary_after(ch: &[char], end: usize) -> bool {
-    !matches!(
-        ch.get(end),
-        Some(after) if *after == '(' || after.is_ascii_alphanumeric() || *after == '_'
-    )
+/// Pre-compiled XLSX shared-formula master (ECMA-376 §18.3.1.40).
+pub(crate) struct CompiledSharedXlsxFormula {
+    master: String,
+    base_row: u32,
+    base_col: u16,
+    pieces: Vec<ShiftPiece>,
+    has_relative: bool,
 }
 
-fn parse_whole_row_part(ch: &[char], mut i: usize) -> Option<(bool, u32, usize)> {
-    let abs = ch.get(i) == Some(&'$');
-    if abs {
-        i += 1;
+#[inline]
+fn has_leading_zero_digits(tok: &[u8]) -> bool {
+    let mut prev_digit = false;
+    for &b in tok {
+        if b.is_ascii_digit() {
+            if !prev_digit && b == b'0' {
+                return true;
+            }
+            prev_digit = true;
+        } else {
+            prev_digit = false;
+        }
     }
-    let start = i;
-    while i < ch.len() && ch[i].is_ascii_digit() {
-        i += 1;
-    }
-    if i == start {
-        return None;
-    }
-    let row: u32 = ch[start..i].iter().collect::<String>().parse().ok()?;
-    if row == 0 || row > 1_048_576 {
-        return None;
-    }
-    Some((abs, row, i))
+    false
 }
 
-fn shift_row_part(row: u32, abs: bool, drow: i64) -> Option<u32> {
-    let shifted = if abs { row as i64 } else { row as i64 + drow };
-    (1..=1_048_576).contains(&shifted).then_some(shifted as u32)
-}
+impl CompiledSharedXlsxFormula {
+    pub(crate) fn compile(master: String, base_row: u32, base_col: u16) -> Self {
+        let bytes = master.as_bytes();
+        let (mut pieces, mut has_relative, mut lit_start, mut i) = (Vec::new(), false, 0, 0);
+        let (mut in_str, mut in_q) = (false, false);
+        while i < bytes.len() {
+            match bytes[i] {
+                b'"' if !in_q => in_str = !in_str,
+                b'\'' if !in_str => in_q = !in_q,
+                b if !in_str
+                    && !in_q
+                    && (b == b'$' || b.is_ascii_uppercase() || b.is_ascii_digit()) =>
+                {
+                    if let Some((consumed, piece)) = match_ref_token(bytes, i) {
+                        let is_static = match piece {
+                            ShiftPiece::Cell(ca, _, ra, _) => {
+                                ca && ra && !has_leading_zero_digits(&bytes[i..i + consumed])
+                            }
+                            ShiftPiece::Row(a0, _, a1, _) => {
+                                a0 && a1 && !has_leading_zero_digits(&bytes[i..i + consumed])
+                            }
+                            ShiftPiece::Col(a0, _, a1, _) => a0 && a1,
+                            ShiftPiece::Lit(..) => true,
+                        };
+                        if !is_static {
+                            if i > lit_start {
+                                pieces.push(ShiftPiece::Lit(
+                                    lit_start as u32,
+                                    (i - lit_start) as u32,
+                                ));
+                            }
+                            pieces.push(piece);
+                            has_relative = true;
+                            lit_start = i + consumed;
+                        }
+                        i += consumed;
+                        continue;
+                    }
+                }
+                _ => {}
+            }
+            i += 1;
+        }
+        if has_relative && lit_start < bytes.len() {
+            pieces.push(ShiftPiece::Lit(
+                lit_start as u32,
+                (bytes.len() - lit_start) as u32,
+            ));
+        }
+        Self {
+            master,
+            base_row,
+            base_col,
+            pieces,
+            has_relative,
+        }
+    }
 
-fn try_shift_whole_row_ref(ch: &[char], start: usize, drow: i64) -> Option<(usize, String)> {
-    if !token_boundary_before(ch, start) {
-        return None;
+    #[inline]
+    pub(crate) fn master_len(&self) -> usize {
+        self.master.len()
     }
-    let (first_abs, first, mut i) = parse_whole_row_part(ch, start)?;
-    if ch.get(i) != Some(&':') {
-        return None;
-    }
-    i += 1;
-    let (last_abs, last, end) = parse_whole_row_part(ch, i)?;
-    if !token_boundary_after(ch, end) {
-        return None;
-    }
-    let (Some(first), Some(last)) = (
-        shift_row_part(first, first_abs, drow),
-        shift_row_part(last, last_abs, drow),
-    ) else {
-        return Some((end - start, "#REF!".to_string()));
-    };
-    let mut out = String::new();
-    if first_abs {
-        out.push('$');
-    }
-    out.push_str(&first.to_string());
-    out.push(':');
-    if last_abs {
-        out.push('$');
-    }
-    out.push_str(&last.to_string());
-    Some((end - start, out))
-}
 
-fn parse_whole_col_part(ch: &[char], mut i: usize) -> Option<(bool, u32, usize)> {
-    let abs = ch.get(i) == Some(&'$');
-    if abs {
-        i += 1;
+    #[inline]
+    pub(crate) fn render_at(&self, row: u32, col: u16) -> String {
+        if !self.has_relative {
+            return self.master.clone();
+        }
+        let drow = i64::from(row) - i64::from(self.base_row);
+        let dcol = i64::from(col) - i64::from(self.base_col);
+        let mut out = String::with_capacity(self.master.len().saturating_add(16));
+        for &piece in &self.pieces {
+            emit_piece(&mut out, &self.master, piece, drow, dcol);
+        }
+        out
     }
-    let start = i;
-    while i < ch.len() && ch[i].is_ascii_uppercase() && i - start < 3 {
-        i += 1;
-    }
-    if i == start {
-        return None;
-    }
-    let col = letters_col(&ch[start..i])?;
-    if col > 16_383 {
-        return None;
-    }
-    Some((abs, col, i))
-}
-
-fn shift_col_part(col: u32, abs: bool, dcol: i64) -> Option<u32> {
-    let shifted = if abs { col as i64 } else { col as i64 + dcol };
-    (0..=16_383).contains(&shifted).then_some(shifted as u32)
-}
-
-fn try_shift_whole_col_ref(ch: &[char], start: usize, dcol: i64) -> Option<(usize, String)> {
-    if !token_boundary_before(ch, start) {
-        return None;
-    }
-    let (first_abs, first, mut i) = parse_whole_col_part(ch, start)?;
-    if ch.get(i) != Some(&':') {
-        return None;
-    }
-    i += 1;
-    let (last_abs, last, end) = parse_whole_col_part(ch, i)?;
-    if !token_boundary_after(ch, end) {
-        return None;
-    }
-    let (Some(first), Some(last)) = (
-        shift_col_part(first, first_abs, dcol),
-        shift_col_part(last, last_abs, dcol),
-    ) else {
-        return Some((end - start, "#REF!".to_string()));
-    };
-    let mut out = String::new();
-    if first_abs {
-        out.push('$');
-    }
-    out.push_str(&col_letters(first));
-    out.push(':');
-    if last_abs {
-        out.push('$');
-    }
-    out.push_str(&col_letters(last));
-    Some((end - start, out))
 }
 
 /// Shift relative A1 references while reconstructing a shared-formula follower.
+#[cfg(test)]
 pub(crate) fn shift_formula(f: &str, drow: i64, dcol: i64) -> String {
-    let ch: Vec<char> = f.chars().collect();
-    let mut out = String::with_capacity(f.len());
-    let mut i = 0;
-    let mut in_string = false;
-    let mut in_quote = false;
-    while i < ch.len() {
-        let c = ch[i];
-        if c == '"' && !in_quote {
-            in_string = !in_string;
-            out.push(c);
-            i += 1;
-            continue;
-        }
-        if c == '\'' && !in_string {
-            in_quote = !in_quote;
-            out.push(c);
-            i += 1;
-            continue;
-        }
-        if !in_string && !in_quote {
-            if let Some((consumed, shifted)) = try_shift_whole_row_ref(&ch, i, drow) {
-                out.push_str(&shifted);
-                i += consumed;
-                continue;
+    let bytes = f.as_bytes();
+    let mut out = String::with_capacity(f.len().saturating_add(16));
+    let (mut lit_start, mut i, mut in_str, mut in_q) = (0, 0, false, false);
+    while i < bytes.len() {
+        match bytes[i] {
+            b'"' if !in_q => in_str = !in_str,
+            b'\'' if !in_str => in_q = !in_q,
+            b if !in_str
+                && !in_q
+                && (b == b'$' || b.is_ascii_uppercase() || b.is_ascii_digit()) =>
+            {
+                if let Some((consumed, piece)) = match_ref_token(bytes, i) {
+                    out.push_str(&f[lit_start..i]);
+                    emit_piece(&mut out, f, piece, drow, dcol);
+                    i += consumed;
+                    lit_start = i;
+                    continue;
+                }
             }
-            if let Some((consumed, shifted)) = try_shift_whole_col_ref(&ch, i, dcol) {
-                out.push_str(&shifted);
-                i += consumed;
-                continue;
-            }
-            if let Some((consumed, shifted)) = try_shift_ref(&ch, i, drow, dcol) {
-                out.push_str(&shifted);
-                i += consumed;
-                continue;
-            }
+            _ => {}
         }
-        out.push(c);
         i += 1;
     }
+    out.push_str(&f[lit_start..]);
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn compiled_shared_xlsx_formula_matches_shift_formula() {
+        for master in [
+            "$A3*B$2+C3-$D$4",
+            "SUM(1:3)+SUM($1:2)+SUM(A:C)+SUM($A:B)",
+            "IF('요약 시트'!A1=\"B2\",'Other'!$B2,C3)",
+            "SUM($A$1:$Z$100)",
+            "$A$01+$01:$03",
+            "$A$01+B2",
+            "A1+XFD1048576",
+        ] {
+            let compiled = CompiledSharedXlsxFormula::compile(master.to_string(), 5, 2);
+            for (row, col) in [(5u32, 2u16), (0, 0), (10, 4), (1_048_575, 16_383)] {
+                assert_eq!(
+                    compiled.render_at(row, col),
+                    shift_formula(master, i64::from(row) - 5, i64::from(col) - 2),
+                );
+            }
+        }
+    }
 }
