@@ -1,7 +1,7 @@
 import * as path from "node:path";
 import * as vscode from "vscode";
 
-import { parentUriPath } from "./protocol";
+import { normalizeUriPath, parentUriPath } from "./protocol";
 
 export type DocumentChangeKind = "changed" | "created" | "deleted";
 
@@ -33,7 +33,7 @@ export class RxlsPreviewDocument implements vscode.CustomDocument {
   }
 
   private watch(): void {
-    const fileName = path.posix.basename(this.uri.path.replaceAll("\\", "/"));
+    const fileName = path.posix.basename(normalizeUriPath(this.uri.path));
     if (!fileName) {
       return;
     }
@@ -73,22 +73,32 @@ export class RxlsPreviewDocument implements vscode.CustomDocument {
     if (candidate.toString() === this.uri.toString()) {
       return true;
     }
+    const scheme = this.uri.scheme.toLowerCase();
     if (
-      candidate.scheme.toLowerCase() !== this.uri.scheme.toLowerCase() ||
-      (candidate.authority ?? "") !== (this.uri.authority ?? "") ||
+      candidate.scheme.toLowerCase() !== scheme ||
       (candidate.query ?? "") !== (this.uri.query ?? "") ||
       (candidate.fragment ?? "") !== (this.uri.fragment ?? "")
     ) {
       return false;
     }
-    const candidatePath = candidate.path.replaceAll("\\", "/");
-    const targetPath = this.uri.path.replaceAll("\\", "/");
+    const candidatePath = normalizeUriPath(candidate.path);
+    const targetPath = normalizeUriPath(this.uri.path);
+    const candidateAuthority = candidate.authority ?? "";
+    const targetAuthority = this.uri.authority ?? "";
+    const isWindowsFile =
+      scheme === "file" &&
+      (process.platform === "win32" ||
+        /^\/[A-Za-z]:\//.test(targetPath) ||
+        targetAuthority.length > 0);
+    const authorityMatches = isWindowsFile
+      ? candidateAuthority.toLowerCase() === targetAuthority.toLowerCase()
+      : candidateAuthority === targetAuthority;
+    if (!authorityMatches) {
+      return false;
+    }
     if (candidatePath === targetPath) {
       return true;
     }
-    const isWindowsFile =
-      this.uri.scheme.toLowerCase() === "file" &&
-      (process.platform === "win32" || /^\/[A-Za-z]:\//.test(targetPath));
     return isWindowsFile && candidatePath.toLowerCase() === targetPath.toLowerCase();
   }
 

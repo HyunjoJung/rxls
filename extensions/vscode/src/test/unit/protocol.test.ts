@@ -179,4 +179,7 @@ test("builds provider-neutral parent URI paths", () => {
   const windowsUriNested = ["", "c:", "work", "report.xlsx"].join("/");
   const windowsUriNestedParent = ["", "c:", "work"].join("/");
   assert.equal(parentUriPath(windowsUriNested), windowsUriNestedParent);
+  // POSIX filenames containing literal backslashes keep their parent intact.
+  const posixBackslash = "/workspace/budget\\2026.xlsx";
+  assert.equal(parentUriPath(posixBackslash), "/workspace");
 });

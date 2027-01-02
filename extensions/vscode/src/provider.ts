@@ -9,7 +9,9 @@ import {
   MAX_OPEN_PREVIEWS,
   MAX_SESSION_BYTES,
   MAX_WORKBOOK_BYTES,
+  PreviewErrorMessage,
   WebviewMessage,
+  normalizeUriPath,
   parentUriPath,
   parseExportIdentity,
   parseWebviewMessage
@@ -46,6 +48,11 @@ interface PendingExport {
   timer: NodeJS.Timeout;
 }
 
+interface RetainedSnapshot {
+  readonly generation: number;
+  readonly bytes: number;
+}
+
 interface PanelSession {
   readonly document: RxlsPreviewDocument;
   readonly panel: vscode.WebviewPanel;
@@ -55,6 +62,9 @@ interface PanelSession {
   disposed: boolean;
   generation: number;
   retainedBytes: number;
+  retainedGeneration: number;
+  loadedGeneration: number;
+  loadedBytes: number;
 }
 
 export class RxlsPreviewProvider implements vscode.CustomReadonlyEditorProvider<RxlsPreviewDocument> {
@@ -63,6 +73,7 @@ export class RxlsPreviewProvider implements vscode.CustomReadonlyEditorProvider<
   private readonly previewEmitter = new vscode.EventEmitter<PreviewEvent>();
   private activeSession: PanelSession | undefined;
   private retainedBytes = 0;
+  private disposed = false;
 
   public readonly api: RxlsPreviewApi = Object.freeze({
     onDidChangePreview: this.previewEmitter.event,
@@ -73,6 +84,10 @@ export class RxlsPreviewProvider implements vscode.CustomReadonlyEditorProvider<
   public constructor(private readonly context: vscode.ExtensionContext) {}
 
   public dispose(): void {
+    if (this.disposed) {
+      return;
+    }
+    this.disposed = true;
     for (const session of [...this.sessions.values()]) {
       this.disposeSession(session);
     }
@@ -95,7 +110,7 @@ export class RxlsPreviewProvider implements vscode.CustomReadonlyEditorProvider<
     panel: vscode.WebviewPanel,
     token: vscode.CancellationToken
   ): Promise<void> {
-    if (token.isCancellationRequested) {
+    if (this.disposed || token.isCancellationRequested) {
       return;
     }
     const viewerRoot = vscode.Uri.joinPath(this.context.extensionUri, "media", "viewer");
@@ -109,7 +124,7 @@ export class RxlsPreviewProvider implements vscode.CustomReadonlyEditorProvider<
     } finally {
       earlyDispose.dispose();
     }
-    if (token.isCancellationRequested || panelDisposed) {
+    if (this.disposed || token.isCancellationRequested || panelDisposed) {
       return;
     }
 
@@ -126,7 +141,10 @@ export class RxlsPreviewProvider implements vscode.CustomReadonlyEditorProvider<
       ready: false,
       disposed: false,
       generation: 0,
-      retainedBytes: 0
+      retainedBytes: 0,
+      retainedGeneration: 0,
+      loadedGeneration: 0,
+      loadedBytes: 0
     };
     this.sessions.set(panel, session);
     this.sessionsByUri.set(document.uri.toString(), session);
@@ -147,6 +165,8 @@ export class RxlsPreviewProvider implements vscode.CustomReadonlyEditorProvider<
         }
         if (!webviewPanel.visible) {
           session.ready = false;
+          session.loadedGeneration = 0;
+          session.loadedBytes = 0;
           this.rejectPendingExports(session, "The rxls preview was hidden.");
         }
       }),
@@ -208,6 +228,9 @@ export class RxlsPreviewProvider implements vscode.CustomReadonlyEditorProvider<
       }, 30_000);
       session.pendingExports.set(requestId, { kind, resolve, reject, timer });
     });
+    // Mark the promise handled while postMessage awaits so hiding/disposing the
+    // panel mid-send cannot trigger an unhandledRejection before returning result.
+    result.catch(() => undefined);
     let posted = false;
     try {
       posted = await session.panel.webview.postMessage({
@@ -241,12 +264,17 @@ export class RxlsPreviewProvider implements vscode.CustomReadonlyEditorProvider<
     switch (message.type) {
       case "ready":
         session.ready = true;
+        this.releaseRetainedBytes(session);
         await this.load(session, "ready");
         break;
       case "reload":
         await this.load(session, "webview");
         break;
       case "loaded":
+        if (message.generation === session.retainedGeneration) {
+          session.loadedGeneration = message.generation;
+          session.loadedBytes = session.retainedBytes;
+        }
         if (message.generation === session.generation) {
           this.previewEmitter.fire({
             uri: session.document.uri.toString(),
@@ -257,16 +285,7 @@ export class RxlsPreviewProvider implements vscode.CustomReadonlyEditorProvider<
         }
         break;
       case "preview-error":
-        if (message.generation === session.generation) {
-          this.releaseRetainedBytes(session);
-          this.previewEmitter.fire({
-            uri: session.document.uri.toString(),
-            generation: message.generation,
-            status: "error",
-            code: message.code,
-            message: message.message
-          });
-        }
+        this.onPreviewError(session, message);
         break;
       case "export":
         await this.onExport(session, message);
@@ -394,7 +413,7 @@ export class RxlsPreviewProvider implements vscode.CustomReadonlyEditorProvider<
       status: "loading"
     });
     try {
-      const name = path.posix.basename(session.document.uri.path.replaceAll("\\", "/"));
+      const name = path.posix.basename(normalizeUriPath(session.document.uri.path));
       if (!/\.(?:xls|xlsx|xlsm|xlsb|ods)$/i.test(name)) {
         throw new HostError("unsupported_format", "The file is not a supported spreadsheet.");
       }
@@ -416,7 +435,7 @@ export class RxlsPreviewProvider implements vscode.CustomReadonlyEditorProvider<
       if (bytes.byteLength > MAX_WORKBOOK_BYTES) {
         throw new HostError("limit_exceeded", "The workbook exceeds the 32 MiB preview limit.");
       }
-      const previousRetainedBytes = this.reserveQuota(session, bytes.byteLength);
+      const previousRetained = this.reserveQuota(session, generation, bytes.byteLength);
       let posted: boolean;
       try {
         posted = await session.panel.webview.postMessage({
@@ -426,12 +445,12 @@ export class RxlsPreviewProvider implements vscode.CustomReadonlyEditorProvider<
           bytes: new Uint8Array(bytes)
         });
       } catch (error) {
-        this.restoreRetainedBytes(session, generation, bytes.byteLength, previousRetainedBytes);
+        this.restoreRetainedBytes(session, generation, bytes.byteLength, previousRetained);
         throw error;
       }
       if (!posted || session.disposed || !session.ready || generation !== session.generation) {
-        if (!posted) {
-          this.restoreRetainedBytes(session, generation, bytes.byteLength, previousRetainedBytes);
+        if (!posted || !session.ready) {
+          this.restoreRetainedBytes(session, generation, bytes.byteLength, previousRetained);
         }
         return;
       }
@@ -519,37 +538,80 @@ export class RxlsPreviewProvider implements vscode.CustomReadonlyEditorProvider<
     return retainedWithoutCurrent;
   }
 
-  private reserveQuota(session: PanelSession, byteLength: number): number {
+  private onPreviewError(session: PanelSession, message: PreviewErrorMessage): void {
+    if (message.code === "worker_crashed") {
+      if (message.generation === session.retainedGeneration) {
+        this.releaseRetainedBytes(session);
+      } else if (message.generation === session.loadedGeneration) {
+        session.loadedGeneration = 0;
+        session.loadedBytes = 0;
+      }
+    } else if (
+      message.generation === session.retainedGeneration &&
+      message.generation !== session.loadedGeneration
+    ) {
+      // Opening this generation failed before it became loaded: restore bytes to any
+      // previously confirmed live workbook (0 when no prior workbook is loaded).
+      this.setRetained(session, session.loadedGeneration, session.loadedBytes);
+    }
+
+    if (message.generation === session.generation) {
+      this.previewEmitter.fire({
+        uri: session.document.uri.toString(),
+        generation: message.generation,
+        status: "error",
+        code: message.code,
+        message: message.message
+      });
+    }
+  }
+
+  private reserveQuota(
+    session: PanelSession,
+    generation: number,
+    byteLength: number
+  ): RetainedSnapshot {
     const retainedWithoutCurrent = this.checkQuota(session, byteLength);
-    const previousRetainedBytes = session.retainedBytes;
+    const previous: RetainedSnapshot = {
+      generation: session.retainedGeneration,
+      bytes: session.retainedBytes
+    };
     this.retainedBytes = retainedWithoutCurrent + byteLength;
     session.retainedBytes = byteLength;
-    return previousRetainedBytes;
+    session.retainedGeneration = byteLength > 0 ? generation : 0;
+    return previous;
+  }
+
+  private setRetained(session: PanelSession, generation: number, byteLength: number): void {
+    this.retainedBytes = Math.max(0, this.retainedBytes - session.retainedBytes + byteLength);
+    session.retainedBytes = byteLength;
+    session.retainedGeneration = byteLength > 0 ? generation : 0;
   }
 
   private releaseRetainedBytes(session: PanelSession): void {
-    if (session.retainedBytes === 0) {
-      return;
+    if (session.retainedBytes > 0) {
+      this.retainedBytes = Math.max(0, this.retainedBytes - session.retainedBytes);
     }
-    this.retainedBytes = Math.max(0, this.retainedBytes - session.retainedBytes);
     session.retainedBytes = 0;
+    session.retainedGeneration = 0;
+    session.loadedGeneration = 0;
+    session.loadedBytes = 0;
   }
 
   private restoreRetainedBytes(
     session: PanelSession,
     generation: number,
     reservedBytes: number,
-    previousBytes: number
+    previous: RetainedSnapshot
   ): void {
     if (
       session.disposed ||
-      generation !== session.generation ||
+      generation !== session.retainedGeneration ||
       session.retainedBytes !== reservedBytes
     ) {
       return;
     }
-    this.retainedBytes = Math.max(0, this.retainedBytes - reservedBytes + previousBytes);
-    session.retainedBytes = previousBytes;
+    this.setRetained(session, previous.generation, previous.bytes);
   }
 
   private async webviewHtml(webview: vscode.Webview, viewerRoot: vscode.Uri): Promise<string> {
@@ -605,7 +667,7 @@ function isWritableExportTarget(uri: vscode.Uri): boolean {
     return false;
   }
   if (typeof vscode.workspace.fs.isWritableFileSystem === "function") {
-    return vscode.workspace.fs.isWritableFileSystem(uri.scheme) === true;
+    return vscode.workspace.fs.isWritableFileSystem(scheme) === true;
   }
   return true;
 }

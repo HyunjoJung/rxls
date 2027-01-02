@@ -207,6 +207,40 @@ test("matches Windows drive file URIs case-insensitively while keeping non-file 
   }
 });
 
+test("matches Windows UNC authorities case-insensitively and preserves POSIX backslash filenames", async () => {
+  watchers.length = 0;
+  const uncTarget = new TestUri("/share/Reports/Q1.xlsx", "file", "FILESERVER");
+  const uncEvent = new TestUri("/share/reports/q1.xlsx", "file", "fileserver");
+  const uncDoc = new DocumentClass(uncTarget as unknown as vscode.Uri);
+  const uncEvents: DocumentChangeKind[] = [];
+  const uncSub = uncDoc.onDidChange((kind) => uncEvents.push(kind));
+  try {
+    watchers[0]!.onChange.fire(uncEvent);
+    await wait(160);
+    assert.deepEqual(uncEvents, ["changed"]);
+  } finally {
+    uncSub.dispose();
+    uncDoc.dispose();
+  }
+
+  watchers.length = 0;
+  const posixTarget = new TestUri("/workspace/budget\\2026.xlsx", "file");
+  const posixDoc = new DocumentClass(posixTarget as unknown as vscode.Uri);
+  const posixEvents: DocumentChangeKind[] = [];
+  const posixSub = posixDoc.onDidChange((kind) => posixEvents.push(kind));
+  try {
+    assert.equal(watchers.length, 1);
+    assert.equal(watchers[0]!.pattern.baseUri.path, "/workspace");
+    assert.equal(watchers[0]!.pattern.pattern, "*");
+    watchers[0]!.onChange.fire(new TestUri("/workspace/budget\\2026.xlsx", "file"));
+    await wait(160);
+    assert.deepEqual(posixEvents, ["changed"]);
+  } finally {
+    posixSub.dispose();
+    posixDoc.dispose();
+  }
+});
+
 test("dispose cancels pending debounced notifications and disposes the watcher", async () => {
   watchers.length = 0;
   const target = new TestUri("/workspace/report.xlsx", "file");

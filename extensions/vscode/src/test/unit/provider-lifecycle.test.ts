@@ -758,3 +758,299 @@ test("view state changes clear activeSession on blur, reset ready on hide, and r
     dispose();
   }
 });
+
+test("B1: hiding or disposing a panel while requestExport postMessage is pending emits zero unhandled rejections", async () => {
+  for (const mode of ["hide", "dispose"] as const) {
+    resetEnv();
+    const rejections: unknown[] = [];
+    const onRejection = (reason: unknown) => {
+      rejections.push(reason);
+    };
+    process.on("unhandledRejection", onRejection);
+
+    const { provider, dispose } = createProvider();
+    try {
+      const uri = new TestUri(`/workspace/export-race-${mode}.xlsx`);
+      const handle = await openAndReady(provider, uri);
+      const pendingPost = deferred<boolean>();
+      handle.postMessageImpl = () => pendingPost.promise;
+
+      const exportPromise = provider.api.requestExport(uri as unknown as vscode.Uri, "svg");
+      // Wait a turn so requestExport is suspended inside await postMessage(...),
+      // then trigger hide/dispose before attaching the caller's rejection handler.
+      await flushMicrotasks();
+      if (mode === "hide") {
+        handle.fireViewState({ active: false, visible: false });
+      } else {
+        handle.fireDispose();
+      }
+      await flushMicrotasks();
+      pendingPost.resolve(false);
+
+      await assert.rejects(exportPromise, mode === "hide" ? /hidden/ : /closed/);
+      await flushMicrotasks();
+      assert.deepEqual(rejections, [], `expected zero unhandledRejection events on ${mode}`);
+    } finally {
+      process.off("unhandledRejection", onRejection);
+      dispose();
+    }
+  }
+});
+
+test("B2: post-loaded non-fatal preview-error keeps retainedBytes while worker_crashed and failed reloads adjust quota accurately", async () => {
+  resetEnv();
+  const size = MAX_WORKBOOK_BYTES;
+  const payload = new Uint8Array(size);
+  env.statHandler = async () => ({ type: 1, size });
+  env.readFileHandler = async (uri) => (uri.path.endsWith("index.html") ? VALID_HTML : payload);
+
+  const loadedPreview = {
+    fileName: "live.xlsx",
+    format: "xlsx",
+    sheetCount: 1,
+    sheetIndex: 0,
+    mode: "sheet",
+    pageIndex: 0,
+    rendered: true,
+    host: "vscode"
+  };
+
+  const { provider, dispose } = createProvider();
+  try {
+    const handles: MockPanelHandle[] = [];
+    for (let i = 0; i < MAX_OPEN_PREVIEWS; i += 1) {
+      const handle = await openAndReady(provider, new TestUri(`/workspace/live-b2-${i}.xlsx`));
+      handles.push(handle);
+      await handle.receive({ type: "loaded", generation: 1, preview: loadedPreview });
+      // Non-fatal post-loaded error (e.g. tiled export unavailable) must NOT zero retainedBytes.
+      await handle.receive({
+        type: "preview-error",
+        generation: 1,
+        code: "tiled_export_unavailable",
+        message: "Tiled export is unavailable."
+      });
+    }
+
+    // All 4 live tabs still hold their slots/bytes, so a 5th workbook must be rejected.
+    const blocked = await openAndReady(provider, new TestUri("/workspace/live-b2-blocked.xlsx"));
+    assert.ok(blocked.messages.some((m) => m.type === "host-error" && m.code === "session_limit"));
+
+    // Reloading a corrupt 32 MiB file over an already-loaded live workbook restores the prior loaded bytes.
+    await handles[0]!.receive({ type: "reload" });
+    await handles[0]!.receive({
+      type: "preview-error",
+      generation: 2,
+      code: "invalid_workbook",
+      message: "Reload failed while prior worker stayed live."
+    });
+    const stillBlocked = await openAndReady(
+      provider,
+      new TestUri("/workspace/live-b2-still-blocked.xlsx")
+    );
+    assert.ok(
+      stillBlocked.messages.some((m) => m.type === "host-error" && m.code === "session_limit")
+    );
+
+    // worker_crashed terminates the live worker and MUST release retainedBytes and slot.
+    await handles[0]!.receive({
+      type: "preview-error",
+      generation: 1,
+      code: "worker_crashed",
+      message: "The isolated renderer stopped unexpectedly."
+    });
+    const allowed = await openAndReady(provider, new TestUri("/workspace/live-b2-allowed.xlsx"));
+    assert.ok(allowed.messages.some((m) => m.type === "load"));
+  } finally {
+    dispose();
+  }
+});
+
+test("B3: retainedGeneration tracks quota ownership across superseded stat failures and mid-postMessage hide", async () => {
+  const size = MAX_WORKBOOK_BYTES;
+  const payload = new Uint8Array(size);
+
+  // PoC 1: Gen 1 postMessage fails after Gen 2 fails in stat -> Gen 1's quota is restored to 0.
+  {
+    resetEnv();
+    let failNextStat = false;
+    env.statHandler = async () => {
+      if (failNextStat) {
+        failNextStat = false;
+        throw new Error("transient stat failure");
+      }
+      return { type: 1, size };
+    };
+    env.readFileHandler = async (uri) => (uri.path.endsWith("index.html") ? VALID_HTML : payload);
+
+    const { provider, dispose } = createProvider();
+    try {
+      const first = createMockPanel(new TestUri("/workspace/b3-poc1-0.xlsx"));
+      const gen1Post = deferred<boolean>();
+      first.postMessageImpl = (msg) => {
+        if (msg.type === "load" && msg.generation === 1) {
+          return gen1Post.promise;
+        }
+        first.messages.push(msg);
+        return Promise.resolve(true);
+      };
+      await provider.resolveCustomEditor(
+        first.document,
+        first.panel,
+        { isCancellationRequested: false } as vscode.CancellationToken
+      );
+
+      const load1 = first.receive({ type: "ready" });
+      await flushMicrotasks();
+
+      // Gen 2 starts and fails in stat before reserving quota.
+      failNextStat = true;
+      await first.receive({ type: "reload" });
+
+      // Gen 1's postMessage now fails (returns false) -> must still roll back Gen 1's 32 MiB.
+      gen1Post.resolve(false);
+      await load1;
+
+      // Prove 0 bytes / 0 slots leaked by opening 4 full 32 MiB workbooks.
+      for (let i = 1; i <= MAX_OPEN_PREVIEWS; i += 1) {
+        const other = await openAndReady(provider, new TestUri(`/workspace/b3-poc1-${i}.xlsx`));
+        assert.ok(other.messages.some((m) => m.type === "load"));
+      }
+    } finally {
+      dispose();
+    }
+  }
+
+  // PoC 2: Gen 1 corrupt file preview-error arrives after Gen 2 fails in stat -> quota released to 0.
+  {
+    resetEnv();
+    let failNextStat = false;
+    env.statHandler = async () => {
+      if (failNextStat) {
+        failNextStat = false;
+        throw new Error("transient stat failure");
+      }
+      return { type: 1, size };
+    };
+    env.readFileHandler = async (uri) => (uri.path.endsWith("index.html") ? VALID_HTML : payload);
+
+    const { provider, dispose } = createProvider();
+    try {
+      const first = await openAndReady(provider, new TestUri("/workspace/b3-poc2-0.xlsx"));
+      assert.ok(first.messages.some((m) => m.type === "load" && m.generation === 1));
+
+      failNextStat = true;
+      await first.receive({ type: "reload" });
+
+      // Late Gen 1 preview-error matches retainedGeneration === 1 and must release quota.
+      await first.receive({
+        type: "preview-error",
+        generation: 1,
+        code: "invalid_workbook",
+        message: "Corrupt workbook."
+      });
+
+      for (let i = 1; i <= MAX_OPEN_PREVIEWS; i += 1) {
+        const other = await openAndReady(provider, new TestUri(`/workspace/b3-poc2-${i}.xlsx`));
+        assert.ok(other.messages.some((m) => m.type === "load"));
+      }
+    } finally {
+      dispose();
+    }
+  }
+
+  // PoC 3: Panel hides (!visible) while postMessage is awaiting and resolves true -> quota restored to 0.
+  {
+    resetEnv();
+    env.statHandler = async () => ({ type: 1, size });
+    env.readFileHandler = async (uri) => (uri.path.endsWith("index.html") ? VALID_HTML : payload);
+
+    const { provider, dispose } = createProvider();
+    try {
+      const first = createMockPanel(new TestUri("/workspace/b3-poc3-0.xlsx"));
+      const gen1Post = deferred<boolean>();
+      first.postMessageImpl = (msg) => {
+        if (msg.type === "load") {
+          return gen1Post.promise;
+        }
+        first.messages.push(msg);
+        return Promise.resolve(true);
+      };
+      await provider.resolveCustomEditor(
+        first.document,
+        first.panel,
+        { isCancellationRequested: false } as vscode.CancellationToken
+      );
+
+      const load1 = first.receive({ type: "ready" });
+      await flushMicrotasks();
+      first.fireViewState({ active: false, visible: false });
+      gen1Post.resolve(true);
+      await load1;
+
+      for (let i = 1; i <= MAX_OPEN_PREVIEWS; i += 1) {
+        const other = await openAndReady(provider, new TestUri(`/workspace/b3-poc3-${i}.xlsx`));
+        assert.ok(other.messages.some((m) => m.type === "load"));
+      }
+    } finally {
+      dispose();
+    }
+  }
+});
+
+test("NB3 & NB4: isWritableFileSystem receives lowercase scheme and provider disposal aborts in-flight resolveCustomEditor", async () => {
+  // NB3: uppercase scheme is normalized to lowercase before checking isWritableFileSystem.
+  resetEnv();
+  const checkedSchemes: string[] = [];
+  env.isWritableFileSystem = (scheme: string) => {
+    checkedSchemes.push(scheme);
+    return scheme === "rxls-custom";
+  };
+  const schemeHost = createProvider();
+  try {
+    const handle = await openAndReady(
+      schemeHost.provider,
+      new TestUri("/workspace/report.xlsx", "RXLS-CUSTOM")
+    );
+    await handle.receive({
+      type: "export",
+      requestId: null,
+      kind: "svg",
+      fileName: "report.svg",
+      bytes: SVG
+    });
+    assert.deepEqual(checkedSchemes, ["rxls-custom"]);
+    const defaultUri = env.dialogs[0]?.defaultUri as TestUri | undefined;
+    assert.equal(defaultUri?.path, "/workspace/report.svg");
+  } finally {
+    schemeHost.dispose();
+  }
+
+  // NB4: disposing provider while resolveCustomEditor awaits webviewHtml leaks no session/listeners.
+  resetEnv();
+  const pendingHtml = deferred<Uint8Array>();
+  env.readFileHandler = async (uri) =>
+    uri.path.endsWith("index.html") ? pendingHtml.promise : new Uint8Array(16);
+  const { provider, dispose } = createProvider();
+  const uri = new TestUri("/workspace/provider-disposed.xlsx");
+  const panel = createMockPanel(uri);
+  const resolving = provider.resolveCustomEditor(
+    panel.document,
+    panel.panel,
+    { isCancellationRequested: false } as vscode.CancellationToken
+  );
+  dispose();
+  pendingHtml.resolve(VALID_HTML);
+  await resolving;
+  assert.equal(panel.docChangeEmitter.listenerCount, 0);
+  await assert.rejects(provider.api.reload(uri as unknown as vscode.Uri), /not open/);
+
+  // Calling resolveCustomEditor after provider disposal also no-ops cleanly.
+  const afterUri = new TestUri("/workspace/after-dispose.xlsx");
+  const afterPanel = createMockPanel(afterUri);
+  await provider.resolveCustomEditor(
+    afterPanel.document,
+    afterPanel.panel,
+    { isCancellationRequested: false } as vscode.CancellationToken
+  );
+  assert.equal(afterPanel.docChangeEmitter.listenerCount, 0);
+});

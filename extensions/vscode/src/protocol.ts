@@ -164,8 +164,16 @@ export function safeExportFileName(value: unknown, kind: ExportKind): string | u
   return safe.slice(0, -extension.length).slice(0, 120 - extension.length) + suffix;
 }
 
+export function isWindowsStylePath(value: string): boolean {
+  return /^(?:\/?[A-Za-z]:[\\/]|\\\\)/.test(value);
+}
+
+export function normalizeUriPath(value: string): string {
+  return isWindowsStylePath(value) ? value.replaceAll("\\", "/") : value;
+}
+
 export function parentUriPath(value: string): string {
-  const normalized = value.replaceAll("\\", "/");
+  const normalized = normalizeUriPath(value);
   const index = normalized.lastIndexOf("/");
   if (index <= 0) {
     return "/";
