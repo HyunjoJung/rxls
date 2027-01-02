@@ -17,11 +17,11 @@
     "test:browser": "node tests/browser.mjs"
   },
   "dependencies": {
-    "lucide": "1.95.0"
+    "lucide": "1.96.0"
   },
   "devDependencies": {
     "playwright-core": "1.66.1",
-    "vite": "8.4.5"
+    "vite": "8.4.6"
   },
   "engines": {
     "node": ">=22.12.0"
