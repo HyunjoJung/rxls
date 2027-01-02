@@ -274,17 +274,80 @@ test("SVG validation allows embedded pixels and passive links only", () => {
 
   for (const svg of [
     '<svg><script>alert(1)</script></svg>',
+    '<svg><foreignObject><div>x</div></foreignObject></svg>',
+    '<svg><iframe src="https://evil.test"/></svg>',
+    '<svg><object data="https://evil.test"/></svg>',
+    '<svg><embed src="https://evil.test"/></svg>',
+    '<svg><animate attributeName="x"/></svg>',
+    '<svg><animateTransform attributeName="transform"/></svg>',
+    '<svg><set attributeName="fill" to="red"/></svg>',
+    '<svg><use href="#clip-0"/></svg>',
+    '<!DOCTYPE svg><svg></svg>',
+    '<?xml version="1.0"?><!DOCTYPE svg><svg></svg>',
+    '<svg><!DOCTYPE svg></svg>',
+    '<svg><!-- comment --></svg>',
+    '<svg><![CDATA[raw]]></svg>',
+    '<?xml-stylesheet type="text/xsl" href="evil.xsl"?><svg></svg>',
+    '<svg><?xml-stylesheet type="text/xsl" href="evil.xsl"?></svg>',
     '<svg><image href="https://example.com/pixel.png"/></svg>',
+    '<svg><image xlink:href="https://example.com/pixel.png"/></svg>',
     '<svg><a href="javascript:alert(1)"><text>x</text></a></svg>',
+    '<svg><a href="data:text/html,hi"><text>x</text></a></svg>',
     '<svg><a href="java&#x73;cript:alert(1)"><text>x</text></a></svg>',
     '<svg><a href="javascript&colon;alert(1)"><text>x</text></a></svg>',
     '<svg><rect fill="url(https://example.com/pattern.svg)"/></svg>',
+    '<svg><rect fill="url(#ok) url(https://example.com/pattern.svg)"/></svg>',
+    '<svg><rect fill="&#117;rl(https://example.com/pattern.svg)"/></svg>',
+    '<svg><rect fill="url(https://example.com/unclosed"/></svg>',
     '<svg><image href=data:image/png;base64,iVBORw0KGgo=/></svg>',
-    '<svg><rect onclick="alert(1)"/></svg>'
+    '<svg><rect onclick="alert(1)"/></svg>',
+    '<svg><text onload="alert(1)">hi</text></svg>',
+    '<svg><g style="fill:red"/></svg>',
+    '<svg><g src="https://evil.test/x"/></svg>',
+    '<svg><g xml:base="https://evil.test/"/></svg>',
+    '<svg><g aria-label="a>b" href="https://evil.test/x"/></svg>',
+    '<svg><g aria-label="a<script>"/></svg>',
+    '<svg><rect fill="red"onclick="alert(1)"/></svg>',
+    '<svg><rect fill="red" fill="blue"/></svg>',
+    '<svg><rect fill="red"</svg>',
+    '<svg><rect fill="red/></svg>',
+    '<svg><g xmlns="http://www.w3.org/1999/xhtml"/></svg>',
+    '<svg></svg><script>alert(1)</script>'
   ]) {
     assert.throws(
       () => validateSvgOutput(svg),
-      (error) => error.code === "unsafe_svg" || error.code === "external_svg_resource"
+      (error) => error.code === "unsafe_svg" || error.code === "external_svg_resource",
+      `expected rejection for: ${svg}`
+    );
+  }
+});
+
+test("SVG validation accepts benign spreadsheet text containing attribute-like tokens", () => {
+  const benignTextCases = [
+    "option one=1",
+    "read only=true",
+    "status online=yes",
+    "sale on_hold=1",
+    "css style=bold",
+    "image src=logo.png",
+    "see href=foo",
+    "a href='https://example.com'",
+    "note fill='url(http://x)'",
+    "unicode 한글 😀 one=1 style=bold"
+  ];
+  for (const text of benignTextCases) {
+    const attrSafe = text.replaceAll("&", "&amp;").replaceAll('"', "&quot;");
+    const svg = `<?xml version="1.0" encoding="UTF-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" width="100" height="20">
+  <title>${attrSafe}</title>
+  <defs><clipPath id="clip-0"><rect x="0" y="0" width="100" height="20"/></clipPath></defs>
+  <g role="text" aria-label="${attrSafe}" data-rxls-visible-label="${attrSafe}" clip-path="url(#clip-0)"><path d="M0 0L1 1"/></g>
+  <text x="2" y="14" clip-path="url(#clip-0)">${attrSafe}</text>
+</svg>`;
+    assert.equal(
+      validateSvgOutput(svg),
+      new TextEncoder().encode(svg).byteLength,
+      `expected benign SVG to pass for: ${text}`
     );
   }
 });

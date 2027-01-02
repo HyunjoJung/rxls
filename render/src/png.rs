@@ -82,27 +82,60 @@ fn render_print_page_png_impl(
     pixmap.fill(color(page.scene.background));
     let scale = dpi as f32 / 96.0;
     let base_transform = Transform::from_scale(scale, scale);
+    let mut scratch_mask = ScratchClipMask::new(width, height);
     draw_scene_nodes(
         &mut pixmap,
         &page.scene.nodes,
-        width,
-        height,
         dpi,
         scale,
         base_transform,
         None,
+        &mut scratch_mask,
         trace,
         0,
     )?;
-    let png = pixmap.encode_png().map_err(|_| RenderError::Backend {
-        reason: "png_encoding",
-    })?;
+    let png = encode_pixmap_png(pixmap)?;
     enforce(
         LimitKind::PngBytes,
         document.limits.max_png_bytes_per_page,
         png.len() as u64,
     )?;
     Ok(png)
+}
+
+fn encode_pixmap_png(pixmap: Pixmap) -> Result<Vec<u8>, RenderError> {
+    let width = pixmap.width();
+    let height = pixmap.height();
+    let mut rgba = pixmap.take();
+    for pixel in rgba.chunks_exact_mut(4) {
+        let alpha = pixel[3];
+        if alpha != 255 && alpha != 0 {
+            if let Some(color) =
+                tiny_skia::PremultipliedColorU8::from_rgba(pixel[0], pixel[1], pixel[2], alpha)
+            {
+                let demultiplied = color.demultiply();
+                pixel[0] = demultiplied.red();
+                pixel[1] = demultiplied.green();
+                pixel[2] = demultiplied.blue();
+                pixel[3] = demultiplied.alpha();
+            }
+        }
+    }
+    let mut encoded = Vec::new();
+    {
+        let mut encoder = png::Encoder::new(&mut encoded, width, height);
+        encoder.set_color(png::ColorType::Rgba);
+        encoder.set_depth(png::BitDepth::Eight);
+        let mut writer = encoder.write_header().map_err(|_| RenderError::Backend {
+            reason: "png_encoding",
+        })?;
+        writer
+            .write_image_data(&rgba)
+            .map_err(|_| RenderError::Backend {
+                reason: "png_encoding",
+            })?;
+    }
+    Ok(encoded)
 }
 
 fn node_command_count(node: &SceneNode, depth: usize) -> Result<u64, RenderError> {
@@ -142,19 +175,14 @@ fn node_command_count(node: &SceneNode, depth: usize) -> Result<u64, RenderError
 fn draw_scene_nodes(
     pixmap: &mut Pixmap,
     nodes: &[SceneNode],
-    width: u32,
-    height: u32,
     dpi: u32,
     scale: f32,
     base_transform: Transform,
     active_clip: Option<Rect>,
+    scratch_mask: &mut ScratchClipMask,
     mut trace: Option<&mut BackendGeometryTrace>,
     depth: usize,
 ) -> Result<(), RenderError> {
-    // A group clip is shared by every child. Build its page-sized raster mask
-    // once per recursion level instead of reallocating and refilling it for
-    // every rectangle, path, and image in a complex chart.
-    let active_mask = optional_clip_mask(width, height, active_clip, base_transform)?;
     for node in nodes {
         match node {
             SceneNode::ClipGroup(group) => {
@@ -173,12 +201,11 @@ fn draw_scene_nodes(
                 draw_scene_nodes(
                     pixmap,
                     &group.nodes,
-                    width,
-                    height,
                     dpi,
                     scale,
                     base_transform,
                     Some(nested_clip),
+                    scratch_mask,
                     trace.as_deref_mut(),
                     depth + 1,
                 )?;
@@ -190,9 +217,11 @@ fn draw_scene_nodes(
                 let Some(rect) = sk_rect(node.rect) else {
                     continue;
                 };
+                let active_mask =
+                    scratch_mask.prepare_optional(active_clip, scale, base_transform)?;
                 if let Some(fill) = node.fill {
                     let paint = solid_paint(fill, false);
-                    pixmap.fill_rect(rect, &paint, base_transform, active_mask.as_ref());
+                    pixmap.fill_rect(rect, &paint, base_transform, active_mask);
                 }
                 if let Some(stroke_color) = node.stroke {
                     let path = rect_path(node.rect)?;
@@ -201,13 +230,7 @@ fn draw_scene_nodes(
                         width: fixed_f32(node.stroke_width),
                         ..Stroke::default()
                     };
-                    pixmap.stroke_path(
-                        &path,
-                        &paint,
-                        &stroke,
-                        base_transform,
-                        active_mask.as_ref(),
-                    );
+                    pixmap.stroke_path(&path, &paint, &stroke, base_transform, active_mask);
                 }
                 if let Some(trace) = trace.as_deref_mut() {
                     trace.push(BackendNodeTrace::Rect(node.clone()));
@@ -220,23 +243,27 @@ fn draw_scene_nodes(
                 let Some(path) = builder.finish() else {
                     continue;
                 };
+                let active_mask =
+                    scratch_mask.prepare_optional(active_clip, scale, base_transform)?;
                 let paint = solid_paint(node.color, true);
                 let stroke = Stroke {
                     width: fixed_f32(node.width),
                     ..Stroke::default()
                 };
-                pixmap.stroke_path(&path, &paint, &stroke, base_transform, active_mask.as_ref());
+                pixmap.stroke_path(&path, &paint, &stroke, base_transform, active_mask);
                 if let Some(trace) = trace.as_deref_mut() {
                     trace.push(BackendNodeTrace::Line(node.clone()));
                 }
             }
             SceneNode::Path(node) => {
                 let mut path_trace = trace.is_some().then(|| BackendPathTraceBuilder::new(node));
+                let active_mask =
+                    scratch_mask.prepare_optional(active_clip, scale, base_transform)?;
                 draw_path_node(
                     pixmap,
                     node,
                     base_transform,
-                    active_mask.as_ref(),
+                    active_mask,
                     path_trace.as_mut(),
                 )?;
                 if let (Some(trace), Some(path_trace)) = (trace.as_deref_mut(), path_trace) {
@@ -246,7 +273,9 @@ fn draw_scene_nodes(
                 }
             }
             SceneNode::Image(node) => {
-                draw_image_node(pixmap, node, dpi, active_mask.as_ref())?;
+                let active_mask =
+                    scratch_mask.prepare_optional(active_clip, scale, base_transform)?;
+                draw_image_node(pixmap, node, dpi, active_mask)?;
                 if let Some(trace) = trace.as_deref_mut() {
                     trace.push(BackendNodeTrace::Image(backend_image_trace(node)));
                 }
@@ -258,7 +287,7 @@ fn draw_scene_nodes(
                     Some(active_clip) => intersect_rects(active_clip, node.clip_bounds)?,
                     None => normalize_clip(node.clip_bounds),
                 };
-                let mask = clip_mask(width, height, effective_clip, base_transform)?;
+                let mask = scratch_mask.prepare(effective_clip, scale, base_transform)?;
                 if let Some(trace) = glyph_trace.as_mut() {
                     trace.record_clip(node.clip_bounds).map_err(trace_error)?;
                     // PNG cannot serialize an interactive annotation, but it
@@ -297,7 +326,7 @@ fn draw_scene_nodes(
                         Ok(())
                     })? {
                         let paint = solid_paint(span.color, true);
-                        pixmap.fill_path(&path, &paint, FillRule::Winding, transform, Some(&mask));
+                        pixmap.fill_path(&path, &paint, FillRule::Winding, transform, Some(mask));
                     }
                 }
                 for line in &node.decorations {
@@ -315,7 +344,7 @@ fn draw_scene_nodes(
                             &decoration_paint,
                             &stroke,
                             transform,
-                            Some(&mask),
+                            Some(mask),
                         );
                         if let Some(trace) = glyph_trace.as_mut() {
                             trace.record_decoration(line).map_err(trace_error)?;
@@ -602,31 +631,144 @@ fn intersect_rects(left: Rect, right: Rect) -> Result<Rect, RenderError> {
     })
 }
 
-fn optional_clip_mask(
-    width: u32,
-    height: u32,
-    rect: Option<Rect>,
-    transform: Transform,
-) -> Result<Option<Mask>, RenderError> {
-    rect.map(|rect| clip_mask(width, height, rect, transform))
-        .transpose()
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct DirtyPixelRect {
+    x0: usize,
+    y0: usize,
+    x1: usize,
+    y1: usize,
 }
 
-fn clip_mask(
+/// Reusable page-sized raster clip mask.
+///
+/// At most one [`Mask`] is allocated per PNG page regardless of `GlyphRun`
+/// count or `ClipGroup` nesting depth. Clearing only the previously rasterized
+/// clip's conservative pixel bounding box keeps per-cell updates proportional
+/// to the clip area rather than the full page.
+struct ScratchClipMask {
     width: u32,
     height: u32,
-    rect: Rect,
-    transform: Transform,
-) -> Result<Mask, RenderError> {
-    let mut mask = Mask::new(width, height).ok_or(RenderError::Backend {
-        reason: "png_clip_allocation",
-    })?;
-    if rect.width.raw() <= 0 || rect.height.raw() <= 0 {
-        return Ok(mask);
+    mask: Option<Mask>,
+    current_clip: Option<Rect>,
+    dirty: Option<DirtyPixelRect>,
+    #[cfg(test)]
+    allocations: usize,
+}
+
+impl ScratchClipMask {
+    fn new(width: u32, height: u32) -> Self {
+        Self {
+            width,
+            height,
+            mask: None,
+            current_clip: None,
+            dirty: None,
+            #[cfg(test)]
+            allocations: 0,
+        }
     }
-    let path = rect_path(rect)?;
-    mask.fill_path(&path, FillRule::Winding, false, transform);
-    Ok(mask)
+
+    fn prepare_optional(
+        &mut self,
+        rect: Option<Rect>,
+        scale: f32,
+        transform: Transform,
+    ) -> Result<Option<&Mask>, RenderError> {
+        rect.map(|rect| self.prepare(rect, scale, transform))
+            .transpose()
+    }
+
+    fn prepare(
+        &mut self,
+        rect: Rect,
+        scale: f32,
+        transform: Transform,
+    ) -> Result<&Mask, RenderError> {
+        let normalized = if rect.width.raw() <= 0 || rect.height.raw() <= 0 {
+            Rect {
+                x: Fixed::ZERO,
+                y: Fixed::ZERO,
+                width: Fixed::ZERO,
+                height: Fixed::ZERO,
+            }
+        } else {
+            rect
+        };
+        if self.current_clip != Some(normalized) || self.mask.is_none() {
+            let path = if normalized.width.raw() > 0 && normalized.height.raw() > 0 {
+                Some(rect_path(normalized)?)
+            } else {
+                None
+            };
+            let mask = match self.mask.as_mut() {
+                Some(mask) => mask,
+                None => {
+                    let mask = Mask::new(self.width, self.height).ok_or(RenderError::Backend {
+                        reason: "png_clip_allocation",
+                    })?;
+                    #[cfg(test)]
+                    {
+                        self.allocations += 1;
+                    }
+                    self.mask.insert(mask)
+                }
+            };
+            if let Some(dirty) = self.dirty.take() {
+                let stride = self.width as usize;
+                let data = mask.data_mut();
+                for y in dirty.y0..dirty.y1 {
+                    let row_start = y * stride;
+                    data[row_start + dirty.x0..row_start + dirty.x1].fill(0);
+                }
+            }
+            if let Some(path) = path {
+                mask.fill_path(&path, FillRule::Winding, false, transform);
+                self.dirty = Some(dirty_pixel_rect(normalized, scale, self.width, self.height));
+            }
+            self.current_clip = Some(normalized);
+        }
+        self.mask.as_ref().ok_or(RenderError::Backend {
+            reason: "png_clip_allocation",
+        })
+    }
+}
+
+fn dirty_pixel_rect(rect: Rect, scale: f32, width: u32, height: u32) -> DirtyPixelRect {
+    let x0 = fixed_f32(rect.x) * scale;
+    let y0 = fixed_f32(rect.y) * scale;
+    let x1 = fixed_f32(Fixed::from_raw(
+        rect.x.raw().saturating_add(rect.width.raw()),
+    )) * scale;
+    let y1 = fixed_f32(Fixed::from_raw(
+        rect.y.raw().saturating_add(rect.height.raw()),
+    )) * scale;
+    if !(x0.is_finite() && y0.is_finite() && x1.is_finite() && y1.is_finite()) {
+        return DirtyPixelRect {
+            x0: 0,
+            y0: 0,
+            x1: width as usize,
+            y1: height as usize,
+        };
+    }
+    let clamp = |value: f32, bound: u32| -> usize {
+        if value <= 0.0 {
+            0
+        } else if value >= bound as f32 {
+            bound as usize
+        } else {
+            value as usize
+        }
+    };
+    let left = clamp(x0.floor() - 2.0, width);
+    let top = clamp(y0.floor() - 2.0, height);
+    let right = clamp(x1.ceil() + 2.0, width).max(left);
+    let bottom = clamp(y1.ceil() + 2.0, height).max(top);
+    DirtyPixelRect {
+        x0: left,
+        y0: top,
+        x1: right,
+        y1: bottom,
+    }
 }
 
 fn glyph_transform(scale: f32, degrees: i16, pivot_x: Fixed, pivot_y: Fixed) -> Transform {
@@ -745,5 +887,298 @@ mod tests {
         assert_eq!(pixel.red(), 255);
         assert!((126..=128).contains(&pixel.green()));
         assert!((126..=128).contains(&pixel.blue()));
+    }
+
+    fn test_glyph_run(
+        text: &str,
+        clip_bounds: Rect,
+        rect_x: i64,
+        rect_y: i64,
+        color: Rgb,
+        rotation_degrees: i16,
+    ) -> crate::scene::GlyphRunNode {
+        let x0 = Fixed::from_pixels(rect_x);
+        let y0 = Fixed::from_pixels(rect_y);
+        let x1 = Fixed::from_pixels(rect_x + 12);
+        let y1 = Fixed::from_pixels(rect_y + 10);
+        let commands = vec![
+            PathCommand::MoveTo { x: x0, y: y0 },
+            PathCommand::LineTo { x: x1, y: y0 },
+            PathCommand::LineTo { x: x1, y: y1 },
+            PathCommand::LineTo { x: x0, y: y1 },
+            PathCommand::Close,
+        ];
+        let node = crate::scene::GlyphRunNode {
+            text: text.to_string(),
+            clip_bounds,
+            commands,
+            clusters: vec![crate::scene::GlyphCluster {
+                source_start: 0,
+                source_end: text.len() as u64,
+                command_start: 0,
+                command_end: 5,
+            }],
+            cluster_metrics: Vec::new(),
+            semantic_groups: Vec::new(),
+            paints: vec![crate::scene::GlyphPaint {
+                command_start: 0,
+                command_end: 5,
+                color,
+            }],
+            decorations: vec![crate::scene::LineNode {
+                x1: x0,
+                y1,
+                x2: x1,
+                y2: y1,
+                color,
+                width: Fixed::from_pixels(1),
+            }],
+            color,
+            rotation_degrees,
+            pivot_x: x0,
+            pivot_y: y0,
+            hyperlink: None,
+            glyphs: Vec::new(),
+            font_faces: Vec::new(),
+        };
+        assert!(node.metadata_is_valid());
+        node
+    }
+
+    fn fresh_clip_mask(width: u32, height: u32, rect: Rect, transform: Transform) -> Mask {
+        let mut mask = Mask::new(width, height).unwrap();
+        if rect.width.raw() > 0 && rect.height.raw() > 0 {
+            let path = rect_path(rect).unwrap();
+            mask.fill_path(&path, FillRule::Winding, false, transform);
+        }
+        mask
+    }
+
+    fn draw_reference_fresh_masks(
+        pixmap: &mut Pixmap,
+        nodes: &[SceneNode],
+        width: u32,
+        height: u32,
+        scale: f32,
+        base_transform: Transform,
+        active_clip: Option<Rect>,
+    ) {
+        let active_mask =
+            active_clip.map(|clip| fresh_clip_mask(width, height, clip, base_transform));
+        for node in nodes {
+            match node {
+                SceneNode::ClipGroup(group) => {
+                    let nested = match active_clip {
+                        Some(active) => intersect_rects(active, group.clip).unwrap(),
+                        None => normalize_clip(group.clip),
+                    };
+                    draw_reference_fresh_masks(
+                        pixmap,
+                        &group.nodes,
+                        width,
+                        height,
+                        scale,
+                        base_transform,
+                        Some(nested),
+                    );
+                }
+                SceneNode::Rect(node) => {
+                    let rect = sk_rect(node.rect).unwrap();
+                    if let Some(fill) = node.fill {
+                        pixmap.fill_rect(
+                            rect,
+                            &solid_paint(fill, false),
+                            base_transform,
+                            active_mask.as_ref(),
+                        );
+                    }
+                }
+                SceneNode::GlyphRun(node) => {
+                    let effective = match active_clip {
+                        Some(active) => intersect_rects(active, node.clip_bounds).unwrap(),
+                        None => normalize_clip(node.clip_bounds),
+                    };
+                    let mask = fresh_clip_mask(width, height, effective, base_transform);
+                    let transform =
+                        glyph_transform(scale, node.rotation_degrees, node.pivot_x, node.pivot_y);
+                    for span in &node.paints {
+                        let commands =
+                            &node.commands[span.command_start as usize..span.command_end as usize];
+                        if let Some(path) = scene_path_with_trace(commands, |_, _| Ok(())).unwrap()
+                        {
+                            pixmap.fill_path(
+                                &path,
+                                &solid_paint(span.color, true),
+                                FillRule::Winding,
+                                transform,
+                                Some(&mask),
+                            );
+                        }
+                    }
+                    for line in &node.decorations {
+                        let mut builder = PathBuilder::new();
+                        builder.move_to(fixed_f32(line.x1), fixed_f32(line.y1));
+                        builder.line_to(fixed_f32(line.x2), fixed_f32(line.y2));
+                        if let Some(path) = builder.finish() {
+                            pixmap.stroke_path(
+                                &path,
+                                &solid_paint(line.color, true),
+                                &Stroke {
+                                    width: fixed_f32(line.width),
+                                    ..Stroke::default()
+                                },
+                                transform,
+                                Some(&mask),
+                            );
+                        }
+                    }
+                }
+                _ => unreachable!("test uses only ClipGroup, Rect, and GlyphRun"),
+            }
+        }
+    }
+
+    #[test]
+    fn scratch_clip_mask_matches_fresh_masks_and_allocates_once() {
+        let mut deeply_nested = vec![SceneNode::GlyphRun(test_glyph_run(
+            "deep",
+            Rect {
+                x: Fixed::from_pixels(20),
+                y: Fixed::from_pixels(20),
+                width: Fixed::from_pixels(16),
+                height: Fixed::from_pixels(12),
+            },
+            18,
+            18,
+            Rgb::new(0, 120, 200),
+            15,
+        ))];
+        for depth in 0..24 {
+            deeply_nested = vec![SceneNode::ClipGroup(crate::scene::ClipGroupNode {
+                clip: Rect {
+                    x: Fixed::from_pixels(4 + depth / 4),
+                    y: Fixed::from_pixels(4 + depth / 4),
+                    width: Fixed::from_pixels(40 - depth / 2),
+                    height: Fixed::from_pixels(40 - depth / 2),
+                },
+                nodes: deeply_nested,
+            })];
+        }
+        let nodes = vec![
+            SceneNode::GlyphRun(test_glyph_run(
+                "cell-a",
+                Rect {
+                    x: Fixed::from_pixels(2),
+                    y: Fixed::from_pixels(2),
+                    width: Fixed::from_pixels(8),
+                    height: Fixed::from_pixels(8),
+                },
+                0,
+                0,
+                Rgb::new(200, 20, 20),
+                0,
+            )),
+            SceneNode::ClipGroup(crate::scene::ClipGroupNode {
+                clip: Rect {
+                    x: Fixed::from_pixels(10),
+                    y: Fixed::from_pixels(10),
+                    width: Fixed::from_pixels(20),
+                    height: Fixed::from_pixels(20),
+                },
+                nodes: vec![
+                    SceneNode::Rect(crate::scene::RectNode {
+                        rect: Rect {
+                            x: Fixed::from_pixels(5),
+                            y: Fixed::from_pixels(5),
+                            width: Fixed::from_pixels(30),
+                            height: Fixed::from_pixels(30),
+                        },
+                        fill: Some(Rgb::new(220, 235, 250)),
+                        stroke: None,
+                        stroke_width: Fixed::ZERO,
+                    }),
+                    SceneNode::GlyphRun(test_glyph_run(
+                        "clipped",
+                        Rect {
+                            x: Fixed::from_pixels(14),
+                            y: Fixed::from_pixels(14),
+                            width: Fixed::from_pixels(10),
+                            height: Fixed::from_pixels(8),
+                        },
+                        12,
+                        12,
+                        Rgb::new(10, 140, 40),
+                        0,
+                    )),
+                    SceneNode::ClipGroup(crate::scene::ClipGroupNode {
+                        // Disjoint intersection produces an empty clip.
+                        clip: Rect {
+                            x: Fixed::from_pixels(40),
+                            y: Fixed::from_pixels(40),
+                            width: Fixed::from_pixels(10),
+                            height: Fixed::from_pixels(10),
+                        },
+                        nodes: vec![SceneNode::GlyphRun(test_glyph_run(
+                            "invisible",
+                            Rect {
+                                x: Fixed::from_pixels(40),
+                                y: Fixed::from_pixels(40),
+                                width: Fixed::from_pixels(10),
+                                height: Fixed::from_pixels(10),
+                            },
+                            40,
+                            40,
+                            Rgb::new(255, 0, 255),
+                            0,
+                        ))],
+                    }),
+                ],
+            }),
+            deeply_nested.pop().unwrap(),
+        ];
+
+        let dpi = 144_u32;
+        let scale = dpi as f32 / 96.0;
+        let width = 96_u32;
+        let height = 96_u32;
+        let transform = Transform::from_scale(scale, scale);
+
+        let mut actual = Pixmap::new(width, height).unwrap();
+        actual.fill(tiny_skia::Color::WHITE);
+        let mut scratch = ScratchClipMask::new(width, height);
+        draw_scene_nodes(
+            &mut actual,
+            &nodes,
+            dpi,
+            scale,
+            transform,
+            None,
+            &mut scratch,
+            None,
+            0,
+        )
+        .unwrap();
+
+        let mut expected = Pixmap::new(width, height).unwrap();
+        expected.fill(tiny_skia::Color::WHITE);
+        draw_reference_fresh_masks(&mut expected, &nodes, width, height, scale, transform, None);
+
+        assert_eq!(actual.data(), expected.data());
+        assert_eq!(scratch.allocations, 1);
+
+        // Clearing the final dirty rect via an empty clip must leave zero stale bytes.
+        let cleared = scratch
+            .prepare(
+                Rect {
+                    x: Fixed::ZERO,
+                    y: Fixed::ZERO,
+                    width: Fixed::ZERO,
+                    height: Fixed::ZERO,
+                },
+                scale,
+                transform,
+            )
+            .unwrap();
+        assert!(cleared.data().iter().all(|&byte| byte == 0));
     }
 }

@@ -38,9 +38,12 @@ pub(crate) fn decode_image(
         peak,
     )?;
 
+    let remaining_decoded_bytes = limits
+        .max_decoded_media_bytes
+        .saturating_sub(*retained_decoded_bytes);
     let decoded = match image.format {
-        ImageFmt::Png => decode_png(&image.data, limits.max_decoded_media_bytes),
-        ImageFmt::Jpeg => decode_jpeg(&image.data, limits.max_decoded_media_bytes),
+        ImageFmt::Png => decode_png(&image.data, remaining_decoded_bytes),
+        ImageFmt::Jpeg => decode_jpeg(&image.data, remaining_decoded_bytes),
     };
     let Some(decoded) = decoded else {
         return Ok(None);
@@ -80,7 +83,9 @@ fn jpeg_dimensions(data: &[u8]) -> Option<(u32, u32)> {
     let mut decoder = jpeg_decoder::Decoder::new(Cursor::new(data));
     decoder.read_info().ok()?;
     let info = decoder.info()?;
-    Some((u32::from(info.width), u32::from(info.height)))
+    // Reject DNL (Define Number of Lines) streams with height == 0 or zero
+    // width during preflight so they cannot bypass dimension/pixel/budget caps.
+    (info.width != 0 && info.height != 0).then_some((u32::from(info.width), u32::from(info.height)))
 }
 
 fn preflight_dimensions(
@@ -114,7 +119,7 @@ fn decode_png(data: &[u8], max_decoded_bytes: u64) -> Option<DecodedImage> {
     let mut buffer = vec![0_u8; reader.output_buffer_size()?];
     let output = reader.next_frame(&mut buffer).ok()?;
     buffer.truncate(output.buffer_size());
-    let rgba = expand_png_rgba(&buffer, output.color_type)?;
+    let rgba = expand_png_rgba(buffer, output.color_type)?;
     Some(DecodedImage {
         width: output.width,
         height: output.height,
@@ -122,13 +127,16 @@ fn decode_png(data: &[u8], max_decoded_bytes: u64) -> Option<DecodedImage> {
     })
 }
 
-fn expand_png_rgba(bytes: &[u8], color: png::ColorType) -> Option<Vec<u8>> {
+fn expand_png_rgba(bytes: Vec<u8>, color: png::ColorType) -> Option<Vec<u8>> {
+    if color == png::ColorType::Rgba {
+        return bytes.len().is_multiple_of(4).then_some(bytes);
+    }
     let channels = match color {
         png::ColorType::Grayscale => 1,
         png::ColorType::Rgb => 3,
         png::ColorType::Indexed => return None,
         png::ColorType::GrayscaleAlpha => 2,
-        png::ColorType::Rgba => 4,
+        png::ColorType::Rgba => unreachable!("handled above"),
     };
     if !bytes.len().is_multiple_of(channels) {
         return None;
@@ -144,8 +152,7 @@ fn expand_png_rgba(bytes: &[u8], color: png::ColorType) -> Option<Vec<u8>> {
             png::ColorType::GrayscaleAlpha => {
                 rgba.extend_from_slice(&[pixel[0], pixel[0], pixel[0], pixel[1]]);
             }
-            png::ColorType::Rgba => rgba.extend_from_slice(pixel),
-            png::ColorType::Indexed => return None,
+            png::ColorType::Rgba | png::ColorType::Indexed => return None,
         }
     }
     Some(rgba)
@@ -309,5 +316,58 @@ mod tests {
             })
         );
         assert_eq!(retained, 0);
+    }
+
+    #[test]
+    fn jpeg_dnl_zero_height_is_rejected_during_preflight() {
+        // Minimal JPEG SOI + SOF0 frame header declaring width=16, height=0 (DNL).
+        let sof0 = [
+            0xFF, 0xD8, // SOI
+            0xFF, 0xC0, // SOF0
+            0x00, 0x0B, // length = 11 (1 component)
+            0x08, // 8-bit sample precision
+            0x00, 0x00, // height = 0 (DNL)
+            0x00, 0x10, // width = 16
+            0x01, // 1 component
+            0x01, 0x11, 0x00, // component id=1, sampling=1x1, quant=0
+            0xFF, 0xD9, // EOI
+        ];
+        assert_eq!(jpeg_dimensions(&sof0), None);
+        let image = Image::new(sof0.to_vec(), ImageFmt::Jpeg, (0, 0));
+        let mut retained = 0;
+        assert_eq!(
+            decode_image(&image, None, &RenderLimits::default(), &mut retained),
+            Ok(None)
+        );
+        assert_eq!(retained, 0);
+    }
+
+    #[test]
+    fn cumulative_decoded_media_budget_enforces_remaining_limit() {
+        let source = vec![200_u8; 4 * 4 * 4]; // 64 RGBA bytes
+        let encoded = rgba_png(4, 4, &source);
+        let image = Image::new(encoded, ImageFmt::Png, (0, 0));
+
+        let limits = RenderLimits {
+            max_decoded_media_bytes: 100,
+            ..RenderLimits::default()
+        };
+        let mut retained = 0;
+        let first = decode_image(&image, None, &limits, &mut retained)
+            .unwrap()
+            .unwrap();
+        assert_eq!(first.rgba, source);
+        assert_eq!(retained, 64);
+
+        // Second identical image requires 64 + 64 = 128 > 100 and must fail cleanly.
+        assert_eq!(
+            decode_image(&image, None, &limits, &mut retained),
+            Err(RenderError::LimitExceeded {
+                kind: LimitKind::DecodedMediaBytes,
+                limit: 100,
+                actual: 128,
+            })
+        );
+        assert_eq!(retained, 64);
     }
 }

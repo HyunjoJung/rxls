@@ -42,6 +42,17 @@ const SAFE_SVG_ELEMENTS = new Set([
   "a",
   "text"
 ]);
+const URL_REFERENCE_ATTRIBUTES = new Set([
+  "clip-path",
+  "fill",
+  "stroke",
+  "filter",
+  "mask",
+  "marker-start",
+  "marker-mid",
+  "marker-end",
+  "cursor"
+]);
 const OPERATIONS = new Set([
   "viewport-capabilities",
   "prepare-viewport",
@@ -572,23 +583,246 @@ export function validateSvgOutput(svg, maxBytes = MAX_OUTPUT_BYTES) {
   if (typeof svg !== "string") {
     throw new RenderProtocolError("invalid_svg", "renderer returned non-text SVG", "output");
   }
-  const bytes = new TextEncoder().encode(svg).byteLength;
   const limit = Math.min(validatedOutputLimit(maxBytes), MAX_OUTPUT_BYTES);
+  const bytes = utf8ByteLength(svg);
   if (bytes > limit) {
     throw limitError("outputBytes", limit, bytes, "output");
   }
-  const trimmed = svg.trim();
-  if (
-    !/^(?:<\?xml\s[^>]*\?>\s*)?<svg\b/i.test(trimmed) ||
-    !/<\/svg>\s*$/i.test(trimmed)
-  ) {
+
+  let pos = 0;
+  let end = svg.length;
+  while (pos < end && isXmlWhitespace(svg.charCodeAt(pos))) {
+    pos += 1;
+  }
+  while (end > pos && isXmlWhitespace(svg.charCodeAt(end - 1))) {
+    end -= 1;
+  }
+  if (pos >= end) {
     throw new RenderProtocolError("invalid_svg", "renderer returned invalid SVG", "output");
   }
+
+  // Permit only an optional leading XML declaration `<?xml ...?>`.
+  if (svg.startsWith("<?", pos)) {
+    if (
+      end - pos < 7 ||
+      svg.slice(pos, pos + 5).toLowerCase() !== "<?xml" ||
+      !isXmlWhitespace(svg.charCodeAt(pos + 5))
+    ) {
+      throw new RenderProtocolError(
+        "unsafe_svg",
+        "SVG contains active content or an external-resource surface",
+        "output"
+      );
+    }
+    const declEnd = svg.indexOf("?>", pos + 6);
+    if (declEnd === -1 || declEnd >= end) {
+      throw new RenderProtocolError("invalid_svg", "renderer returned invalid SVG", "output");
+    }
+    for (let index = pos + 6; index < declEnd; index += 1) {
+      const code = svg.charCodeAt(index);
+      if (code === 60 || code === 62) {
+        throw new RenderProtocolError(
+          "unsafe_svg",
+          "SVG contains active content or an external-resource surface",
+          "output"
+        );
+      }
+    }
+    pos = declEnd + 2;
+    while (pos < end && isXmlWhitespace(svg.charCodeAt(pos))) {
+      pos += 1;
+    }
+  }
+
+  if (pos >= end || svg.charCodeAt(pos) !== 60) {
+    throw new RenderProtocolError("invalid_svg", "renderer returned invalid SVG", "output");
+  }
+
+  const tagStack = [];
+  let rootOpened = false;
+  let rootClosed = false;
+
+  while (pos < end) {
+    if (rootClosed) {
+      if (svg.charCodeAt(pos) === 60) {
+        throw new RenderProtocolError(
+          "unsafe_svg",
+          "SVG contains unexpected markup after the root element",
+          "output"
+        );
+      }
+      throw new RenderProtocolError("invalid_svg", "renderer returned invalid SVG", "output");
+    }
+
+    if (svg.charCodeAt(pos) !== 60) {
+      const nextTag = svg.indexOf("<", pos);
+      pos = nextTag === -1 || nextTag > end ? end : nextTag;
+      continue;
+    }
+
+    if (pos + 1 >= end) {
+      throw new RenderProtocolError("unsafe_svg", "SVG contains an unclosed tag", "output");
+    }
+    const lead = svg.charCodeAt(pos + 1);
+    if (lead === 33 || lead === 63) {
+      throw new RenderProtocolError(
+        "unsafe_svg",
+        "SVG contains active content or an external-resource surface",
+        "output"
+      );
+    }
+
+    if (lead === 47) {
+      pos += 2;
+      const nameStart = pos;
+      if (pos >= end || !isAsciiLetter(svg.charCodeAt(pos))) {
+        throw new RenderProtocolError("unsafe_svg", "SVG contains a malformed closing tag", "output");
+      }
+      pos += 1;
+      while (pos < end && isTagNameChar(svg.charCodeAt(pos))) {
+        pos += 1;
+      }
+      const rawTagName = svg.slice(nameStart, pos);
+      const tagLower = rawTagName.toLowerCase();
+      if (!SAFE_SVG_ELEMENTS.has(tagLower)) {
+        throw new RenderProtocolError(
+          "unsafe_svg",
+          "SVG contains an element outside the renderer allowlist",
+          "output"
+        );
+      }
+      while (pos < end && isXmlWhitespace(svg.charCodeAt(pos))) {
+        pos += 1;
+      }
+      if (pos >= end || svg.charCodeAt(pos) !== 62) {
+        throw new RenderProtocolError("unsafe_svg", "SVG contains a malformed closing tag", "output");
+      }
+      pos += 1;
+      if (tagStack.length === 0 || tagStack.pop() !== rawTagName) {
+        throw new RenderProtocolError("invalid_svg", "renderer returned invalid SVG", "output");
+      }
+      if (tagStack.length === 0) {
+        rootClosed = true;
+      }
+      continue;
+    }
+
+    pos += 1;
+    const nameStart = pos;
+    if (pos >= end || !isAsciiLetter(svg.charCodeAt(pos))) {
+      throw new RenderProtocolError("unsafe_svg", "SVG contains a malformed tag", "output");
+    }
+    pos += 1;
+    while (pos < end && isTagNameChar(svg.charCodeAt(pos))) {
+      pos += 1;
+    }
+    const rawTagName = svg.slice(nameStart, pos);
+    const tagLower = rawTagName.toLowerCase();
+    if (!SAFE_SVG_ELEMENTS.has(tagLower)) {
+      throw new RenderProtocolError(
+        "unsafe_svg",
+        "SVG contains an element outside the renderer allowlist",
+        "output"
+      );
+    }
+    if (!rootOpened) {
+      if (tagLower !== "svg") {
+        throw new RenderProtocolError("invalid_svg", "renderer returned invalid SVG", "output");
+      }
+      rootOpened = true;
+    }
+
+    const seenAttributes = new Set();
+    while (true) {
+      const wsStart = pos;
+      while (pos < end && isXmlWhitespace(svg.charCodeAt(pos))) {
+        pos += 1;
+      }
+      const hadWhitespace = pos > wsStart;
+      if (pos >= end) {
+        throw new RenderProtocolError("unsafe_svg", "SVG contains an unclosed tag", "output");
+      }
+      const code = svg.charCodeAt(pos);
+      if (code === 62) {
+        pos += 1;
+        tagStack.push(rawTagName);
+        break;
+      }
+      if (code === 47) {
+        if (pos + 1 >= end || svg.charCodeAt(pos + 1) !== 62) {
+          throw new RenderProtocolError("unsafe_svg", "SVG contains a malformed self-closing tag", "output");
+        }
+        pos += 2;
+        if (tagStack.length === 0) {
+          throw new RenderProtocolError("invalid_svg", "renderer returned invalid SVG", "output");
+        }
+        break;
+      }
+      if (!hadWhitespace) {
+        throw new RenderProtocolError("unsafe_svg", "SVG attributes must be separated by whitespace", "output");
+      }
+      const attrStart = pos;
+      if (!isAttrNameStart(code)) {
+        throw new RenderProtocolError("unsafe_svg", "SVG contains a malformed attribute name", "output");
+      }
+      pos += 1;
+      while (pos < end && isAttrNameChar(svg.charCodeAt(pos))) {
+        pos += 1;
+      }
+      const attrLower = svg.slice(attrStart, pos).toLowerCase();
+      if (seenAttributes.has(attrLower)) {
+        throw new RenderProtocolError("unsafe_svg", "SVG contains duplicate attributes", "output");
+      }
+      seenAttributes.add(attrLower);
+      while (pos < end && isXmlWhitespace(svg.charCodeAt(pos))) {
+        pos += 1;
+      }
+      if (pos >= end || svg.charCodeAt(pos) !== 61) {
+        throw new RenderProtocolError("unsafe_svg", "SVG attributes must have quoted values", "output");
+      }
+      pos += 1;
+      while (pos < end && isXmlWhitespace(svg.charCodeAt(pos))) {
+        pos += 1;
+      }
+      if (pos >= end) {
+        throw new RenderProtocolError("unsafe_svg", "SVG contains an unclosed attribute", "output");
+      }
+      const quote = svg.charCodeAt(pos);
+      if (quote !== 34 && quote !== 39) {
+        throw new RenderProtocolError("unsafe_svg", "SVG attribute values must be quoted", "output");
+      }
+      pos += 1;
+      const valueStart = pos;
+      while (pos < end && svg.charCodeAt(pos) !== quote) {
+        if (svg.charCodeAt(pos) === 60) {
+          throw new RenderProtocolError("unsafe_svg", "SVG attribute values must not contain '<'", "output");
+        }
+        pos += 1;
+      }
+      if (pos >= end) {
+        throw new RenderProtocolError("unsafe_svg", "SVG contains an unclosed attribute value", "output");
+      }
+      const attrValue = svg.slice(valueStart, pos);
+      pos += 1;
+      validateSvgAttribute(tagLower, attrLower, attrValue);
+    }
+  }
+
+  if (!rootOpened || !rootClosed || tagStack.length !== 0) {
+    throw new RenderProtocolError("invalid_svg", "renderer returned invalid SVG", "output");
+  }
+  return bytes;
+}
+
+function validateSvgAttribute(tagLower, attrLower, attrValue) {
   if (
-    /<!DOCTYPE|<!ENTITY|<!\[CDATA|<!--|<\?xml-stylesheet/i.test(
-      trimmed
-    ) ||
-    /\s(?:on[a-z][a-z0-9_-]*|style|src|xml:base)\s*=/i.test(trimmed)
+    attrLower.startsWith("on") ||
+    attrLower === "style" ||
+    attrLower === "src" ||
+    attrLower === "xml:base" ||
+    attrLower === "srcdoc" ||
+    attrLower === "formaction" ||
+    (attrLower.startsWith("xlink:") && attrLower !== "xlink:href")
   ) {
     throw new RenderProtocolError(
       "unsafe_svg",
@@ -596,59 +830,155 @@ export function validateSvgOutput(svg, maxBytes = MAX_OUTPUT_BYTES) {
       "output"
     );
   }
-  for (const tag of trimmed.matchAll(/<\/?\s*([A-Za-z][A-Za-z0-9:-]*)\b/g)) {
-    if (!SAFE_SVG_ELEMENTS.has(tag[1].toLowerCase())) {
+  if (attrLower === "xmlns") {
+    if (attrValue !== "http://www.w3.org/2000/svg") {
       throw new RenderProtocolError(
         "unsafe_svg",
-        "SVG contains an element outside the renderer allowlist",
+        "SVG namespace declaration must target SVG",
         "output"
       );
     }
+    return;
   }
-
-  const hrefAssignments = [...trimmed.matchAll(/\b(?:href|xlink:href)\s*=/gi)].length;
-  const hrefs = [...trimmed.matchAll(/\b(?:href|xlink:href)\s*=\s*(["'])(.*?)\1/gis)];
-  if (hrefAssignments !== hrefs.length) {
-    throw new RenderProtocolError("unsafe_svg", "SVG href values must be quoted", "output");
+  if (attrLower.startsWith("xmlns:")) {
+    if (attrLower !== "xmlns:xlink" || attrValue !== "http://www.w3.org/1999/xlink") {
+      throw new RenderProtocolError(
+        "unsafe_svg",
+        "SVG contains an unsupported namespace declaration",
+        "output"
+      );
+    }
+    return;
   }
-  for (const href of hrefs) {
-    const tagStart = trimmed.lastIndexOf("<", href.index);
-    const tag = /^<\s*([A-Za-z][A-Za-z0-9:-]*)/.exec(trimmed.slice(tagStart, href.index));
-    const tagName = tag?.[1]?.toLowerCase();
-    const value = href[2];
-    if (tagName === "image") {
-      if (!isEmbeddedPng(value)) {
+  if (attrLower === "href" || attrLower === "xlink:href") {
+    if (tagLower === "image") {
+      if (!isEmbeddedPng(attrValue)) {
         throw new RenderProtocolError(
           "external_svg_resource",
           "SVG images must be embedded PNG data",
           "output"
         );
       }
-      continue;
+      return;
     }
-    if (tagName !== "a" || !isSafeHyperlink(value)) {
+    if (tagLower !== "a" || !isSafeHyperlink(attrValue)) {
       throw new RenderProtocolError(
         "external_svg_resource",
         "SVG resource references are not allowed",
         "output"
       );
     }
+    return;
   }
-
-  for (const attribute of trimmed.matchAll(
-    /\s(?:clip-path|fill|stroke|filter|mask|marker-start|marker-mid|marker-end|cursor)\s*=\s*(["'])(.*?)\1/gis
-  )) {
-    for (const match of attribute[2].matchAll(/url\s*\(\s*(["']?)(.*?)\1\s*\)/gis)) {
-      if (!/^#[A-Za-z_][A-Za-z0-9_.:-]*$/.test(match[2])) {
+  if (URL_REFERENCE_ATTRIBUTES.has(attrLower)) {
+    if (attrValue.includes("&")) {
+      throw new RenderProtocolError(
+        "external_svg_resource",
+        "SVG URL references must target an in-document fragment",
+        "output"
+      );
+    }
+    const lowerValue = attrValue.toLowerCase();
+    let searchFrom = 0;
+    while (true) {
+      const urlStart = lowerValue.indexOf("url", searchFrom);
+      if (urlStart === -1) {
+        break;
+      }
+      let paren = urlStart + 3;
+      while (paren < lowerValue.length && isXmlWhitespace(lowerValue.charCodeAt(paren))) {
+        paren += 1;
+      }
+      if (paren >= lowerValue.length || lowerValue.charCodeAt(paren) !== 40) {
+        searchFrom = urlStart + 3;
+        continue;
+      }
+      const close = attrValue.indexOf(")", paren + 1);
+      if (close === -1) {
         throw new RenderProtocolError(
           "external_svg_resource",
           "SVG URL references must target an in-document fragment",
           "output"
         );
       }
+      const inner = attrValue.slice(paren + 1, close).trim();
+      let target = inner;
+      if (
+        (inner.startsWith('"') && inner.endsWith('"')) ||
+        (inner.startsWith("'") && inner.endsWith("'"))
+      ) {
+        if (inner.length < 2) {
+          throw new RenderProtocolError(
+            "external_svg_resource",
+            "SVG URL references must target an in-document fragment",
+            "output"
+          );
+        }
+        target = inner.slice(1, -1);
+      }
+      if (!/^#[A-Za-z_][A-Za-z0-9_.:-]*$/.test(target)) {
+        throw new RenderProtocolError(
+          "external_svg_resource",
+          "SVG URL references must target an in-document fragment",
+          "output"
+        );
+      }
+      searchFrom = close + 1;
+    }
+  }
+}
+
+function utf8ByteLength(value) {
+  let bytes = 0;
+  for (let index = 0; index < value.length; index += 1) {
+    const code = value.charCodeAt(index);
+    if (code < 0x80) {
+      bytes += 1;
+    } else if (code < 0x800) {
+      bytes += 2;
+    } else if (code >= 0xd800 && code <= 0xdbff) {
+      const next = index + 1 < value.length ? value.charCodeAt(index + 1) : 0;
+      if (next >= 0xdc00 && next <= 0xdfff) {
+        bytes += 4;
+        index += 1;
+      } else {
+        bytes += 3;
+      }
+    } else {
+      bytes += 3;
     }
   }
   return bytes;
+}
+
+function isXmlWhitespace(code) {
+  return code === 32 || code === 9 || code === 10 || code === 13;
+}
+
+function isAsciiLetter(code) {
+  return (code >= 65 && code <= 90) || (code >= 97 && code <= 122);
+}
+
+function isTagNameChar(code) {
+  return (
+    isAsciiLetter(code) ||
+    (code >= 48 && code <= 57) ||
+    code === 58 ||
+    code === 45
+  );
+}
+
+function isAttrNameStart(code) {
+  return isAsciiLetter(code) || code === 95 || code === 58;
+}
+
+function isAttrNameChar(code) {
+  return (
+    isAttrNameStart(code) ||
+    (code >= 48 && code <= 57) ||
+    code === 45 ||
+    code === 46
+  );
 }
 
 /** Resolve lower request budgets without coupling them to non-interactive paths. */
