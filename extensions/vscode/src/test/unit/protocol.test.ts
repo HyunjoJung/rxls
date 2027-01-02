@@ -170,4 +170,13 @@ test("builds provider-neutral parent URI paths", () => {
   const windowsPath = ["C:", "work", "report.xlsx"].join("\\");
   const windowsParent = ["C:", "work"].join("/");
   assert.equal(parentUriPath(windowsPath), windowsParent);
+  const windowsUriRootFile = ["", "c:", "report.xlsx"].join("/");
+  const windowsUriRoot = ["", "c:", ""].join("/");
+  assert.equal(parentUriPath(windowsUriRootFile), windowsUriRoot);
+  const windowsRootFile = ["C:", "report.xlsx"].join("\\");
+  const windowsRoot = ["C:", ""].join("/");
+  assert.equal(parentUriPath(windowsRootFile), windowsRoot);
+  const windowsUriNested = ["", "c:", "work", "report.xlsx"].join("/");
+  const windowsUriNestedParent = ["", "c:", "work"].join("/");
+  assert.equal(parentUriPath(windowsUriNested), windowsUriNestedParent);
 });

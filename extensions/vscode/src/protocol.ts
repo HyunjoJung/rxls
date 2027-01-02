@@ -164,10 +164,14 @@ export function safeExportFileName(value: unknown, kind: ExportKind): string | u
   return safe.slice(0, -extension.length).slice(0, 120 - extension.length) + suffix;
 }
 
-export function parentUriPath(path: string): string {
-  const normalized = path.replaceAll("\\", "/");
+export function parentUriPath(value: string): string {
+  const normalized = value.replaceAll("\\", "/");
   const index = normalized.lastIndexOf("/");
-  return index <= 0 ? "/" : normalized.slice(0, index);
+  if (index <= 0) {
+    return "/";
+  }
+  const parent = normalized.slice(0, index);
+  return /^\/?[A-Za-z]:$/.test(parent) ? `${parent}/` : parent;
 }
 
 function validExportSignature(bytes: Uint8Array, kind: ExportKind): boolean {
