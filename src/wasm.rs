@@ -4,9 +4,11 @@
 //! standalone `bindings/wasm` crate exposes them to JavaScript with
 //! `wasm-bindgen` without changing this crate's native artifact types.
 
-use crate::{CsvExportError, Error, MarkupExportError, Result, Workbook, WorkbookReport};
+use crate::{
+    CsvExportError, Error, MarkupExportError, OpenOptions, Result, Workbook, WorkbookReport,
+};
 
-/// Maximum UTF-8 output returned by one browser-oriented CSV, HTML, or
+/// Maximum UTF-8 output returned by one browser-oriented text, CSV, HTML, or
 /// Markdown adapter call (16 MiB).
 ///
 /// This is intentionally lower than [`crate::DEFAULT_EXPORT_MAX_BYTES`]
@@ -14,13 +16,80 @@ use crate::{CsvExportError, Error, MarkupExportError, Result, Workbook, Workbook
 /// it into a JavaScript string.
 pub const MAX_EXPORT_OUTPUT_BYTES: usize = 16 * 1024 * 1024;
 
+/// Browser-conservative cumulative ZIP inflated-bytes limit (64 MiB) for
+/// 32-bit WebAssembly linear memory.
+const WASM_MAX_INFLATED_BYTES: u64 = 64 * 1024 * 1024;
+
+/// Browser-conservative retained workbook memory limit (32 MiB) for 32-bit
+/// WebAssembly linear memory.
+const WASM_MAX_RETAINED_BYTES: usize = 32 * 1024 * 1024;
+
+/// Browser-conservative embedded-image budget (8 MiB) for diagnostic reports.
+const WASM_REPORT_MAX_IMAGE_BYTES: usize = 8 * 1024 * 1024;
+
+fn wasm_open_options() -> OpenOptions {
+    OpenOptions::new()
+        .max_inflated_bytes(WASM_MAX_INFLATED_BYTES)
+        .max_retained_bytes(WASM_MAX_RETAINED_BYTES)
+        .max_image_bytes(0)
+}
+
+fn wasm_report_open_options() -> OpenOptions {
+    OpenOptions::new()
+        .max_inflated_bytes(WASM_MAX_INFLATED_BYTES)
+        .max_retained_bytes(WASM_MAX_RETAINED_BYTES)
+        .max_image_bytes(WASM_REPORT_MAX_IMAGE_BYTES)
+}
+
 /// Extract workbook text from spreadsheet bytes.
 ///
 /// # Errors
 ///
-/// Returns the same typed parse and empty-text errors as [`crate::extract_text`].
+/// Returns the same typed parse and empty-text errors as [`crate::extract_text`],
+/// or [`Error::ExportOutputTooLarge`] when the extracted text would exceed
+/// [`MAX_EXPORT_OUTPUT_BYTES`].
 pub fn extract_text_bytes(bytes: &[u8]) -> Result<String> {
-    crate::extract_text(bytes)
+    extract_text_bytes_with_limit(bytes, MAX_EXPORT_OUTPUT_BYTES)
+}
+
+fn extract_text_bytes_with_limit(bytes: &[u8], limit: usize) -> Result<String> {
+    let workbook = Workbook::open_with_options(bytes, &wasm_open_options())?;
+    let mut out = String::new();
+    for sheet in workbook.sheets.iter().filter(|s| s.is_worksheet) {
+        let sep_len = usize::from(!out.is_empty());
+        let header_len = 2usize
+            .saturating_add(sheet.name.len())
+            .saturating_add(1)
+            .saturating_add(1);
+        let sheet_text = sheet.to_text();
+        let needed = out
+            .len()
+            .saturating_add(sep_len)
+            .saturating_add(header_len)
+            .saturating_add(sheet_text.len());
+        if needed > limit {
+            return Err(Error::ExportOutputTooLarge {
+                format: "text",
+                limit,
+            });
+        }
+        if !out.is_empty() {
+            out.push('\n');
+        }
+        out.push_str("# ");
+        out.push_str(&sheet.name);
+        out.push('\n');
+        out.push_str(&sheet_text);
+        out.push('\n');
+    }
+    if out
+        .chars()
+        .any(|c| c.is_alphanumeric() || ('가'..='힣').contains(&c))
+    {
+        Ok(out)
+    } else {
+        Err(Error::NoText)
+    }
 }
 
 /// Export one worksheet as CSV from spreadsheet bytes.
@@ -58,19 +127,19 @@ pub fn to_markdown_bytes(bytes: &[u8], sheet_index: usize) -> Result<String> {
 }
 
 fn to_csv_bytes_with_limit(bytes: &[u8], sheet_index: usize, limit: usize) -> Result<String> {
-    let workbook = Workbook::open(bytes)?;
+    let workbook = Workbook::open_with_options(bytes, &wasm_open_options())?;
     let sheet = worksheet(&workbook, sheet_index)?;
     crate::export::export_csv_legacy(sheet, ',', limit).map_err(map_csv_export_error)
 }
 
 fn to_html_bytes_with_limit(bytes: &[u8], sheet_index: usize, limit: usize) -> Result<String> {
-    let workbook = Workbook::open(bytes)?;
+    let workbook = Workbook::open_with_options(bytes, &wasm_open_options())?;
     let sheet = worksheet(&workbook, sheet_index)?;
     crate::export_html(sheet, limit).map_err(map_markup_export_error)
 }
 
 fn to_markdown_bytes_with_limit(bytes: &[u8], sheet_index: usize, limit: usize) -> Result<String> {
-    let workbook = Workbook::open(bytes)?;
+    let workbook = Workbook::open_with_options(bytes, &wasm_open_options())?;
     let sheet = worksheet(&workbook, sheet_index)?;
     crate::export_markdown(sheet, limit).map_err(map_markup_export_error)
 }
@@ -116,7 +185,7 @@ fn map_markup_export_error(error: MarkupExportError) -> Error {
 /// Returns a typed parse error when the bytes are malformed, encrypted,
 /// unsupported by the enabled format features, or exceed a resource bound.
 pub fn report_json_bytes(bytes: &[u8]) -> Result<String> {
-    let workbook = Workbook::open(bytes)?;
+    let workbook = Workbook::open_with_options(bytes, &wasm_report_open_options())?;
     #[cfg(feature = "xlsx")]
     let report =
         WorkbookReport::from_workbook_with_package(format_from_bytes(bytes), &workbook, bytes);
@@ -323,6 +392,13 @@ mod tests {
     #[test]
     fn browser_exports_map_checked_output_limits_to_typed_errors() {
         let bytes = tiny_fixture_bytes();
+        assert!(matches!(
+            extract_text_bytes_with_limit(&bytes, 1),
+            Err(Error::ExportOutputTooLarge {
+                format: "text",
+                limit: 1
+            })
+        ));
         assert!(matches!(
             to_csv_bytes_with_limit(&bytes, 0, 1),
             Err(Error::ExportOutputTooLarge {
