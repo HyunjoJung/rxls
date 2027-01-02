@@ -583,9 +583,10 @@ class RenderSupplyChainTests(unittest.TestCase):
         self._assert_checked_notice(
             "render-worker", Path("bindings/render-wasm/THIRD_PARTY_NOTICES.txt"), rendered
         )
-        self._assert_notice_contains("PACKAGE: subsetter 0.2.6", rendered)
-        self._assert_notice_contains("subsetter 0.2.6/NOTICE", rendered)
-        self._assert_notice_contains("PACKAGE: rustc-hash 2.1.3", rendered)
+        self._assert_notice_contains("PACKAGE: tiny-skia 0.12.0", rendered)
+        self._assert_notice_contains("PACKAGE: wasm-bindgen 0.2.131", rendered)
+        self.assertNotIn("PACKAGE: subsetter ", rendered)
+        self.assertNotIn("PACKAGE: rustc-hash ", rendered)
         self.assertGreater(summary["packages"], 0)
         self.assertGreater(summary["legal_texts"], 0)
 
@@ -669,9 +670,13 @@ class RenderSupplyChainTests(unittest.TestCase):
                 )
                 renderer = package("rxls-render")
                 self.assertEqual(renderer.get("version"), "0.1.0")
-                self.assertIn("subsetter", renderer.get("dependencies", []))
-                self.assertEqual(package("subsetter").get("version"), "0.2.6")
-                self.assertEqual(package("rustc-hash").get("version"), "2.1.3")
+                if path == ROOT / "bindings" / "render-wasm" / "Cargo.lock":
+                    self.assertNotIn("subsetter", renderer.get("dependencies", []))
+                    self.assertIn("tiny-skia", renderer.get("dependencies", []))
+                else:
+                    self.assertIn("subsetter", renderer.get("dependencies", []))
+                    self.assertEqual(package("subsetter").get("version"), "0.2.6")
+                    self.assertEqual(package("rustc-hash").get("version"), "2.1.3")
 
 
 if __name__ == "__main__":

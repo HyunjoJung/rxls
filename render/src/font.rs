@@ -395,6 +395,7 @@ impl FontPack {
     /// without the scene carrying it. A digest that is absent means the scene
     /// came from a different pack, which the caller treats as "do not embed"
     /// rather than as an error.
+    #[cfg(any(feature = "pdf", test))]
     pub(crate) fn face_program(&self, face_sha256: &str) -> Option<&[u8]> {
         self.inner
             .faces

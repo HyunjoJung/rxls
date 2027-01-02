@@ -4,13 +4,17 @@ use crate::error::{LimitKind, RenderError};
 use crate::scene::{
     backend_image_trace, backend_text_trace, format_fixed, BackendGeometryTrace, BackendGlyphTrace,
     BackendGlyphTraceBuilder, BackendNodeTrace, BackendPathTrace, BackendPathTraceBuilder, Fixed,
-    GlyphRunNode, GlyphSemanticLayout, ImageNode, LineNode, PathCommand, PathNode, Rect, RectNode,
-    Rgb, Scene, SceneNode, TextAnchor, TextBaseline, TextNode, FIXED_UNITS_PER_PIXEL,
+    GlyphRunNode, ImageNode, LineNode, PathCommand, PathNode, Rect, RectNode, Rgb, Scene,
+    SceneNode, TextAnchor, TextBaseline, TextNode,
 };
+#[cfg(feature = "parity-metadata")]
+use crate::scene::{GlyphSemanticLayout, FIXED_UNITS_PER_PIXEL};
+#[cfg(feature = "parity-metadata")]
 use unicode_script::{Script, UnicodeScript};
 
 const MAX_CLIP_GROUP_DEPTH: usize = 64;
 
+#[cfg(feature = "parity-metadata")]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum SvgAuthoredClipScope {
     OutsideContent,
@@ -20,6 +24,7 @@ enum SvgAuthoredClipScope {
     Object,
 }
 
+#[cfg(feature = "parity-metadata")]
 #[derive(Debug, Clone, Copy)]
 struct SvgSemanticClipContext {
     outer_clip: Option<Rect>,
@@ -29,6 +34,11 @@ struct SvgSemanticClipContext {
     body_right_to_left: bool,
 }
 
+#[cfg(not(feature = "parity-metadata"))]
+#[derive(Debug, Clone, Copy)]
+struct SvgSemanticClipContext;
+
+#[cfg(feature = "parity-metadata")]
 #[derive(Debug, Clone, Copy)]
 struct SvgGlyphSemanticClip {
     effective: Option<Rect>,
@@ -40,6 +50,26 @@ struct SvgGlyphSemanticClip {
     use_nominal_horizontal_center: bool,
 }
 
+#[cfg(not(feature = "parity-metadata"))]
+#[derive(Debug, Clone, Copy)]
+struct SvgGlyphSemanticClip;
+
+#[cfg(not(feature = "parity-metadata"))]
+impl SvgSemanticClipContext {
+    fn new(_page_bounds: Rect) -> Self {
+        Self
+    }
+
+    fn descend(self, _group: &crate::scene::ClipGroupNode) -> Result<Self, RenderError> {
+        Ok(Self)
+    }
+
+    fn glyph_clips(self, _node: &GlyphRunNode) -> Result<SvgGlyphSemanticClip, RenderError> {
+        Ok(SvgGlyphSemanticClip)
+    }
+}
+
+#[cfg(feature = "parity-metadata")]
 impl SvgSemanticClipContext {
     fn new(page_bounds: Rect) -> Self {
         Self {
@@ -165,10 +195,12 @@ impl SvgSemanticClipContext {
     }
 }
 
+#[cfg(feature = "parity-metadata")]
 fn rect_right(rect: Rect) -> Option<Fixed> {
     rect.x.checked_add(rect.width)
 }
 
+#[cfg(feature = "parity-metadata")]
 fn text_uses_non_latin_script(text: &str) -> bool {
     text.chars().any(|character| {
         !matches!(
@@ -178,6 +210,7 @@ fn text_uses_non_latin_script(text: &str) -> bool {
     })
 }
 
+#[cfg(feature = "parity-metadata")]
 fn retains_complete_source(node: &GlyphRunNode) -> bool {
     let Ok(source_end) = u64::try_from(node.text.len()) else {
         return false;
@@ -187,6 +220,7 @@ fn retains_complete_source(node: &GlyphRunNode) -> bool {
         .any(|group| group.source_start == 0 && group.source_end == source_end)
 }
 
+#[cfg(feature = "parity-metadata")]
 fn authored_body_is_right_to_left(group: &crate::scene::ClipGroupNode) -> bool {
     let mut previous = None::<Rect>;
     for node in &group.nodes {
@@ -302,6 +336,7 @@ fn render_scene_svg_impl(
     Ok(out.finish())
 }
 
+#[cfg(feature = "parity-metadata")]
 fn is_authored_content_wrapper(group: &crate::scene::ClipGroupNode) -> bool {
     !group.nodes.is_empty()
         && group
@@ -311,6 +346,7 @@ fn is_authored_content_wrapper(group: &crate::scene::ClipGroupNode) -> bool {
         && group.nodes.iter().any(authored_body_replay)
 }
 
+#[cfg(feature = "parity-metadata")]
 fn authored_body_replay(node: &SceneNode) -> bool {
     let SceneNode::ClipGroup(group) = node else {
         return false;
@@ -318,6 +354,7 @@ fn authored_body_replay(node: &SceneNode) -> bool {
     contains_retained_layout_semantics(&group.nodes)
 }
 
+#[cfg(feature = "parity-metadata")]
 fn contains_retained_layout_semantics(nodes: &[SceneNode]) -> bool {
     nodes.iter().any(|node| match node {
         SceneNode::ClipGroup(group) => contains_retained_layout_semantics(&group.nodes),
@@ -630,11 +667,17 @@ fn push_glyph_run(
                 .map_err(trace_error)?;
         }
     }
+    #[cfg(feature = "parity-metadata")]
     let visible_label = visible_glyph_label_in_clip(node, semantic_clip)?;
+    #[cfg(not(feature = "parity-metadata"))]
+    let _ = semantic_clip;
     out.push("<g role=\"text\" aria-label=\"")?;
     push_xml_escaped(out, &node.text, true)?;
-    out.push("\" data-rxls-visible-label=\"")?;
-    push_xml_escaped(out, &visible_label, true)?;
+    #[cfg(feature = "parity-metadata")]
+    {
+        out.push("\" data-rxls-visible-label=\"")?;
+        push_xml_escaped(out, &visible_label, true)?;
+    }
     out.push("\" fill=\"")?;
     push_rgb(out, node.color)?;
     push_clip_id_prefix(out, "\" clip-path=\"url(#clip-", id_prefix)?;
@@ -693,7 +736,7 @@ fn push_glyph_run(
         .map_err(trace_error)
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "parity-metadata"))]
 fn visible_glyph_label(node: &GlyphRunNode) -> Result<String, RenderError> {
     visible_glyph_label_in_clip(
         node,
@@ -713,6 +756,7 @@ fn visible_glyph_label(node: &GlyphRunNode) -> Result<String, RenderError> {
 /// every effective clip. The full source remains in `aria-label`; this bounded
 /// derivative lets parity tooling compare prepared semantics without deriving
 /// source visibility from outline ink.
+#[cfg(feature = "parity-metadata")]
 fn visible_glyph_label_in_clip(
     node: &GlyphRunNode,
     semantic_clip: SvgGlyphSemanticClip,
@@ -832,6 +876,7 @@ fn visible_glyph_label_in_clip(
     Ok(visible)
 }
 
+#[cfg(feature = "parity-metadata")]
 #[derive(Clone, Copy)]
 struct SvgSemanticTransform {
     a: f64,
@@ -842,6 +887,7 @@ struct SvgSemanticTransform {
     f: f64,
 }
 
+#[cfg(feature = "parity-metadata")]
 impl SvgSemanticTransform {
     fn rotation(degrees: i16, pivot_x: Fixed, pivot_y: Fixed) -> Self {
         let radians = f64::from(degrees).to_radians();
@@ -869,10 +915,12 @@ impl SvgSemanticTransform {
     }
 }
 
+#[cfg(feature = "parity-metadata")]
 fn fixed_as_f64(value: Fixed) -> f64 {
     value.raw() as f64 / FIXED_UNITS_PER_PIXEL as f64
 }
 
+#[cfg(feature = "parity-metadata")]
 fn nominal_layout_cluster_visibility(
     node: &GlyphRunNode,
     layout: &GlyphSemanticLayout,
@@ -1028,6 +1076,7 @@ fn nominal_layout_cluster_visibility(
     Some(visible)
 }
 
+#[cfg(feature = "parity-metadata")]
 #[allow(clippy::too_many_arguments)]
 fn semantic_cluster_is_visible(
     node: &GlyphRunNode,
@@ -1052,6 +1101,7 @@ fn semantic_cluster_is_visible(
             ))
 }
 
+#[cfg(feature = "parity-metadata")]
 fn semantic_box_and_baselines_intersect_clip(
     bounds: Rect,
     baselines: &[Fixed],
@@ -1066,6 +1116,7 @@ fn semantic_box_and_baselines_intersect_clip(
             }))
 }
 
+#[cfg(feature = "parity-metadata")]
 fn transformed_baseline_intersects_clip_value(
     baseline_y: Fixed,
     bounds: Rect,
@@ -1093,6 +1144,7 @@ fn transformed_baseline_intersects_clip_value(
     )
 }
 
+#[cfg(feature = "parity-metadata")]
 fn transformed_rect_intersects_clip(
     rect: Rect,
     clip: Rect,
@@ -1132,6 +1184,7 @@ fn transformed_rect_intersects_clip(
     semantic_quadrilaterals_overlap(&transformed, &clip)
 }
 
+#[cfg(feature = "parity-metadata")]
 fn glyph_cluster_has_interior_horizontal_center(
     node: &GlyphRunNode,
     cluster_index: usize,
@@ -1194,6 +1247,7 @@ fn glyph_cluster_has_interior_horizontal_center(
     center_x >= clip_left + inset && center_x <= clip_right - inset
 }
 
+#[cfg(feature = "parity-metadata")]
 fn semantic_quadrilaterals_overlap(left: &[[f64; 2]; 4], right: &[[f64; 2]; 4]) -> bool {
     let normal = |start: [f64; 2], end: [f64; 2]| {
         let edge = [end[0] - start[0], end[1] - start[1]];
@@ -1210,6 +1264,7 @@ fn semantic_quadrilaterals_overlap(left: &[[f64; 2]; 4], right: &[[f64; 2]; 4]) 
     .all(|axis| semantic_projected_intervals_overlap(left, right, axis))
 }
 
+#[cfg(feature = "parity-metadata")]
 fn semantic_projected_intervals_overlap(
     left: &[[f64; 2]; 4],
     right: &[[f64; 2]; 4],
@@ -1270,6 +1325,7 @@ fn intersect_rects(left: Rect, right: Rect) -> Result<Option<Rect>, RenderError>
     }))
 }
 
+#[cfg(feature = "parity-metadata")]
 fn glyph_command_bounds(commands: &[PathCommand]) -> Option<(i64, i64, i64, i64)> {
     let mut current: Option<(i64, i64)> = None;
     let mut contour_start: Option<(i64, i64)> = None;
@@ -1340,6 +1396,7 @@ fn glyph_command_bounds(commands: &[PathCommand]) -> Option<(i64, i64, i64, i64)
     bounds
 }
 
+#[cfg(feature = "parity-metadata")]
 fn glyph_commands_intersect_clip(commands: &[PathCommand], clip: (i64, i64, i64, i64)) -> bool {
     glyph_command_bounds(commands).is_some_and(|(min_x, min_y, max_x, max_y)| {
         max_x > clip.0 && min_x < clip.2 && max_y > clip.1 && min_y < clip.3
@@ -1654,6 +1711,42 @@ mod tests {
     use std::sync::Arc;
 
     use super::*;
+
+    #[test]
+    fn rgba_images_are_self_contained_accessible_and_rotated() {
+        let scene = Scene {
+            title: "image".to_string(),
+            width: Fixed::from_pixels(20),
+            height: Fixed::from_pixels(20),
+            background: Rgb::WHITE,
+            nodes: vec![SceneNode::Image(ImageNode {
+                rect: Rect {
+                    x: Fixed::from_pixels(2),
+                    y: Fixed::from_pixels(4),
+                    width: Fixed::from_pixels(8),
+                    height: Fixed::from_pixels(10),
+                },
+                pixel_width: 1,
+                pixel_height: 1,
+                rgba: Arc::from([255, 0, 0, 128]),
+                rotation_mdeg: 45_000,
+                alt_text: Some("A <logo>".to_string()),
+            })],
+        };
+        let first = render_scene_svg(&scene, 1 << 20).unwrap();
+        let second = render_scene_svg(&scene, 1 << 20).unwrap();
+        assert_eq!(first, second);
+        assert!(first.contains("aria-label=\"A &lt;logo&gt;\""));
+        assert!(first.contains("transform=\"rotate(45 6 9)\""));
+        assert!(first.contains("href=\"data:image/png;base64,iVBORw0KGgo"));
+        assert!(!first.contains("file:"));
+        assert!(!first.contains("href=\"http"));
+    }
+}
+
+#[cfg(all(test, feature = "parity-metadata"))]
+mod parity_metadata_tests {
+    use super::*;
     use crate::scene::{GlyphCluster, GlyphClusterMetrics, GlyphPaint, GlyphSemanticGroup};
 
     fn rectangle_commands(left: i64, right: i64) -> Vec<PathCommand> {
@@ -1779,37 +1872,6 @@ mod tests {
         ]);
         assert!(node.metadata_is_valid());
         node
-    }
-
-    #[test]
-    fn rgba_images_are_self_contained_accessible_and_rotated() {
-        let scene = Scene {
-            title: "image".to_string(),
-            width: Fixed::from_pixels(20),
-            height: Fixed::from_pixels(20),
-            background: Rgb::WHITE,
-            nodes: vec![SceneNode::Image(ImageNode {
-                rect: Rect {
-                    x: Fixed::from_pixels(2),
-                    y: Fixed::from_pixels(4),
-                    width: Fixed::from_pixels(8),
-                    height: Fixed::from_pixels(10),
-                },
-                pixel_width: 1,
-                pixel_height: 1,
-                rgba: Arc::from([255, 0, 0, 128]),
-                rotation_mdeg: 45_000,
-                alt_text: Some("A <logo>".to_string()),
-            })],
-        };
-        let first = render_scene_svg(&scene, 1 << 20).unwrap();
-        let second = render_scene_svg(&scene, 1 << 20).unwrap();
-        assert_eq!(first, second);
-        assert!(first.contains("aria-label=\"A &lt;logo&gt;\""));
-        assert!(first.contains("transform=\"rotate(45 6 9)\""));
-        assert!(first.contains("href=\"data:image/png;base64,iVBORw0KGgo"));
-        assert!(!first.contains("file:"));
-        assert!(!first.contains("href=\"http"));
     }
 
     #[test]

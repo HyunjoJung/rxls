@@ -1,5 +1,8 @@
+import { readdirSync } from "node:fs";
 import { mkdir, readFile, rename, rm } from "node:fs/promises";
 import { spawnSync } from "node:child_process";
+import os from "node:os";
+import path from "node:path";
 import { fileURLToPath } from "node:url";
 
 const PROBE_TIMEOUT_MS = 5_000;
@@ -11,15 +14,18 @@ const probeOptions = {
   killSignal: "SIGKILL"
 };
 const root = fileURLToPath(new URL("..", import.meta.url));
+const repoRoot = fileURLToPath(new URL("../../..", import.meta.url));
 const lock = JSON.parse(await readFile(new URL("../toolchain-lock.json", import.meta.url), "utf8"));
 const cargoPath = rustupBinary("cargo", lock.rust);
 const rustcPath = rustupBinary("rustc", lock.rust);
-const buildEnvironment = {
-  ...process.env,
-  CARGO: cargoPath,
-  RUSTC: rustcPath,
-  RUSTUP_TOOLCHAIN: lock.rust
-};
+const remapRustflags = buildRemapRustflags(rustcPath, repoRoot);
+const buildEnvironment = buildCargoEnvironment(
+  process.env,
+  cargoPath,
+  rustcPath,
+  lock.rust,
+  remapRustflags
+);
 const probe = spawnSync("wasm-pack", ["--version"], probeOptions);
 if (probe.error?.code === "ENOENT") {
   const bindgen = spawnSync("wasm-bindgen", ["--version"], probeOptions);
@@ -98,6 +104,9 @@ async function optimizeWasm() {
     wasmOptBin,
     [
       "-Oz",
+      "--converge",
+      "--strip-debug",
+      "--strip-producers",
       "--enable-bulk-memory",
       "--enable-nontrapping-float-to-int",
       "--enable-sign-ext",
@@ -113,6 +122,84 @@ async function optimizeWasm() {
     process.exit(opt.status ?? 1);
   }
   await rename(tmpUrl, wasmUrl);
+}
+
+function buildRemapRustflags(rustc, workspaceRoot) {
+  const flags = [];
+  const addPrefix = (source, target) => {
+    if (!source) {
+      return;
+    }
+    const normalized = path.resolve(source).replace(/[\\/]+$/, "");
+    if (normalized) {
+      flags.push(`--remap-path-prefix=${normalized}=${target}`);
+    }
+  };
+  addPrefix(workspaceRoot, "/rxls");
+  const cargoHome = process.env.CARGO_HOME || path.join(os.homedir(), ".cargo");
+  addPrefix(cargoHome, "/cargo");
+  const registrySrc = path.join(cargoHome, "registry", "src");
+  addPrefix(registrySrc, "/c");
+  try {
+    for (const entry of readdirSync(registrySrc, { withFileTypes: true }).sort((a, b) =>
+      a.name.localeCompare(b.name)
+    )) {
+      if (entry.isDirectory()) {
+        addPrefix(path.join(registrySrc, entry.name), "/c");
+      }
+    }
+  } catch {
+    // Registry source cache may not exist in offline/vendored builds.
+  }
+  const sysroot = spawnSync(rustc, ["--print", "sysroot"], probeOptions);
+  if (sysroot.status === 0 && (sysroot.stdout ?? "").trim() !== "") {
+    addPrefix(sysroot.stdout.trim(), "/rustc-sysroot");
+  }
+  const version = spawnSync(rustc, ["-vV"], probeOptions);
+  if (version.status === 0) {
+    const commitMatch = /^commit-hash:\s*([0-9a-f]{40})$/m.exec(version.stdout ?? "");
+    if (commitMatch) {
+      flags.push(`--remap-path-prefix=/rustc/${commitMatch[1]}=/rustc`);
+    }
+  }
+  return flags;
+}
+
+function buildCargoEnvironment(baseEnv, cargo, rustc, toolchain, extraFlags) {
+  const env = {
+    ...baseEnv,
+    CARGO: cargo,
+    RUSTC: rustc,
+    RUSTUP_TOOLCHAIN: toolchain
+  };
+  if (extraFlags.length === 0) {
+    return env;
+  }
+  let existingEncoded = "";
+  let existingPlain = "";
+  for (const key of Object.keys(env)) {
+    const upper = key.toUpperCase();
+    if (upper === "CARGO_ENCODED_RUSTFLAGS") {
+      if (env[key]) {
+        existingEncoded = env[key];
+      }
+      delete env[key];
+    } else if (upper === "RUSTFLAGS") {
+      if (env[key]) {
+        existingPlain = env[key];
+      }
+      delete env[key];
+    }
+  }
+  const encodedParts = [];
+  if (existingEncoded) {
+    encodedParts.push(...existingEncoded.split("\x1f").filter(Boolean));
+  } else if (existingPlain) {
+    encodedParts.push(...existingPlain.trim().split(/\s+/).filter(Boolean));
+  }
+  encodedParts.push(...extraFlags);
+  env.CARGO_ENCODED_RUSTFLAGS = encodedParts.join("\x1f");
+  return env;
 }
 
 function rustupBinary(name, toolchain) {

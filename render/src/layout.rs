@@ -2669,8 +2669,10 @@ fn paint_sheet_regions(
             options,
         )?;
     }
+    let mut total_scene_nodes = scene_node_count(&nodes)?;
     push_drawing_placeholders(
         &mut nodes,
+        &mut total_scene_nodes,
         sheet,
         drawing_row_slots.unwrap_or(row_slots),
         drawing_col_slots.unwrap_or(col_slots),
@@ -2707,7 +2709,7 @@ fn paint_sheet_regions(
         merged_regions,
         text_bytes,
         glyphs,
-        scene_nodes: scene_node_count(&nodes)?,
+        scene_nodes: total_scene_nodes,
         svg_bytes: 0,
         font_pack_sha256: options
             .font_pack
@@ -5436,6 +5438,7 @@ pub(crate) fn external_render_dependency_cells(
 #[allow(clippy::too_many_arguments)]
 fn push_drawing_placeholders(
     nodes: &mut Vec<SceneNode>,
+    total_scene_nodes: &mut u64,
     sheet: &Sheet,
     row_slots: &[AxisSlot<u32>],
     col_slots: &[AxisSlot<u16>],
@@ -5715,13 +5718,20 @@ fn push_drawing_placeholders(
                 warnings.add(WarningCode::ShapePlaceholder, Some(placeholder.source));
             }
         }
-        append_drawing_nodes(nodes, placeholder.clip, object_nodes, options)?;
+        append_drawing_nodes(
+            nodes,
+            total_scene_nodes,
+            placeholder.clip,
+            object_nodes,
+            options,
+        )?;
     }
     Ok(())
 }
 
 fn append_drawing_nodes(
     output: &mut Vec<SceneNode>,
+    total_scene_nodes: &mut u64,
     clip: Option<Rect>,
     children: Vec<SceneNode>,
     options: &RenderOptions,
@@ -5733,7 +5743,7 @@ fn append_drawing_nodes(
     let added = child_count
         .checked_add(u64::from(clip.is_some()))
         .ok_or(RenderError::CoordinateOverflow)?;
-    let actual = scene_node_count(output)?
+    let actual = total_scene_nodes
         .checked_add(added)
         .ok_or(RenderError::CoordinateOverflow)?;
     enforce(
@@ -5749,6 +5759,7 @@ fn append_drawing_nodes(
     } else {
         output.extend(children);
     }
+    *total_scene_nodes = actual;
     Ok(())
 }
 
@@ -8878,5 +8889,64 @@ mod automatic_row_adapter_parity {
             value.text_lines,
             value.path_commands,
         )
+    }
+
+    #[test]
+    fn append_drawing_nodes_tracks_running_count_and_enforces_exact_limit() {
+        let unit_rect = Rect {
+            x: Fixed::ZERO,
+            y: Fixed::ZERO,
+            width: Fixed::from_pixels(10),
+            height: Fixed::from_pixels(10),
+        };
+        let make_rect = || {
+            SceneNode::Rect(RectNode {
+                rect: unit_rect,
+                fill: Some(Rgb::WHITE),
+                stroke: None,
+                stroke_width: Fixed::ZERO,
+            })
+        };
+
+        // Pre-populate many cell nodes and append many clipped/unclipped drawings.
+        let mut nodes: Vec<SceneNode> = (0..10_000).map(|_| make_rect()).collect();
+        let mut total_scene_nodes = scene_node_count(&nodes).unwrap();
+        let mut options = RenderOptions::default();
+        // 10,000 base + 500 unclipped (2 each = 1,000) + 500 clipped (1 group + 2 children = 1,500)
+        // = 12,500 exact budget.
+        options.limits.max_scene_nodes = 12_500;
+
+        for index in 0..1_000 {
+            let clip = (index % 2 == 0).then_some(unit_rect);
+            append_drawing_nodes(
+                &mut nodes,
+                &mut total_scene_nodes,
+                clip,
+                vec![make_rect(), make_rect()],
+                &options,
+            )
+            .unwrap();
+        }
+        assert_eq!(total_scene_nodes, 12_500);
+        assert_eq!(scene_node_count(&nodes).unwrap(), total_scene_nodes);
+
+        // One more clipped drawing (+2 nodes) must hit the exact limit without mutating output.
+        let len_before = nodes.len();
+        assert_eq!(
+            append_drawing_nodes(
+                &mut nodes,
+                &mut total_scene_nodes,
+                Some(unit_rect),
+                vec![make_rect()],
+                &options,
+            ),
+            Err(RenderError::LimitExceeded {
+                kind: LimitKind::SceneNodes,
+                limit: 12_500,
+                actual: 12_502,
+            })
+        );
+        assert_eq!(nodes.len(), len_before);
+        assert_eq!(total_scene_nodes, 12_500);
     }
 }

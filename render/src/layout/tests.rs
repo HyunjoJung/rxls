@@ -69,10 +69,11 @@ use super::*;
 use crate::font::{
     synthetic_kerning_test_pack, synthetic_test_pack, FontId, ShapedGlyph, ShapedRun,
 };
-use crate::{
-    build_print_document, render_print_document_pdf, render_print_document_pdf_with_fonts,
-    render_print_document_png_pages, render_sheet_svg, PrintOptions,
-};
+#[cfg(feature = "png")]
+use crate::render_print_document_png_pages;
+use crate::{build_print_document, render_sheet_svg, PrintOptions};
+#[cfg(feature = "pdf")]
+use crate::{render_print_document_pdf, render_print_document_pdf_with_fonts};
 
 fn outlined_options(range: RenderRange) -> RenderOptions {
     let pack = synthetic_test_pack();
@@ -1920,69 +1921,75 @@ fn rich_text_styles_clusters_backends_and_auto_height_are_exact() {
         },
     )
     .unwrap();
-    let pdf = render_print_document_pdf(&document).unwrap();
-    assert_eq!(pdf, render_print_document_pdf(&document).unwrap());
-    let png = render_print_document_png_pages(&document, 96).unwrap();
-    assert_eq!(png, render_print_document_png_pages(&document, 96).unwrap());
-    assert_eq!(png.len(), document.pages.len());
-    let pdf_source = String::from_utf8_lossy(&pdf);
-    assert!(pdf_source.contains("/Subtype /Type3"));
-    assert!(!pdf_source.contains("/Helvetica"));
-    assert!(pdf_source.contains("0.784314 0.039216 0.078431 rg"));
-
-    // The same document rendered with the pack in hand embeds real font
-    // programs instead of outlining every glyph.
-    let pack = options
-        .font_pack
-        .as_ref()
-        .expect("test renders with a pack");
-    let embedded = render_print_document_pdf_with_fonts(&document, pack).unwrap();
-    assert_eq!(
-        embedded,
-        render_print_document_pdf_with_fonts(&document, pack).unwrap(),
-        "embedded output must be byte-deterministic"
-    );
-    let embedded_source = String::from_utf8_lossy(&embedded);
-    assert!(embedded_source.contains("/Subtype /Type0"));
-    assert!(embedded_source.contains("/Encoding /Identity-H"));
-    assert!(embedded_source.contains("/Subtype /CIDFontType2"));
-    assert!(embedded_source.contains("/FontFile2"));
-    assert!(
-        embedded.len() < pdf.len() + 128,
-        "embedding must remain within bounded metadata overhead: {} vs {}",
-        embedded.len(),
-        pdf.len()
-    );
-
-    if std::process::Command::new("pdftotext")
-        .arg("-v")
-        .output()
-        .is_ok()
+    #[cfg(feature = "png")]
     {
-        let nonce = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos();
-        let directory =
-            std::env::temp_dir().join(format!("rxls-rich-pdf-{}-{nonce}", std::process::id()));
-        std::fs::create_dir(&directory).unwrap();
-        let pdf_path = directory.join("rich.pdf");
-        let text_path = directory.join("rich.txt");
-        std::fs::write(&pdf_path, &pdf).unwrap();
-        let status = std::process::Command::new("pdftotext")
-            .arg(&pdf_path)
-            .arg(&text_path)
-            .status()
-            .unwrap();
-        assert!(status.success());
-        let extracted = std::fs::read_to_string(text_path).unwrap();
-        for fragment in ["Latin", "한글", "a\u{301}"] {
-            assert!(extracted.contains(fragment), "{extracted:?}");
+        let png = render_print_document_png_pages(&document, 96).unwrap();
+        assert_eq!(png, render_print_document_png_pages(&document, 96).unwrap());
+        assert_eq!(png.len(), document.pages.len());
+    }
+    #[cfg(feature = "pdf")]
+    {
+        let pdf = render_print_document_pdf(&document).unwrap();
+        assert_eq!(pdf, render_print_document_pdf(&document).unwrap());
+        let pdf_source = String::from_utf8_lossy(&pdf);
+        assert!(pdf_source.contains("/Subtype /Type3"));
+        assert!(!pdf_source.contains("/Helvetica"));
+        assert!(pdf_source.contains("0.784314 0.039216 0.078431 rg"));
+
+        // The same document rendered with the pack in hand embeds real font
+        // programs instead of outlining every glyph.
+        let pack = options
+            .font_pack
+            .as_ref()
+            .expect("test renders with a pack");
+        let embedded = render_print_document_pdf_with_fonts(&document, pack).unwrap();
+        assert_eq!(
+            embedded,
+            render_print_document_pdf_with_fonts(&document, pack).unwrap(),
+            "embedded output must be byte-deterministic"
+        );
+        let embedded_source = String::from_utf8_lossy(&embedded);
+        assert!(embedded_source.contains("/Subtype /Type0"));
+        assert!(embedded_source.contains("/Encoding /Identity-H"));
+        assert!(embedded_source.contains("/Subtype /CIDFontType2"));
+        assert!(embedded_source.contains("/FontFile2"));
+        assert!(
+            embedded.len() < pdf.len() + 128,
+            "embedding must remain within bounded metadata overhead: {} vs {}",
+            embedded.len(),
+            pdf.len()
+        );
+
+        if std::process::Command::new("pdftotext")
+            .arg("-v")
+            .output()
+            .is_ok()
+        {
+            let nonce = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos();
+            let directory =
+                std::env::temp_dir().join(format!("rxls-rich-pdf-{}-{nonce}", std::process::id()));
+            std::fs::create_dir(&directory).unwrap();
+            let pdf_path = directory.join("rich.pdf");
+            let text_path = directory.join("rich.txt");
+            std::fs::write(&pdf_path, &pdf).unwrap();
+            let status = std::process::Command::new("pdftotext")
+                .arg(&pdf_path)
+                .arg(&text_path)
+                .status()
+                .unwrap();
+            assert!(status.success());
+            let extracted = std::fs::read_to_string(text_path).unwrap();
+            for fragment in ["Latin", "한글", "a\u{301}"] {
+                assert!(extracted.contains(fragment), "{extracted:?}");
+            }
+            // Poppler preserves the logical RTL source order inside its
+            // directional controls without inventing a leading gap.
+            assert!(extracted.contains("\u{202b}אב\u{202c}"), "{extracted:?}");
+            std::fs::remove_dir_all(directory).unwrap();
         }
-        // Poppler preserves the logical RTL source order inside its
-        // directional controls without inventing a leading gap.
-        assert!(extracted.contains("\u{202b}אב\u{202c}"), "{extracted:?}");
-        std::fs::remove_dir_all(directory).unwrap();
     }
 }
 
@@ -6290,6 +6297,8 @@ fn mixed_rtl_edit_engine_retains_the_complete_trailing_number_group() {
     assert!(run.metadata_is_valid());
 
     let svg = render_sheet_svg(&workbook, 0, &options).unwrap();
+    assert!(svg.svg.contains(&format!("aria-label=\"{text}\"")));
+    #[cfg(feature = "parity-metadata")]
     assert!(svg
         .svg
         .contains(&format!("data-rxls-visible-label=\"{text}\"")));

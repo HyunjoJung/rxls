@@ -5026,23 +5026,28 @@ mod tests {
             );
         }
 
-        let first = transformed.glyphs[0];
-        let expected_text_matrix = format!(
-            "BT /RE0 {} Tf 1 0 0 -1 {} {} Tm",
-            crate::scene::format_fixed(first.size),
-            crate::scene::format_fixed(first.origin_x),
-            crate::scene::format_fixed(first.origin_y),
-        );
-        let mut document = multipage_document();
-        document.pages.truncate(1);
-        document.pages[0].scene.nodes = vec![SceneNode::GlyphRun(transformed)];
-        let pdf = crate::render_print_document_pdf_with_fonts(&document, &pack).unwrap();
-        let source = String::from_utf8_lossy(&pdf);
-        assert!(source.contains("/Subtype /Type0"));
-        assert!(
-            source.contains(&expected_text_matrix),
-            "embedded text must use the translated and scaled glyph placement"
-        );
+        #[cfg(feature = "pdf")]
+        {
+            let first = transformed.glyphs[0];
+            let expected_text_matrix = format!(
+                "BT /RE0 {} Tf 1 0 0 -1 {} {} Tm",
+                crate::scene::format_fixed(first.size),
+                crate::scene::format_fixed(first.origin_x),
+                crate::scene::format_fixed(first.origin_y),
+            );
+            let mut document = multipage_document();
+            document.pages.truncate(1);
+            document.pages[0].scene.nodes = vec![SceneNode::GlyphRun(transformed)];
+            let pdf = crate::render_print_document_pdf_with_fonts(&document, &pack).unwrap();
+            let source = String::from_utf8_lossy(&pdf);
+            assert!(source.contains("/Subtype /Type0"));
+            assert!(
+                source.contains(&expected_text_matrix),
+                "embedded text must use the translated and scaled glyph placement"
+            );
+        }
+        #[cfg(not(feature = "pdf"))]
+        let _ = (&pack, transformed);
     }
 
     #[test]
@@ -5148,21 +5153,27 @@ mod tests {
         assert_eq!(document.pages[0].map.vertical_index, 0);
         assert_eq!(document.pages[1].map.horizontal_index, 0);
         assert_eq!(document.pages[1].map.vertical_index, 1);
-        let pdf = crate::render_print_document_pdf(&document).unwrap();
-        assert_eq!(pdf, crate::render_print_document_pdf(&document).unwrap());
-        assert!(pdf.starts_with(b"%PDF-1.7"));
-        assert!(pdf.windows(7).any(|bytes| bytes == b"/Actual"));
-        assert!(String::from_utf8_lossy(&pdf).contains("/MediaBox [0 0 612 792]"));
+        #[cfg(feature = "pdf")]
+        {
+            let pdf = crate::render_print_document_pdf(&document).unwrap();
+            assert_eq!(pdf, crate::render_print_document_pdf(&document).unwrap());
+            assert!(pdf.starts_with(b"%PDF-1.7"));
+            assert!(pdf.windows(7).any(|bytes| bytes == b"/Actual"));
+            assert!(String::from_utf8_lossy(&pdf).contains("/MediaBox [0 0 612 792]"));
+        }
         let svg = crate::render_scene_svg(&document.pages[0].scene, 64 << 20).unwrap();
         assert!(svg.contains("width=\"816\" height=\"1056\""));
-        let png = crate::render_print_page_png(&document.pages[0], 96, &document).unwrap();
-        assert_eq!(
-            png,
-            crate::render_print_page_png(&document.pages[0], 96, &document).unwrap()
-        );
-        assert_eq!(&png[..8], b"\x89PNG\r\n\x1a\n");
-        assert_eq!(u32::from_be_bytes(png[16..20].try_into().unwrap()), 816);
-        assert_eq!(u32::from_be_bytes(png[20..24].try_into().unwrap()), 1_056);
+        #[cfg(feature = "png")]
+        {
+            let png = crate::render_print_page_png(&document.pages[0], 96, &document).unwrap();
+            assert_eq!(
+                png,
+                crate::render_print_page_png(&document.pages[0], 96, &document).unwrap()
+            );
+            assert_eq!(&png[..8], b"\x89PNG\r\n\x1a\n");
+            assert_eq!(u32::from_be_bytes(png[16..20].try_into().unwrap()), 816);
+            assert_eq!(u32::from_be_bytes(png[20..24].try_into().unwrap()), 1_056);
+        }
     }
 
     #[test]
@@ -5705,55 +5716,63 @@ mod tests {
     }
 
     #[test]
+    #[cfg(any(feature = "pdf", feature = "png"))]
     fn backend_limits_fail_before_output_is_returned() {
         let mut document = multipage_document();
-        let expected_pdf = crate::render_print_document_pdf(&document).unwrap();
-        document.limits.max_pdf_bytes = expected_pdf.len() as u64;
-        assert_eq!(
-            crate::render_print_document_pdf(&document).unwrap(),
-            expected_pdf
-        );
-        document.limits.max_pdf_bytes = expected_pdf.len() as u64 - 1;
-        assert!(matches!(
-            crate::render_print_document_pdf(&document),
-            Err(RenderError::LimitExceeded {
-                kind: LimitKind::PdfBytes,
-                ..
-            })
-        ));
-        document.limits.max_pdf_bytes = 64;
-        assert!(matches!(
-            crate::render_print_document_pdf(&document),
-            Err(RenderError::LimitExceeded {
-                kind: LimitKind::PdfBytes,
-                limit: 64,
-                ..
-            })
-        ));
-        document.limits.max_pdf_bytes = 256 << 20;
-        let expected_png = crate::render_print_page_png(&document.pages[0], 96, &document).unwrap();
-        document.limits.max_png_bytes_per_page = expected_png.len() as u64;
-        assert_eq!(
-            crate::render_print_page_png(&document.pages[0], 96, &document).unwrap(),
-            expected_png
-        );
-        document.limits.max_png_bytes_per_page = expected_png.len() as u64 - 1;
-        assert!(matches!(
-            crate::render_print_page_png(&document.pages[0], 96, &document),
-            Err(RenderError::LimitExceeded {
-                kind: LimitKind::PngBytes,
-                ..
-            })
-        ));
-        document.limits.max_png_bytes_per_page = 64 << 20;
-        document.limits.max_raster_pixels = 1;
-        assert!(matches!(
-            crate::render_print_page_png(&document.pages[0], 96, &document),
-            Err(RenderError::LimitExceeded {
-                kind: LimitKind::RasterPixels,
-                limit: 1,
-                ..
-            })
-        ));
+        #[cfg(feature = "pdf")]
+        {
+            let expected_pdf = crate::render_print_document_pdf(&document).unwrap();
+            document.limits.max_pdf_bytes = expected_pdf.len() as u64;
+            assert_eq!(
+                crate::render_print_document_pdf(&document).unwrap(),
+                expected_pdf
+            );
+            document.limits.max_pdf_bytes = expected_pdf.len() as u64 - 1;
+            assert!(matches!(
+                crate::render_print_document_pdf(&document),
+                Err(RenderError::LimitExceeded {
+                    kind: LimitKind::PdfBytes,
+                    ..
+                })
+            ));
+            document.limits.max_pdf_bytes = 64;
+            assert!(matches!(
+                crate::render_print_document_pdf(&document),
+                Err(RenderError::LimitExceeded {
+                    kind: LimitKind::PdfBytes,
+                    limit: 64,
+                    ..
+                })
+            ));
+            document.limits.max_pdf_bytes = 256 << 20;
+        }
+        #[cfg(feature = "png")]
+        {
+            let expected_png =
+                crate::render_print_page_png(&document.pages[0], 96, &document).unwrap();
+            document.limits.max_png_bytes_per_page = expected_png.len() as u64;
+            assert_eq!(
+                crate::render_print_page_png(&document.pages[0], 96, &document).unwrap(),
+                expected_png
+            );
+            document.limits.max_png_bytes_per_page = expected_png.len() as u64 - 1;
+            assert!(matches!(
+                crate::render_print_page_png(&document.pages[0], 96, &document),
+                Err(RenderError::LimitExceeded {
+                    kind: LimitKind::PngBytes,
+                    ..
+                })
+            ));
+            document.limits.max_png_bytes_per_page = 64 << 20;
+            document.limits.max_raster_pixels = 1;
+            assert!(matches!(
+                crate::render_print_page_png(&document.pages[0], 96, &document),
+                Err(RenderError::LimitExceeded {
+                    kind: LimitKind::RasterPixels,
+                    limit: 1,
+                    ..
+                })
+            ));
+        }
     }
 }
