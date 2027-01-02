@@ -2488,6 +2488,7 @@ pub(super) fn parse_chart_data_labels(xml: &str) -> (bool, bool) {
                 } else if matches!(name, b"numCache" | b"strCache" | b"multiLvlStrCache")
                     && reader.read_to_end(qualified_name).is_err()
                 {
+                    unsupported = true;
                     break;
                 }
             }

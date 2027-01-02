@@ -110,7 +110,7 @@ pub(crate) fn open_xlsx_meta<R: Read + Seek>(
     let shared = if shared_xml.is_empty() {
         Vec::new()
     } else {
-        parse_shared_strings_plain(&shared_xml)
+        parse_shared_strings_plain(&shared_xml, options.retained_bytes_limit())
     };
 
     let ParsedWorkbook {
@@ -169,7 +169,7 @@ pub(crate) fn open_xlsx_meta<R: Read + Seek>(
 
 /// Lean plain-text shared-string parser matching `xlsx::parse_shared_strings`
 /// without allocating rich-text run or font structures.
-fn parse_shared_strings_plain<'a>(xml: &'a str) -> Vec<String> {
+fn parse_shared_strings_plain<'a>(xml: &'a str, max_retained_bytes: usize) -> Vec<String> {
     let mut r = Reader::from_str(xml);
     let mut out: Vec<String> = Vec::new();
     let mut cur = String::new();
@@ -187,7 +187,17 @@ fn parse_shared_strings_plain<'a>(xml: &'a str) -> Vec<String> {
                     for attribute in attrs.flatten() {
                         if local(attribute.key.as_ref()) == b"uniqueCount" {
                             if let Ok(n) = attribute.value.as_ref().parse::<usize>() {
-                                out.reserve(n.min(1 << 20));
+                                // Each `<si/>` takes at least 5 bytes in `xml`,
+                                // and each slot costs `size_of::<String>()` bytes,
+                                // so untrusted `uniqueCount` cannot amplify memory
+                                // past the actual payload or `OpenOptions` budget.
+                                let max_from_xml = xml.len() / 5;
+                                let max_from_budget =
+                                    max_retained_bytes / std::mem::size_of::<String>();
+                                let reserve = n.min(max_from_xml).min(max_from_budget).min(1 << 20);
+                                if reserve > 0 {
+                                    out.reserve(reserve);
+                                }
                             }
                             break;
                         }
@@ -341,32 +351,33 @@ fn push_bounded(out: &mut String, chunk: &str, max_bytes: usize) {
     }
 }
 
-/// Extract the first `r="..."` / `r='...'` value from a previously deferred
-/// empty `<c .../>` attribute slice (guaranteed `&`-free when deferred).
-fn parse_deferred_empty_c_ref(raw_attrs: &str) -> Option<Option<(u32, u16)>> {
+/// Extract a plain `r="..."` / `r='...'` value when it is the first attribute
+/// on an empty `<c .../>` and requires no XML 1.0 attribute normalization or
+/// entity decoding (XML 1.0 §3.3.3).
+#[inline]
+fn extract_simple_empty_c_ref(raw_attrs: &str) -> Option<&str> {
     let trimmed = raw_attrs.trim_ascii_start();
-    if let Some(rest) = trimmed.strip_prefix("r=\"") {
-        let end = rest.find('"')?;
-        let val = &rest[..end];
-        if !val
-            .as_bytes()
-            .iter()
-            .any(|&b| matches!(b, b'\t' | b'\r' | b'\n'))
-        {
-            return Some(parse_ref(val));
-        }
+    let (quote, rest) = if let Some(rest) = trimmed.strip_prefix("r=\"") {
+        ('"', rest)
     } else if let Some(rest) = trimmed.strip_prefix("r='") {
-        let end = rest.find('\'')?;
-        let val = &rest[..end];
-        if !val
-            .as_bytes()
-            .iter()
-            .any(|&b| matches!(b, b'\t' | b'\r' | b'\n'))
-        {
-            return Some(parse_ref(val));
-        }
+        ('\'', rest)
+    } else {
+        return None;
+    };
+    let end = rest.find(quote)?;
+    let after = &rest[end + 1..];
+    if !after.is_empty() && !after.as_bytes()[0].is_ascii_whitespace() {
+        return None;
     }
-    None
+    let val = &rest[..end];
+    if val
+        .as_bytes()
+        .iter()
+        .any(|&b| matches!(b, b'&' | b'\t' | b'\r' | b'\n'))
+    {
+        return None;
+    }
+    Some(val)
 }
 
 /// Mutable cell-parsing state split from `reader`/`buf` for clean disjoint
@@ -507,16 +518,14 @@ impl XlsxStreamState {
 
         let has_amp = e.as_ref().as_bytes().contains(&b'&');
         let raw_attrs = e.attributes_raw();
-        let trimmed = raw_attrs.trim_ascii_start();
-        let starts_with_simple_r = !has_amp
-            && raw_attrs.len() <= MAX_DEFERRED_EMPTY_C_BYTES
-            && (trimmed.starts_with("r=\"") || trimmed.starts_with("r='"));
-        if starts_with_simple_r {
-            self.deferred_empty_c_attrs.clear();
-            self.deferred_empty_c_attrs.push_str(trimmed);
-            self.deferred_empty_c_active = true;
-            self.deferred_empty_after = 0;
-            return true;
+        if !has_amp && raw_attrs.len() <= MAX_DEFERRED_EMPTY_C_BYTES {
+            if let Some(r_val) = extract_simple_empty_c_ref(raw_attrs) {
+                self.deferred_empty_c_attrs.clear();
+                self.deferred_empty_c_attrs.push_str(r_val);
+                self.deferred_empty_c_active = true;
+                self.deferred_empty_after = 0;
+                return true;
+            }
         }
 
         let mut ref_pos: Option<Option<(u32, u16)>> = None;
@@ -616,18 +625,15 @@ impl XlsxStreamState {
             let skip = 1u32.saturating_add(self.deferred_empty_after);
             self.deferred_empty_c_active = false;
             self.deferred_empty_after = 0;
-            let prev_ref_pos = parse_deferred_empty_c_ref(&self.deferred_empty_c_attrs);
-            self.cur_col = match prev_ref_pos {
-                Some(Some((_, col))) => u32::from(col)
+            // `deferred_empty_c_attrs` holds the validated raw value of the
+            // deferred cell's `r` attribute, so `parse_ref` returning `None`
+            // means an invalid `r` attribute (matching `Some(None)`).
+            self.cur_col = match parse_ref(&self.deferred_empty_c_attrs) {
+                Some((_, col)) => u32::from(col)
                     .checked_add(skip)
                     .and_then(|c| u16::try_from(c).ok())
                     .filter(|column| *column <= MAX_XLSX_COLUMN_INDEX),
-                Some(None) => None,
-                None => self
-                    .cur_col
-                    .and_then(|col| u32::from(col).checked_add(skip))
-                    .and_then(|c| u16::try_from(c).ok())
-                    .filter(|column| *column <= MAX_XLSX_COLUMN_INDEX),
+                None => None,
             };
         }
 
@@ -1166,5 +1172,39 @@ impl<'a, R: Read + Seek> XlsxSheetCellsReader<'a, R> {
                 _ => {}
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_shared_strings_plain_bounds_untrusted_unique_count() {
+        let tiny_sst = concat!(
+            r#"<?xml version="1.0"?>"#,
+            r#"<sst xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" uniqueCount="1048576"></sst>"#,
+        );
+        let out = parse_shared_strings_plain(tiny_sst, 8_192);
+        assert!(out.is_empty());
+        assert!(
+            out.capacity() <= tiny_sst.len() / 5,
+            "capacity {} exceeded physical XML bound {}",
+            out.capacity(),
+            tiny_sst.len() / 5
+        );
+
+        let padded_sst = format!(
+            r#"<?xml version="1.0"?><sst xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" uniqueCount="1048576">{}</sst>"#,
+            " ".repeat(4_096)
+        );
+        let tight_budget = std::mem::size_of::<String>() * 4;
+        let out_tight = parse_shared_strings_plain(&padded_sst, tight_budget);
+        assert!(out_tight.is_empty());
+        assert!(
+            out_tight.capacity() <= 4,
+            "capacity {} exceeded OpenOptions retained-byte bound",
+            out_tight.capacity()
+        );
     }
 }

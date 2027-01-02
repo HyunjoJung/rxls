@@ -408,6 +408,22 @@ pub(crate) struct CompiledSharedXlsxFormula {
     has_relative: bool,
 }
 
+#[inline]
+fn has_leading_zero_digits(token: &[u8]) -> bool {
+    let mut prev_is_digit = false;
+    for &b in token {
+        if b.is_ascii_digit() {
+            if !prev_is_digit && b == b'0' {
+                return true;
+            }
+            prev_is_digit = true;
+        } else {
+            prev_is_digit = false;
+        }
+    }
+    false
+}
+
 impl CompiledSharedXlsxFormula {
     pub(crate) fn compile(master: String, base_row: u32, base_col: u16) -> Self {
         let bytes = master.as_bytes();
@@ -440,13 +456,19 @@ impl CompiledSharedXlsxFormula {
                     let is_static = match piece {
                         ShiftPiece::CellRef {
                             col_abs, row_abs, ..
-                        } => col_abs && row_abs,
+                        } => {
+                            col_abs && row_abs && !has_leading_zero_digits(&bytes[i..i + consumed])
+                        }
                         ShiftPiece::WholeRow {
                             first_abs,
                             last_abs,
                             ..
+                        } => {
+                            first_abs
+                                && last_abs
+                                && !has_leading_zero_digits(&bytes[i..i + consumed])
                         }
-                        | ShiftPiece::WholeCol {
+                        ShiftPiece::WholeCol {
                             first_abs,
                             last_abs,
                             ..
@@ -501,9 +523,6 @@ impl CompiledSharedXlsxFormula {
         }
         let drow = i64::from(row) - i64::from(self.base_row);
         let dcol = i64::from(col) - i64::from(self.base_col);
-        if drow == 0 && dcol == 0 {
-            return self.master.clone();
-        }
         let mut out = String::with_capacity(self.master.len().saturating_add(16));
         for &piece in &self.pieces {
             emit_shifted_piece(&mut out, &self.master, piece, drow, dcol);
@@ -566,6 +585,8 @@ mod tests {
             "SUM(1:3)+SUM($1:2)+SUM(A:C)+SUM($A:B)",
             "IF('요약 시트'!A1=\"B2\",'Other'!$B2,C3)",
             "SUM($A$1:$Z$100)",
+            "$A$01+$01:$03",
+            "$A$01+B2",
             "A1+XFD1048576",
         ];
         for master in formulas {

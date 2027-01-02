@@ -735,11 +735,11 @@ fn parse_xf_numfmt_id(e: &quick_xml::events::BytesStart<'_>) -> u16 {
     let mut attrs = e.attributes();
     attrs.with_checks(false);
     for attribute in attrs.flatten() {
-        if local(attribute.key.as_ref()) == b"numFmtId" {
-            if let Some(val) = decode_attr_cow(&attribute) {
-                return val.parse::<u16>().unwrap_or(0);
-            }
-            break;
+        if local(attribute.key.as_ref()) != b"numFmtId" {
+            continue;
+        }
+        if let Some(val) = decode_attr_cow(&attribute) {
+            return val.parse::<u16>().unwrap_or(0);
         }
     }
     0
@@ -3406,5 +3406,29 @@ fn parse_alignment(e: &quick_xml::events::BytesStart<'_>) -> Alignment {
         rotation,
         indent,
         shrink_to_fit,
+    }
+}
+
+#[cfg(test)]
+mod stream_format_tests {
+    use super::*;
+
+    #[test]
+    fn parse_stream_number_formats_skips_undecodable_duplicate_numfmt_id() {
+        let styles_xml = concat!(
+            r#"<?xml version="1.0" encoding="UTF-8"?>"#,
+            r#"<styleSheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:x="urn:x">"#,
+            r#"<numFmts count="1"><numFmt numFmtId="164" formatCode="dd\.mm\.yyyy"/></numFmts>"#,
+            r#"<cellXfs count="1"><xf numFmtId="&bad;" x:numFmtId="164"/></cellXfs>"#,
+            r#"</styleSheet>"#,
+        );
+        let dom = parse_styles(styles_xml, &ThemeColors::default());
+        let stream = parse_stream_number_formats(styles_xml);
+        assert_eq!(dom.xf_numfmt[0], 164);
+        assert!(stream.is_datetime(0));
+        assert_eq!(
+            stream.format_numeric(45366.0, 0, false).as_ref(),
+            "15.03.2024"
+        );
     }
 }

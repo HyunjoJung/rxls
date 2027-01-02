@@ -261,8 +261,12 @@ fn parse_f_attrs_fast(raw_attrs: &str) -> Option<(Option<u32>, Option<SheetRange
     if !after.is_empty() {
         return None;
     }
-    let si = si_rest[..end].parse::<u32>().ok();
-    Some((si, None))
+    let si_val = &si_rest[..end];
+    if si_val.is_empty() || !si_val.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let si = si_val.parse::<u32>().ok()?;
+    Some((Some(si), None))
 }
 
 /// Single-pass zero-allocation attribute parser for `<f ...>` elements
