@@ -1,4 +1,8 @@
-import { MAX_PASTE_BYTES, rangePasteRequest } from "./clipboard.js";
+import {
+  MAX_PASTE_BYTES,
+  classifyClipboardPaste,
+  rangePasteRequest,
+} from "./clipboard.js";
 import { describeError } from "./core.js";
 
 /** Preview native clipboard events before submitting one atomic worker transaction. */
@@ -61,8 +65,15 @@ export function createRangePasteController({ grid, elements, showError, onChange
     const target = grid.getPasteTarget();
     if (!target || event.isComposing) return;
     const text = event.clipboardData?.getData("text/plain");
-    if (typeof text !== "string" || !/[\t\r\n]/.test(text)) return;
+    const paste = classifyClipboardPaste(text, {
+      hasDraft: Boolean(grid.hasDraft?.()),
+    });
+    if (paste.kind === "native") return;
     event.preventDefault();
+    if (paste.kind === "single-cell") {
+      if (typeof grid.beginEdit === "function") void grid.beginEdit(paste.value);
+      return;
+    }
     if (
       text.length > MAX_PASTE_BYTES ||
       new TextEncoder().encode(text).length > MAX_PASTE_BYTES
@@ -79,11 +90,20 @@ export function createRangePasteController({ grid, elements, showError, onChange
     } catch (error) {
       parseError = error;
     }
-    pending = { target, text, request };
+    let canPasteAsText = true;
+    try {
+      rangePasteRequest(text, target.row, target.col, {
+        ...target,
+        asText: true,
+      });
+    } catch {
+      canPasteAsText = false;
+    }
+    pending = { target, text, request, canPasteAsText };
     onChange();
     applying = false;
     applyButton.disabled = !request;
-    textButton.disabled = false;
+    textButton.disabled = !canPasteAsText;
     cancelButton.disabled = false;
     preview.replaceChildren();
     summary.textContent = request
@@ -143,7 +163,8 @@ export function createRangePasteController({ grid, elements, showError, onChange
       applying = false;
       if (pending === current) {
         applyButton.disabled = !current.request;
-        textButton.disabled = cancelButton.disabled = false;
+        textButton.disabled = !current.canPasteAsText;
+        cancelButton.disabled = false;
         cancelButton.focus();
       }
     }

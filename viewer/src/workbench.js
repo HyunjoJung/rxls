@@ -103,7 +103,7 @@ export function createWorkbench({
     setDraft,
   };
 
-  function setDraft(draft) {
+  function setDraft(draft, { refresh = true, read = null } = {}) {
     if (!draft && !cellDraft) return;
     if (draft && !sameContext(draft, currentContext())) return;
     const previous = cellDraft;
@@ -118,13 +118,68 @@ export function createWorkbench({
       ui["inspector-status"].textContent =
         `${draft.reference}: uncommitted cell edit`;
     } else if (previous) {
-      void inspect(false);
+      if (read) void selectCell({ reference: previous.reference, read });
+      else if (refresh) void inspect(false);
     }
     update();
   }
 
-  async function selectCell({ reference }) {
+  function applyInspectedCell(target, reference, result) {
+    loaded = { ...target, reference };
     ui["cell-reference"].value = reference;
+    ui["inspector-value"].value = inspectorText(result.value);
+    ui["inspector-kind"].textContent =
+      result.value.kind === "date" ? "Date serial" : result.value.kind;
+    ui["inspector-status"].textContent =
+      `${reference}: ${result.formatted || inspectorText(result.value) || "Blank cell"}`;
+  }
+
+  async function selectCell({ reference, read = null }) {
+    ui["cell-reference"].value = reference;
+    if (read) {
+      if (!state.workbook || state.busy || !state.client || cellDraft) return;
+      const token = ++request;
+      const target = currentContext();
+      context = target;
+      loaded = null;
+      pending = true;
+      ui["inspector-reference"].value = reference;
+      ui["inspector-value"].value = "";
+      ui["inspector-kind"].textContent = "";
+      ui["inspector-status"].textContent = `Reading ${reference}`;
+      update();
+      try {
+        const resolved = await read;
+        if (
+          token !== request ||
+          !sameContext(target, currentContext()) ||
+          cellDraft ||
+          !resolved
+        )
+          return;
+        if (resolved.error) {
+          ui["inspector-value"].value = describeError(resolved.error);
+          ui["inspector-status"].textContent = describeError(resolved.error);
+          return;
+        }
+        applyInspectedCell(target, reference, resolved);
+      } catch (error) {
+        if (
+          token !== request ||
+          !sameContext(target, currentContext()) ||
+          cellDraft
+        )
+          return;
+        ui["inspector-value"].value = describeError(error);
+        ui["inspector-status"].textContent = describeError(error);
+      } finally {
+        if (token === request) {
+          pending = false;
+          update();
+        }
+      }
+      return;
+    }
     if (
       ui["inspector-reference"].value === reference &&
       loaded?.reference === reference &&
@@ -266,14 +321,9 @@ export function createWorkbench({
         coordinate.col,
       );
       if (token !== request || !sameContext(target, currentContext())) return;
-      loaded = { ...target, reference: coordinate.normalized };
-      ui["cell-reference"].value = coordinate.normalized;
-      ui["inspector-value"].value = inspectorText(result.value);
-      ui["inspector-kind"].textContent =
-        result.value.kind === "date" ? "Date serial" : result.value.kind;
-      ui["inspector-status"].textContent =
-        `${coordinate.normalized}: ${result.formatted || inspectorText(result.value) || "Blank cell"}`;
-      if (notifySelection) onInspect(coordinate);
+      context = target;
+      applyInspectedCell(target, coordinate.normalized, result);
+      if (notifySelection) onInspect({ ...coordinate, result });
     } catch (error) {
       if (token !== request || !sameContext(target, currentContext())) return;
       ui["inspector-value"].value = describeError(error);

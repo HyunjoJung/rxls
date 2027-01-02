@@ -286,8 +286,8 @@ const workbench = createWorkbench({
   readOnly: Boolean(vscodeHost),
   openFile: chooseFile,
   setZoom,
-  onInspect: ({ row, col }) => {
-    void grid?.select(row, col, { focus: false });
+  onInspect: ({ row, col, result }) => {
+    void grid?.select(row, col, { focus: false, readResult: result });
   },
   onEditCell: async ({ reference }) => {
     const { row, col } = parseCellReference(reference);
@@ -306,8 +306,8 @@ grid = createGridEditor({
   onSelection: (selection) => {
     void workbench.selectCell(selection);
   },
-  onDraft: (draft) => {
-    workbench.setDraft(draft);
+  onDraft: (draft, options) => {
+    workbench.setDraft(draft, options);
     embedHost?.publishState();
   },
   focusOutsideGrid,
@@ -996,9 +996,10 @@ async function renderCurrent({ fit }) {
     else applyZoom();
     updatePageUi();
     setBusy(false);
-    if (rendered.interaction) grid.mount(rendered.interaction, state.svgElement);
-    else grid.invalidate();
-    void workbench.refresh();
+    const mounted = rendered.interaction
+      ? grid.mount(rendered.interaction, state.svgElement)
+      : (grid.invalidate(), false);
+    if (!mounted || !grid.hasSelection?.()) void workbench.refresh();
     elements["status-message"].textContent = `${sheet.name} rendered`;
     elements["render-detail"].textContent = mode === "page" ? `Page ${state.pageIndex + 1}` : "Full sheet";
     return { status: "ready" };

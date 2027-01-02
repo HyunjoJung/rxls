@@ -2,6 +2,7 @@ import { gridCellReference, inlineCellValue } from "./grid-editor.js";
 
 export const MAX_PASTE_BYTES = 1024 * 1024;
 export const MAX_PASTE_CELLS = 10_000;
+export const MAX_EDIT_REQUEST_BYTES = 128 * 1024;
 const encoder = new TextEncoder();
 
 function checkSize(text) {
@@ -10,6 +11,41 @@ function checkSize(text) {
     encoder.encode(text).length > MAX_PASTE_BYTES
   )
     throw new RangeError("Clipboard size exceeds the 1 MiB paste limit.");
+}
+
+function checkCellSize(cell, row, col) {
+  const serialized = JSON.stringify(cell);
+  if (
+    serialized.length > MAX_EDIT_REQUEST_BYTES ||
+    encoder.encode(serialized).length > MAX_EDIT_REQUEST_BYTES
+  )
+    throw new RangeError(
+      `Cell ${gridCellReference(row, col)} size exceeds the 128 KiB per-cell edit limit.`,
+    );
+}
+
+/** Classify clipboard text as native paste, decoded single-cell paste, or multi-cell range modal. */
+export function classifyClipboardPaste(text, { hasDraft = false } = {}) {
+  if (typeof text !== "string" || !/[\t\r\n]/.test(text))
+    return { kind: "native" };
+  if (hasDraft && !text.includes("\t")) return { kind: "native" };
+  if (text.length > MAX_PASTE_BYTES) return { kind: "range" };
+  try {
+    const rows = parseClipboardRange(text);
+    if (rows.length === 1 && rows[0].length === 1) {
+      return hasDraft
+        ? { kind: "native" }
+        : { kind: "single-cell", value: rows[0][0] };
+    }
+    return { kind: "range" };
+  } catch {
+    return { kind: "range" };
+  }
+}
+
+/** Return true only when clipboard text represents a multi-cell or malformed range paste. */
+export function isRangePasteCandidate(text, options = {}) {
+  return classifyClipboardPaste(text, options).kind === "range";
 }
 
 /** Decode spreadsheet TSV without interpreting HTML or requesting clipboard access. */
@@ -98,10 +134,12 @@ export function rangePasteRequest(
     col + rows[0].length > 16_384
   )
     throw new RangeError("The pasted range exceeds the worksheet boundaries.");
-  const values = rows.map((items) =>
-    items.map((value) =>
-      asText ? { kind: "text", value } : inlineCellValue(value),
-    ),
+  const values = rows.map((items, rowOffset) =>
+    items.map((value, colOffset) => {
+      const cell = asText ? { kind: "text", value } : inlineCellValue(value);
+      checkCellSize(cell, row + rowOffset, col + colOffset);
+      return cell;
+    }),
   );
   checkSize(
     JSON.stringify({ sheetIndex, startRow: row, startCol: col, values }),
