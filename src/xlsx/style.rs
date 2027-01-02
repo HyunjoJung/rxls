@@ -6,9 +6,7 @@ use quick_xml::events::Event;
 use quick_xml::Reader;
 
 use super::theme::{apply_tint, color_attr, parse_color, ThemeColors};
-#[cfg(test)]
-use super::unique_parsed_attr;
-use super::{attr, attr_true, local, parse_bool_attr, unique_attr};
+use super::{attr, attr_true, local, parse_bool_attr, unique_attr, unique_parsed_attr};
 use crate::model::{CellStyleOverlay, TableStyleDefinition, TableStyleRegion};
 use crate::{
     format, Alignment, Border, BorderStyle, CellProtection, CellStyle, Color, Fill, Font,
@@ -197,20 +195,40 @@ fn parse_indexed_colors(xml: &str, losses: &mut Vec<StyleLoss>) -> Vec<Color> {
     colors
 }
 
-/// `<styleSheet>`: `<numFmts><numFmt numFmtId formatCode/>` + the `<cellXfs>`
-/// `<xf numFmtId/>` list (cell `s` indexes cellXfs).
-fn retain_custom_number_format(styles: &mut Styles, e: &quick_xml::events::BytesStart<'_>) {
-    let (Some(id), Some(code)) = (attr(e, b"numFmtId"), attr(e, b"formatCode")) else {
-        return;
-    };
-    let Ok(id) = id.parse::<u16>() else {
-        return;
-    };
-    if code.len() > MAX_XLSX_FORMAT_CODE_BYTES {
-        add_differential_loss(&mut styles.losses, StyleLossKind::LimitExceeded, 1);
-        return;
+fn parse_numfmt_attrs(e: &quick_xml::events::BytesStart<'_>) -> Option<(u16, String)> {
+    let (mut id, mut code) = (None, None);
+    let mut attrs = e.attributes();
+    attrs.with_checks(false);
+    for a in attrs.flatten() {
+        match local(a.key.as_ref()) {
+            b"numFmtId" if id.is_none() => {
+                if let Some(v) = decode_attr_cow(&a) {
+                    id = Some(v.parse::<u16>().ok());
+                }
+            }
+            b"formatCode" if code.is_none() => {
+                if let Some(v) = decode_attr_cow(&a) {
+                    code = Some(v.into_owned());
+                }
+            }
+            _ => {}
+        }
+        if id.is_some() && code.is_some() {
+            break;
+        }
     }
-    if !styles.custom.contains_key(&id) && styles.custom.len() >= MAX_XLSX_CUSTOM_NUMBER_FORMATS {
+    Some((id??, code?))
+}
+
+/// `<styleSheet>`: `<numFmts><numFmt numFmtId formatCode/>` + `<cellXfs><xf numFmtId/>`.
+fn retain_custom_number_format(styles: &mut Styles, e: &quick_xml::events::BytesStart<'_>) {
+    let Some((id, code)) = parse_numfmt_attrs(e) else {
+        return;
+    };
+    if code.len() > MAX_XLSX_FORMAT_CODE_BYTES
+        || (!styles.custom.contains_key(&id)
+            && styles.custom.len() >= MAX_XLSX_CUSTOM_NUMBER_FORMATS)
+    {
         add_differential_loss(&mut styles.losses, StyleLossKind::LimitExceeded, 1);
         return;
     }
@@ -227,71 +245,51 @@ fn decode_attr_cow<'a>(
     crate::xmlattr::decode_cow(attribute)
 }
 
-fn unique_parsed_attr_cow<T: std::str::FromStr>(
-    e: &quick_xml::events::BytesStart<'_>,
-    key: &[u8],
-) -> std::result::Result<Option<T>, ()> {
-    let mut value = None;
-    for attribute in e.attributes() {
-        let attribute = attribute.map_err(|_| ())?;
-        if local(attribute.key.as_ref()) != key {
-            continue;
-        }
-        if value.is_some() {
-            return Err(());
-        }
-        let decoded = decode_attr_cow(&attribute).ok_or(())?;
-        value = Some(decoded.parse::<T>().map_err(|_| ())?);
-    }
-    Ok(value)
-}
-
 struct CellStyleNormalAttrs {
     builtin_id: Option<u32>,
     named_normal: bool,
     xf_id: std::result::Result<Option<usize>, ()>,
 }
 
-/// Single-pass zero-allocation extraction of `<cellStyle builtinId name xfId/>`
-/// preserving exact duplicate-attribute and parse-error provenance rules.
 fn parse_cell_style_normal_attrs(
     e: &quick_xml::events::BytesStart<'_>,
 ) -> std::result::Result<CellStyleNormalAttrs, ()> {
-    let mut builtin_seen = false;
-    let mut builtin_id: Option<u32> = None;
-    let mut name_seen = false;
-    let mut named_normal = false;
-    let mut xf_seen = false;
-    let mut xf_id: std::result::Result<Option<usize>, ()> = Ok(None);
-    for attribute in e.attributes() {
-        let attribute = attribute.map_err(|_| ())?;
-        match local(attribute.key.as_ref()) {
+    let (mut b_seen, mut n_seen, mut x_seen) = (false, false, false);
+    let (mut builtin_id, mut named_normal, mut xf_id) = (None, false, Ok(None));
+    for a in e.attributes() {
+        let a = a.map_err(|_| ())?;
+        match local(a.key.as_ref()) {
             b"builtinId" => {
-                if builtin_seen {
+                if b_seen {
                     return Err(());
                 }
-                builtin_seen = true;
-                let decoded = decode_attr_cow(&attribute).ok_or(())?;
-                builtin_id = Some(decoded.parse::<u32>().map_err(|_| ())?);
+                b_seen = true;
+                builtin_id = Some(
+                    decode_attr_cow(&a)
+                        .ok_or(())?
+                        .parse::<u32>()
+                        .map_err(|_| ())?,
+                );
             }
             b"name" => {
-                if name_seen {
+                if n_seen {
                     return Err(());
                 }
-                name_seen = true;
-                let decoded = decode_attr_cow(&attribute).ok_or(())?;
-                named_normal = decoded.eq_ignore_ascii_case("Normal");
+                n_seen = true;
+                named_normal = decode_attr_cow(&a)
+                    .ok_or(())?
+                    .eq_ignore_ascii_case("Normal");
             }
             b"xfId" => {
-                if xf_seen {
-                    xf_id = Err(());
+                xf_id = if x_seen {
+                    Err(())
                 } else {
-                    xf_seen = true;
-                    xf_id = decode_attr_cow(&attribute)
-                        .and_then(|val| val.parse::<usize>().ok())
+                    x_seen = true;
+                    decode_attr_cow(&a)
+                        .and_then(|v| v.parse::<usize>().ok())
                         .map(Some)
-                        .ok_or(());
-                }
+                        .ok_or(())
+                };
             }
             _ => {}
         }
@@ -634,51 +632,55 @@ fn parse_cell_xf_attrs(e: &quick_xml::events::BytesStart<'_>) -> ParsedCellXfAtt
     }
 }
 
-/// Lean single-pass number-format parser for streaming [`crate::WorkbookReader`].
-///
-/// Extracts only `<numFmts><numFmt numFmtId formatCode/>` and `<cellXfs><xf numFmtId/>`
-/// (ECMA-376 §18.8.30 / §18.8.10), skipping fonts, fills, borders, `cellStyleXfs`,
-/// `cellStyles`, `dxfs`, `tableStyles`, `colors`, and `extLst` while enforcing the
-/// same record and format-code caps as [`parse_styles`].
+/// Lean single-pass number-format parser for streaming [`crate::WorkbookReader`]
+/// (ECMA-376 §18.8.30 / §18.8.10).
 pub(crate) fn parse_stream_number_formats(xml: &str) -> crate::stream::StreamNumberFormats {
     let mut reader = Reader::from_str(xml);
-    let mut xf_numfmt: Vec<u16> = Vec::new();
-    let mut custom: HashMap<u16, String> = HashMap::new();
-    let mut in_cell_xfs = false;
+    let (mut xf_numfmt, mut custom, mut in_cell_xfs) = (Vec::new(), HashMap::new(), false);
+    let mut record = |e: &quick_xml::events::BytesStart<'_>, name: &[u8], in_cell_xfs: bool| {
+        if in_cell_xfs {
+            if name == b"xf" && xf_numfmt.len() < MAX_XLSX_STYLE_RECORDS {
+                xf_numfmt.push(parse_xf_numfmt_id(e));
+            }
+        } else if name == b"numFmt" {
+            if let Some((id, code)) = parse_numfmt_attrs(e) {
+                if code.len() <= MAX_XLSX_FORMAT_CODE_BYTES
+                    && (custom.contains_key(&id) || custom.len() < MAX_XLSX_CUSTOM_NUMBER_FORMATS)
+                {
+                    custom.insert(id, code);
+                }
+            }
+        }
+    };
     loop {
         match reader.read_event() {
             Ok(Event::Start(e)) => {
                 let qname = e.name();
                 let name = local(qname.as_ref());
-                if in_cell_xfs {
-                    if name == b"xf" && xf_numfmt.len() < MAX_XLSX_STYLE_RECORDS {
-                        xf_numfmt.push(parse_xf_numfmt_id(&e));
+                if !in_cell_xfs && name == b"cellXfs" {
+                    in_cell_xfs = true;
+                } else if !in_cell_xfs
+                    && matches!(
+                        name,
+                        b"fonts"
+                            | b"fills"
+                            | b"borders"
+                            | b"cellStyleXfs"
+                            | b"cellStyles"
+                            | b"dxfs"
+                            | b"tableStyles"
+                            | b"colors"
+                            | b"extLst"
+                    )
+                {
+                    if reader.read_to_end(qname).is_err() {
+                        break;
                     }
                 } else {
-                    match name {
-                        b"cellXfs" => in_cell_xfs = true,
-                        b"numFmt" => retain_stream_custom_numfmt(&mut custom, &e),
-                        b"fonts" | b"fills" | b"borders" | b"cellStyleXfs" | b"cellStyles"
-                        | b"dxfs" | b"tableStyles" | b"colors" | b"extLst"
-                            if reader.read_to_end(qname).is_err() =>
-                        {
-                            break;
-                        }
-                        _ => {}
-                    }
+                    record(&e, name, in_cell_xfs);
                 }
             }
-            Ok(Event::Empty(e)) => {
-                let qname = e.name();
-                let name = local(qname.as_ref());
-                if in_cell_xfs {
-                    if name == b"xf" && xf_numfmt.len() < MAX_XLSX_STYLE_RECORDS {
-                        xf_numfmt.push(parse_xf_numfmt_id(&e));
-                    }
-                } else if name == b"numFmt" {
-                    retain_stream_custom_numfmt(&mut custom, &e);
-                }
-            }
+            Ok(Event::Empty(e)) => record(&e, local(e.name().as_ref()), in_cell_xfs),
             Ok(Event::End(e)) if in_cell_xfs && local(e.name().as_ref()) == b"cellXfs" => {
                 in_cell_xfs = false;
             }
@@ -689,57 +691,16 @@ pub(crate) fn parse_stream_number_formats(xml: &str) -> crate::stream::StreamNum
     crate::stream::StreamNumberFormats::from_parts(xf_numfmt, custom)
 }
 
-fn retain_stream_custom_numfmt(
-    custom: &mut HashMap<u16, String>,
-    e: &quick_xml::events::BytesStart<'_>,
-) {
-    let mut id_seen = false;
-    let mut id: Option<u16> = None;
-    let mut code_seen = false;
-    let mut code: Option<String> = None;
-    let mut attrs = e.attributes();
-    attrs.with_checks(false);
-    for attribute in attrs.flatten() {
-        match local(attribute.key.as_ref()) {
-            b"numFmtId" if !id_seen => {
-                if let Some(val) = decode_attr_cow(&attribute) {
-                    id_seen = true;
-                    id = val.parse::<u16>().ok();
-                }
-            }
-            b"formatCode" if !code_seen => {
-                if let Some(val) = decode_attr_cow(&attribute) {
-                    code_seen = true;
-                    if val.len() <= MAX_XLSX_FORMAT_CODE_BYTES {
-                        code = Some(val.into_owned());
-                    }
-                }
-            }
-            _ => {}
-        }
-        if id_seen && code_seen {
-            break;
-        }
-    }
-    let (Some(id), Some(code)) = (id, code) else {
-        return;
-    };
-    if !custom.contains_key(&id) && custom.len() >= MAX_XLSX_CUSTOM_NUMBER_FORMATS {
-        return;
-    }
-    custom.insert(id, code);
-}
-
 #[inline]
 fn parse_xf_numfmt_id(e: &quick_xml::events::BytesStart<'_>) -> u16 {
     let mut attrs = e.attributes();
     attrs.with_checks(false);
-    for attribute in attrs.flatten() {
-        if local(attribute.key.as_ref()) != b"numFmtId" {
+    for a in attrs.flatten() {
+        if local(a.key.as_ref()) != b"numFmtId" {
             continue;
         }
-        if let Some(val) = decode_attr_cow(&attribute) {
-            return val.parse::<u16>().unwrap_or(0);
+        if let Some(v) = decode_attr_cow(&a) {
+            return v.parse::<u16>().unwrap_or(0);
         }
     }
     0
@@ -1215,7 +1176,7 @@ pub(crate) fn parse_styles(xml: &str, theme: &ThemeColors) -> Styles {
                                     if cell_style_xf_font_ids.len() >= MAX_XLSX_STYLE_RECORDS {
                                         normal_provenance_ok = false;
                                     } else {
-                                        match unique_parsed_attr_cow::<usize>(&e, b"fontId") {
+                                        match unique_parsed_attr::<usize>(&e, b"fontId") {
                                             Ok(fid) => cell_style_xf_font_ids.push(fid),
                                             Err(()) => normal_provenance_ok = false,
                                         }

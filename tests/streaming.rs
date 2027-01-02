@@ -22,24 +22,52 @@ fn build_zip(entries: &[(&str, &[u8])]) -> Vec<u8> {
 }
 
 fn minimal_xlsx(sheet_xml: &str) -> Vec<u8> {
-    build_zip(&[
+    minimal_xlsx_parts(sheet_xml, None, None)
+}
+
+fn minimal_xlsx_parts(sheet_xml: &str, styles_xml: Option<&str>, sst_xml: Option<&str>) -> Vec<u8> {
+    let mut rels = String::from(
+        r#"<?xml version="1.0" encoding="UTF-8"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/>"#,
+    );
+    let mut entries: Vec<(&str, &[u8])> = vec![
         (
             "xl/workbook.xml",
-            br#"<?xml version="1.0" encoding="UTF-8"?>
-<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"
-          xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">
-  <sheets><sheet name="Sheet1" sheetId="1" r:id="rId1"/></sheets>
-</workbook>"#,
-        ),
-        (
-            "xl/_rels/workbook.xml.rels",
-            br#"<?xml version="1.0" encoding="UTF-8"?>
-<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
-  <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/>
-</Relationships>"#,
+            br#"<?xml version="1.0" encoding="UTF-8"?><workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><sheets><sheet name="Sheet1" sheetId="1" r:id="rId1"/></sheets></workbook>"#,
         ),
         ("xl/worksheets/sheet1.xml", sheet_xml.as_bytes()),
-    ])
+    ];
+    if let Some(sst) = sst_xml {
+        rels.push_str(r#"<Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/sharedStrings" Target="sharedStrings.xml"/>"#);
+        entries.push(("xl/sharedStrings.xml", sst.as_bytes()));
+    }
+    if let Some(styles) = styles_xml {
+        rels.push_str(r#"<Relationship Id="rId3" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles" Target="styles.xml"/>"#);
+        entries.push(("xl/styles.xml", styles.as_bytes()));
+    }
+    rels.push_str("</Relationships>");
+    entries.push(("xl/_rels/workbook.xml.rels", rels.as_bytes()));
+    build_zip(&entries)
+}
+
+fn assert_display_parity<R: std::io::Read + std::io::Seek>(
+    dom_sheet: &rxls::Sheet,
+    reader: &mut WorkbookReader<R>,
+    idx: usize,
+) {
+    let dom_cells: Vec<_> = dom_sheet
+        .display_cells()
+        .map(|dc| (dc.row, dc.col, dc.value.clone(), dc.formatted.to_owned()))
+        .collect();
+    let streamed: Vec<_> = reader
+        .worksheet_cells_at(idx)
+        .unwrap()
+        .map(|res| {
+            let cell = res.unwrap();
+            let display = cell.format_display().into_owned();
+            (cell.row(), cell.col(), cell.into_cell(), display)
+        })
+        .collect();
+    assert_eq!(streamed, dom_cells, "mismatch on {}", dom_sheet.name);
 }
 
 #[test]
@@ -75,20 +103,7 @@ fn xlsx_streaming_matches_dom_across_cell_types_and_formats() {
     assert_eq!(reader.sheet_metadata()[0].visible, SheetVisible::Visible);
 
     for (idx, dom_sheet) in dom.sheets.iter().enumerate() {
-        let dom_cells: Vec<(u32, u16, Cell, String)> = dom_sheet
-            .display_cells()
-            .map(|dc| (dc.row, dc.col, dc.value.clone(), dc.formatted.to_owned()))
-            .collect();
-        let streamed: Vec<(u32, u16, Cell, String)> = reader
-            .worksheet_cells_at(idx)
-            .unwrap()
-            .map(|res| {
-                let cell = res.unwrap();
-                let display = cell.format_display().into_owned();
-                (cell.row(), cell.col(), cell.into_cell(), display)
-            })
-            .collect();
-        assert_eq!(streamed, dom_cells, "mismatch on sheet {}", dom_sheet.name);
+        assert_display_parity(dom_sheet, &mut reader, idx);
     }
 
     // Re-open by name and test early stop (first 5 cells only).
@@ -129,21 +144,7 @@ fn xlsx_streaming_shared_array_inline_and_iso_date_parity() {
     let bytes = minimal_xlsx(sheet_xml);
     let dom = Workbook::open(&bytes).unwrap();
     let mut reader = WorkbookReader::from_bytes(&bytes).unwrap();
-
-    let dom_cells: Vec<(u32, u16, Cell, String)> = dom.sheets[0]
-        .display_cells()
-        .map(|dc| (dc.row, dc.col, dc.value.clone(), dc.formatted.to_owned()))
-        .collect();
-    let streamed: Vec<(u32, u16, Cell, String)> = reader
-        .worksheet_cells("Sheet1")
-        .unwrap()
-        .map(|res| {
-            let cell = res.unwrap();
-            let display = cell.format_display().into_owned();
-            (cell.row(), cell.col(), cell.into_cell(), display)
-        })
-        .collect();
-    assert_eq!(streamed, dom_cells);
+    assert_display_parity(&dom.sheets[0], &mut reader, 0);
 }
 
 #[test]
@@ -160,20 +161,7 @@ fn xlsx_streaming_fixture_parity() {
             ));
             continue;
         }
-        let dom_cells: Vec<(u32, u16, Cell, String)> = dom_sheet
-            .display_cells()
-            .map(|dc| (dc.row, dc.col, dc.value.clone(), dc.formatted.to_owned()))
-            .collect();
-        let streamed: Vec<(u32, u16, Cell, String)> = reader
-            .worksheet_cells_at(idx)
-            .unwrap()
-            .map(|res| {
-                let cell = res.unwrap();
-                let display = cell.format_display().into_owned();
-                (cell.row(), cell.col(), cell.into_cell(), display)
-            })
-            .collect();
-        assert_eq!(streamed, dom_cells, "mismatch on {}", dom_sheet.name);
+        assert_display_parity(dom_sheet, &mut reader, idx);
     }
 }
 
@@ -194,27 +182,29 @@ fn xlsb_streaming_fixture_parity() {
             ));
             continue;
         }
-        let dom_cells: Vec<(u32, u16, Cell, String)> = dom_sheet
-            .display_cells()
-            .map(|dc| (dc.row, dc.col, dc.value.clone(), dc.formatted.to_owned()))
-            .collect();
-        let streamed: Vec<(u32, u16, Cell, String)> = reader
-            .worksheet_cells_at(idx)
-            .unwrap()
-            .map(|res| {
-                let cell = res.unwrap();
-                let display = cell.format_display().into_owned();
-                (cell.row(), cell.col(), cell.into_cell(), display)
-            })
-            .collect();
-        assert_eq!(streamed, dom_cells, "XLSB mismatch on {}", dom_sheet.name);
+        assert_display_parity(dom_sheet, &mut reader, idx);
     }
+}
+
+fn two_sheet_xlsx(names: (&str, &str), targets: (&str, &str), sheets: &[(&str, &[u8])]) -> Vec<u8> {
+    let wb = format!(
+        r#"<?xml version="1.0" encoding="UTF-8"?><workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><sheets><sheet name="{}" sheetId="1" r:id="rId1"/><sheet name="{}" sheetId="2" r:id="rId2"/></sheets></workbook>"#,
+        names.0, names.1
+    );
+    let rels = format!(
+        r#"<?xml version="1.0" encoding="UTF-8"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="{}"/><Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="{}"/></Relationships>"#,
+        targets.0, targets.1
+    );
+    let mut entries = vec![
+        ("xl/workbook.xml", wb.as_bytes()),
+        ("xl/_rels/workbook.xml.rels", rels.as_bytes()),
+    ];
+    entries.extend_from_slice(sheets);
+    build_zip(&entries)
 }
 
 #[test]
 fn xlsx_lazy_reader_does_not_open_untouched_sheets() {
-    // Sheet2 has a huge entity bomb (> 1M `&amp;`), while Sheet1 is tiny and valid.
-    // Opening the workbook and reading Sheet1 must succeed without touching Sheet2.
     let mut bomb = String::from(
         r#"<?xml version="1.0" encoding="UTF-8"?><worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData><row r="1"><c r="A1" t="inlineStr"><is><t>"#,
     );
@@ -223,37 +213,21 @@ fn xlsx_lazy_reader_does_not_open_untouched_sheets() {
     }
     bomb.push_str("</t></is></c></row></sheetData></worksheet>");
 
-    let bytes = build_zip(&[
-        (
-            "xl/workbook.xml",
-            br#"<?xml version="1.0" encoding="UTF-8"?>
-<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"
-          xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">
-  <sheets>
-    <sheet name="Good" sheetId="1" r:id="rId1"/>
-    <sheet name="Bomb" sheetId="2" r:id="rId2"/>
-  </sheets>
-</workbook>"#,
-        ),
-        (
-            "xl/_rels/workbook.xml.rels",
-            br#"<?xml version="1.0" encoding="UTF-8"?>
-<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
-  <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/>
-  <Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet2.xml"/>
-</Relationships>"#,
-        ),
-        (
-            "xl/worksheets/sheet1.xml",
-            br#"<?xml version="1.0" encoding="UTF-8"?><worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData><row r="1"><c r="A1"><v>7</v></c></row></sheetData></worksheet>"#,
-        ),
-        ("xl/worksheets/sheet2.xml", bomb.as_bytes()),
-    ]);
+    let bytes = two_sheet_xlsx(
+        ("Good", "Bomb"),
+        ("worksheets/sheet1.xml", "worksheets/sheet2.xml"),
+        &[
+            (
+                "xl/worksheets/sheet1.xml",
+                br#"<?xml version="1.0" encoding="UTF-8"?><worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData><row r="1"><c r="A1"><v>7</v></c></row></sheetData></worksheet>"#,
+            ),
+            ("xl/worksheets/sheet2.xml", bomb.as_bytes()),
+        ],
+    );
 
     let mut reader = WorkbookReader::from_bytes(&bytes).unwrap();
     assert_eq!(reader.sheet_names(), vec!["Good", "Bomb"]);
 
-    // Reading "Good" succeeds cleanly.
     let good_cells: Vec<_> = reader
         .worksheet_cells("Good")
         .unwrap()
@@ -262,7 +236,6 @@ fn xlsx_lazy_reader_does_not_open_untouched_sheets() {
     assert_eq!(good_cells.len(), 1);
     assert_eq!(good_cells[0].value(), &StreamValue::Number(7.0));
 
-    // Streaming "Bomb" triggers the per-worksheet entity-reference limit.
     let err = reader
         .worksheet_cells("Bomb")
         .unwrap()
@@ -276,32 +249,14 @@ fn xlsx_lazy_reader_does_not_open_untouched_sheets() {
 
 #[test]
 fn streaming_enforces_max_sheets_duplicate_parts_and_inflated_budget() {
-    // 1. Duplicate worksheet part reference is rejected at open time.
-    let dup = build_zip(&[
-        (
-            "xl/workbook.xml",
-            br#"<?xml version="1.0" encoding="UTF-8"?>
-<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"
-          xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">
-  <sheets>
-    <sheet name="S1" sheetId="1" r:id="rId1"/>
-    <sheet name="S2" sheetId="2" r:id="rId2"/>
-  </sheets>
-</workbook>"#,
-        ),
-        (
-            "xl/_rels/workbook.xml.rels",
-            br#"<?xml version="1.0" encoding="UTF-8"?>
-<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
-  <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/>
-  <Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/>
-</Relationships>"#,
-        ),
-        (
+    let dup = two_sheet_xlsx(
+        ("S1", "S2"),
+        ("worksheets/sheet1.xml", "worksheets/sheet1.xml"),
+        &[(
             "xl/worksheets/sheet1.xml",
             br#"<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData/></worksheet>"#,
-        ),
-    ]);
+        )],
+    );
     let err = WorkbookReader::from_bytes(&dup).expect_err("duplicate sheet part must be rejected");
     assert!(err.to_string().contains("duplicate"), "got: {err}");
 
@@ -385,22 +340,24 @@ fn streaming_missing_sheet_and_non_zip_errors() {
     ));
 }
 
+fn zip64_eocd_100k(comment: &[u8]) -> Vec<u8> {
+    let mut z = vec![0u8; 98];
+    z[0..4].copy_from_slice(&[0x50, 0x4B, 0x06, 0x06]);
+    z[32..40].copy_from_slice(&100_000u64.to_le_bytes());
+    z[56..60].copy_from_slice(&[0x50, 0x4B, 0x06, 0x07]);
+    z[76..80].copy_from_slice(&[0x50, 0x4B, 0x05, 0x06]);
+    z[86..88].copy_from_slice(&0xFFFFu16.to_le_bytes());
+    z[96..98].copy_from_slice(&(comment.len() as u16).to_le_bytes());
+    z.extend_from_slice(comment);
+    z
+}
+
 #[test]
 fn streaming_rejects_excessive_eocd_entries_and_formula_attr_entity_bombs() {
-    // 1. Synthetic ZIP64 EOCD declaring 100,000 entries (exceeds MAX_ZIP_ENTRIES = 65,536)
-    // must be rejected before ZipArchive parses the central directory.
-    let mut z64_zip = vec![0u8; 56 + 20 + 22];
-    z64_zip[0..4].copy_from_slice(&[0x50, 0x4B, 0x06, 0x06]);
-    z64_zip[32..40].copy_from_slice(&100_000u64.to_le_bytes());
-    z64_zip[56..60].copy_from_slice(&[0x50, 0x4B, 0x06, 0x07]);
-    z64_zip[64..72].copy_from_slice(&0u64.to_le_bytes());
-    z64_zip[76..80].copy_from_slice(&[0x50, 0x4B, 0x05, 0x06]);
-    z64_zip[86..88].copy_from_slice(&0xFFFFu16.to_le_bytes());
-    let err = WorkbookReader::from_bytes(&z64_zip)
+    let err = WorkbookReader::from_bytes(&zip64_eocd_100k(&[]))
         .expect_err("ZIP64 EOCD declaring >65,536 entries must be rejected");
     assert!(err.to_string().contains("too many entries"), "got: {err}");
 
-    // 2. Entity references inside `<f>` attributes count against MAX_XML_GENERAL_REFS.
     let mut attr_bomb = String::from(
         r#"<?xml version="1.0" encoding="UTF-8"?><worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData><row r="1"><c r="A1"><f t="array" ref=""#,
     );
@@ -423,29 +380,12 @@ fn streaming_rejects_excessive_eocd_entries_and_formula_attr_entity_bombs() {
 
 #[test]
 fn streaming_eocd_ignores_forged_signature_in_zip_comment() {
-    // Real EOCD declaring 100,000 entries (via ZIP64 EOCD) followed by a ZIP
-    // archive comment that embeds a forged `PK\x05\x06` signature claiming 1
-    // entry. The EOCD scanner must match `pos + 22 + comment_len == len` and
-    // still find the real EOCD, rejecting > 65,536 entries.
-    let mut forged_comment = vec![0u8; 22];
-    forged_comment[0..4].copy_from_slice(&[0x50, 0x4B, 0x05, 0x06]);
-    forged_comment[10..12].copy_from_slice(&1u16.to_le_bytes());
-    // Set forged comment_len = 5 (does not reach EOF) so it fails the length check.
-    forged_comment[20..22].copy_from_slice(&5u16.to_le_bytes());
-    forged_comment.push(0xAA); // extra byte so forged pos + 22 + 5 != end
-
-    let comment_len = forged_comment.len() as u16;
-    let mut z64_zip = vec![0u8; 56 + 20 + 22];
-    z64_zip[0..4].copy_from_slice(&[0x50, 0x4B, 0x06, 0x06]);
-    z64_zip[32..40].copy_from_slice(&100_000u64.to_le_bytes());
-    z64_zip[56..60].copy_from_slice(&[0x50, 0x4B, 0x06, 0x07]);
-    z64_zip[64..72].copy_from_slice(&0u64.to_le_bytes());
-    z64_zip[76..80].copy_from_slice(&[0x50, 0x4B, 0x05, 0x06]);
-    z64_zip[86..88].copy_from_slice(&0xFFFFu16.to_le_bytes());
-    z64_zip[96..98].copy_from_slice(&comment_len.to_le_bytes());
-    z64_zip.extend_from_slice(&forged_comment);
-
-    let err = WorkbookReader::from_bytes(&z64_zip)
+    let mut forged = vec![0u8; 22];
+    forged[0..4].copy_from_slice(&[0x50, 0x4B, 0x05, 0x06]);
+    forged[10..12].copy_from_slice(&1u16.to_le_bytes());
+    forged[20..22].copy_from_slice(&5u16.to_le_bytes());
+    forged.push(0xAA);
+    let err = WorkbookReader::from_bytes(&zip64_eocd_100k(&forged))
         .expect_err("real EOCD with >65,536 entries must not be masked by comment");
     assert!(err.to_string().contains("too many entries"), "got: {err}");
 }
@@ -555,27 +495,9 @@ fn xlsb_streaming_handles_eintr_on_every_read() {
     let mut reader = WorkbookReader::open(wrapped).unwrap();
 
     for (idx, dom_sheet) in dom.sheets.iter().enumerate() {
-        if !dom_sheet.is_worksheet {
-            continue;
+        if dom_sheet.is_worksheet {
+            assert_display_parity(dom_sheet, &mut reader, idx);
         }
-        let dom_cells: Vec<(u32, u16, Cell, String)> = dom_sheet
-            .display_cells()
-            .map(|dc| (dc.row, dc.col, dc.value.clone(), dc.formatted.to_owned()))
-            .collect();
-        let streamed: Vec<(u32, u16, Cell, String)> = reader
-            .worksheet_cells_at(idx)
-            .unwrap()
-            .map(|res| {
-                let cell = res.unwrap();
-                let display = cell.format_display().into_owned();
-                (cell.row(), cell.col(), cell.into_cell(), display)
-            })
-            .collect();
-        assert_eq!(
-            streamed, dom_cells,
-            "XLSB EINTR mismatch on {}",
-            dom_sheet.name
-        );
     }
 }
 
@@ -585,74 +507,28 @@ fn xlsx_streaming_custom_general_borrows_and_matches_dom_fast_paths() {
 
     let big_shared = "x".repeat(4_096);
     let styles_xml = concat!(
-        r#"<?xml version="1.0" encoding="UTF-8"?>"#,
-        r#"<styleSheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">"#,
-        r#"<numFmts count="3">"#,
-        r#"<numFmt numFmtId="164" formatCode="GENERAL"/>"#,
-        r#"<numFmt numFmtId="165" formatCode="0;0;0;&quot;[&quot;@&quot;]&quot;"/>"#,
-        r#"<numFmt numFmtId="166" formatCode="dd\.mm\.yyyy"/>"#,
-        r#"</numFmts>"#,
+        r#"<?xml version="1.0" encoding="UTF-8"?><styleSheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">"#,
+        r#"<numFmts count="3"><numFmt numFmtId="164" formatCode="GENERAL"/><numFmt numFmtId="165" formatCode="0;0;0;&quot;[&quot;@&quot;]&quot;"/><numFmt numFmtId="166" formatCode="dd\.mm\.yyyy"/></numFmts>"#,
         r#"<fonts count="1"><font><sz val="11"/><name val="Calibri"/></font></fonts>"#,
         r#"<cellStyleXfs count="1"><xf numFmtId="165" fontId="0"/></cellStyleXfs>"#,
-        r#"<cellXfs count="4">"#,
-        r#"<xf numFmtId="164"/>"#,
-        r#"<xf numFmtId="165"/>"#,
-        r#"<xf numFmtId="166"/>"#,
-        r#"<xf numFmtId="0"/>"#,
-        r#"</cellXfs>"#,
-        r#"<dxfs count="1"><dxf><numFmt numFmtId="164" formatCode="0;0;0;&quot;BAD&quot;@"/></dxf></dxfs>"#,
-        r#"</styleSheet>"#,
+        r#"<cellXfs count="4"><xf numFmtId="164"/><xf numFmtId="165"/><xf numFmtId="166"/><xf numFmtId="0"/></cellXfs>"#,
+        r#"<dxfs count="1"><dxf><numFmt numFmtId="164" formatCode="0;0;0;&quot;BAD&quot;@"/></dxf></dxfs></styleSheet>"#,
     );
     let sst_xml = format!(
         r#"<?xml version="1.0" encoding="UTF-8"?><sst xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" count="2" uniqueCount="2"><si><t>{big_shared}</t></si><si><t>hello</t></si></sst>"#
     );
     let sheet_xml = concat!(
-        r#"<?xml version="1.0" encoding="UTF-8"?>"#,
-        r#"<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData>"#,
-        r#"<row r="1">"#,
-        r#"<c r="A1" s="0" t="s"><v>0</v></c>"#,
-        r#"<c r="B1" s="1" t="s"><v>1</v></c>"#,
-        r#"<c r="C1" s="2"><v>45366</v></c>"#,
-        r#"<c r="D1" s="0"><v>42</v></c>"#,
-        r#"<c r="E1" s="3"><v>-0</v></c>"#,
-        r#"</row>"#,
-        r#"<row r="2">"#,
-        r#"<c r="B2" s="3"/>"#,
-        r#"<c s="3"><v>7</v></c>"#,
-        r#"<c r="D2" s="3"><f t="shared" ref="D2:D4" si="0">$A2*D$1</f><v>10</v></c>"#,
-        r#"</row>"#,
-        r#"<row r="3">"#,
-        r#"<c r="D3" s="3"><f t="shared" si="0"/><v>20</v></c>"#,
-        r#"</row>"#,
-        r#"<row r="4">"#,
-        r#"<c r="D4" s="3"><f t="shared" si="0"/><v>30</v></c>"#,
-        r#"</row>"#,
+        r#"<?xml version="1.0" encoding="UTF-8"?><worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData>"#,
+        r#"<row r="1"><c r="A1" s="0" t="s"><v>0</v></c><c r="B1" s="1" t="s"><v>1</v></c><c r="C1" s="2"><v>45366</v></c><c r="D1" s="0"><v>42</v></c><c r="E1" s="3"><v>-0</v></c></row>"#,
+        r#"<row r="2"><c r="B2" s="3"/><c s="3"><v>7</v></c><c r="D2" s="3"><f t="shared" ref="D2:D4" si="0">$A2*D$1</f><v>10</v></c></row>"#,
+        r#"<row r="3"><c r="D3" s="3"><f t="shared" si="0"/><v>20</v></c></row>"#,
+        r#"<row r="4"><c r="D4" s="3"><f t="shared" si="0"/><v>30</v></c></row>"#,
         r#"</sheetData></worksheet>"#,
     );
-    let bytes = build_zip(&[
-        (
-            "[Content_Types].xml",
-            br#"<?xml version="1.0" encoding="UTF-8"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/></Types>"#,
-        ),
-        (
-            "_rels/.rels",
-            br#"<?xml version="1.0" encoding="UTF-8"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="xl/workbook.xml"/></Relationships>"#,
-        ),
-        (
-            "xl/workbook.xml",
-            br#"<?xml version="1.0" encoding="UTF-8"?><workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><sheets><sheet name="S1" sheetId="1" r:id="rId1"/></sheets></workbook>"#,
-        ),
-        (
-            "xl/_rels/workbook.xml.rels",
-            br#"<?xml version="1.0" encoding="UTF-8"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/><Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/sharedStrings" Target="sharedStrings.xml"/><Relationship Id="rId3" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles" Target="styles.xml"/></Relationships>"#,
-        ),
-        ("xl/styles.xml", styles_xml.as_bytes()),
-        ("xl/sharedStrings.xml", sst_xml.as_bytes()),
-        ("xl/worksheets/sheet1.xml", sheet_xml.as_bytes()),
-    ]);
+    let bytes = minimal_xlsx_parts(sheet_xml, Some(styles_xml), Some(&sst_xml));
 
     let dom = Workbook::open(&bytes).unwrap();
-    let dom_cells: Vec<(u32, u16, Cell, String)> = dom.sheets[0]
+    let dom_cells: Vec<_> = dom.sheets[0]
         .display_cells()
         .map(|dc| (dc.row, dc.col, dc.value.clone(), dc.formatted.to_owned()))
         .collect();
@@ -663,14 +539,10 @@ fn xlsx_streaming_custom_general_borrows_and_matches_dom_fast_paths() {
         let cell = cell_res.unwrap();
         let disp = cell.format_display();
         match (cell.row(), cell.col()) {
-            // Custom GENERAL on shared string must borrow without allocating.
             (0, 0) => assert!(matches!(disp, Cow::Borrowed(_))),
-            // Custom 4th text section must render owned "[hello]".
             (0, 1) => assert_eq!(disp.as_ref(), "[hello]"),
-            // Small General integer and -0 borrow statically.
             (0, 3) => assert!(matches!(disp, Cow::Borrowed("42"))),
             (0, 4) => assert!(matches!(disp, Cow::Borrowed("0"))),
-            // Cell following deferred empty `<c r="B2"/>` lands at C2 (col 2).
             (1, 2) => assert!(matches!(disp, Cow::Borrowed("7"))),
             _ => {}
         }
@@ -680,49 +552,40 @@ fn xlsx_streaming_custom_general_borrows_and_matches_dom_fast_paths() {
     assert_eq!(streamed, dom_cells);
 }
 
-#[test]
-fn xlsx_streaming_untrusted_unique_count_respects_tight_open_options() {
-    let sst_xml = concat!(
-        r#"<?xml version="1.0"?>"#,
-        r#"<sst xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" uniqueCount="1048576"></sst>"#,
-    );
-    let sheet_xml = concat!(
-        r#"<?xml version="1.0" encoding="UTF-8"?>"#,
-        r#"<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData>"#,
-        r#"<row r="1"><c r="A1"><v>42</v></c></row>"#,
-        r#"</sheetData></worksheet>"#,
-    );
-    let bytes = build_zip(&[
-        (
-            "[Content_Types].xml",
-            br#"<?xml version="1.0" encoding="UTF-8"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/></Types>"#,
-        ),
-        (
-            "_rels/.rels",
-            br#"<?xml version="1.0" encoding="UTF-8"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="xl/workbook.xml"/></Relationships>"#,
-        ),
-        (
-            "xl/workbook.xml",
-            br#"<?xml version="1.0" encoding="UTF-8"?><workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><sheets><sheet name="S1" sheetId="1" r:id="rId1"/></sheets></workbook>"#,
-        ),
-        (
-            "xl/_rels/workbook.xml.rels",
-            br#"<?xml version="1.0" encoding="UTF-8"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/><Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/sharedStrings" Target="sharedStrings.xml"/></Relationships>"#,
-        ),
-        ("xl/sharedStrings.xml", sst_xml.as_bytes()),
-        ("xl/worksheets/sheet1.xml", sheet_xml.as_bytes()),
-    ]);
-
-    let opts = OpenOptions::default()
-        .max_inflated_bytes(8_192)
-        .max_retained_bytes(8_192);
-    let mut reader = WorkbookReader::from_bytes_with_options(&bytes, &opts).unwrap();
-    let cells: Vec<(u32, u16, Cell)> = reader
+fn assert_cells_match_dom(bytes: &[u8], expected: &[(u32, u16, Cell)]) {
+    let dom = Workbook::open(bytes).unwrap();
+    let dom_cells: Vec<_> = dom.sheets[0]
+        .cells()
+        .map(|(r, c, cell)| (r, c, cell.clone()))
+        .collect();
+    assert_eq!(dom_cells, expected);
+    let mut reader = WorkbookReader::from_bytes(bytes).unwrap();
+    let streamed: Vec<_> = reader
         .worksheet_cells_at(0)
         .unwrap()
         .map(|res| {
             let cell = res.unwrap();
             (cell.row(), cell.col(), cell.into_cell())
+        })
+        .collect();
+    assert_eq!(streamed, dom_cells);
+}
+
+#[test]
+fn xlsx_streaming_untrusted_unique_count_respects_tight_open_options() {
+    let sst_xml = r#"<?xml version="1.0"?><sst xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" uniqueCount="1048576"></sst>"#;
+    let sheet_xml = r#"<?xml version="1.0" encoding="UTF-8"?><worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData><row r="1"><c r="A1"><v>42</v></c></row></sheetData></worksheet>"#;
+    let bytes = minimal_xlsx_parts(sheet_xml, None, Some(sst_xml));
+    let opts = OpenOptions::default()
+        .max_inflated_bytes(8_192)
+        .max_retained_bytes(8_192);
+    let mut reader = WorkbookReader::from_bytes_with_options(&bytes, &opts).unwrap();
+    let cells: Vec<_> = reader
+        .worksheet_cells_at(0)
+        .unwrap()
+        .map(|r| {
+            let c = r.unwrap();
+            (c.row(), c.col(), c.into_cell())
         })
         .collect();
     assert_eq!(cells, vec![(0, 0, Cell::Number(42.0))]);
@@ -730,110 +593,36 @@ fn xlsx_streaming_untrusted_unique_count_respects_tight_open_options() {
 
 #[test]
 fn xlsx_streaming_empty_cell_ref_with_whitespace_matches_dom() {
-    // Raw LF/TAB/CR inside `<c r="..."/>` must advance the implicit column
-    // identically in DOM and streaming readers (XML 1.0 §3.3.3).
-    let sheet_xml = concat!(
-        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>",
-        "<worksheet xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\"><sheetData>",
-        "<row r=\"1\">",
-        "<c r=\"A1\"><v>1</v></c>",
-        "<c r=\"Z1\n\"/>",
-        "<c><v>7</v></c>",
-        "<c r=\"\tAB1\r\n\"/>",
-        "<c><v>9</v></c>",
-        "</row>",
-        "</sheetData></worksheet>",
-    );
-    let bytes = build_zip(&[
-        (
-            "[Content_Types].xml",
-            br#"<?xml version="1.0" encoding="UTF-8"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/></Types>"#,
-        ),
-        (
-            "_rels/.rels",
-            br#"<?xml version="1.0" encoding="UTF-8"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="xl/workbook.xml"/></Relationships>"#,
-        ),
-        (
-            "xl/workbook.xml",
-            br#"<?xml version="1.0" encoding="UTF-8"?><workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><sheets><sheet name="S1" sheetId="1" r:id="rId1"/></sheets></workbook>"#,
-        ),
-        (
-            "xl/_rels/workbook.xml.rels",
-            br#"<?xml version="1.0" encoding="UTF-8"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/></Relationships>"#,
-        ),
-        ("xl/worksheets/sheet1.xml", sheet_xml.as_bytes()),
-    ]);
-
-    let dom = Workbook::open(&bytes).unwrap();
-    let dom_cells: Vec<(u32, u16, Cell)> = dom.sheets[0]
-        .cells()
-        .map(|(r, c, cell)| (r, c, cell.clone()))
-        .collect();
-    assert_eq!(
-        dom_cells,
-        vec![
+    // Raw LF/TAB/CR inside `<c r="..."/>` must advance implicit columns identically (XML 1.0 §3.3.3).
+    let sheet_xml = "<?xml version=\"1.0\" encoding=\"UTF-8\"?><worksheet xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\"><sheetData><row r=\"1\"><c r=\"A1\"><v>1</v></c><c r=\"Z1\n\"/><c><v>7</v></c><c r=\"\tAB1\r\n\"/><c><v>9</v></c></row></sheetData></worksheet>";
+    assert_cells_match_dom(
+        &minimal_xlsx(sheet_xml),
+        &[
             (0, 0, Cell::Number(1.0)),
             (0, 26, Cell::Number(7.0)),
             (0, 28, Cell::Number(9.0)),
-        ]
+        ],
     );
-
-    let mut reader = WorkbookReader::from_bytes(&bytes).unwrap();
-    let streamed: Vec<(u32, u16, Cell)> = reader
-        .worksheet_cells_at(0)
-        .unwrap()
-        .map(|res| {
-            let cell = res.unwrap();
-            (cell.row(), cell.col(), cell.into_cell())
-        })
-        .collect();
-    assert_eq!(streamed, dom_cells);
 }
 
 #[test]
 fn xlsx_shared_formula_entity_ref_si_matches_dom_and_streaming() {
     let sheet_xml = concat!(
-        r#"<?xml version="1.0" encoding="UTF-8"?>"#,
-        r#"<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData>"#,
+        r#"<?xml version="1.0" encoding="UTF-8"?><worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData>"#,
         r#"<row r="2"><c r="D2"><f t="shared" ref="D2:D3" si="0">$A2*D$1</f><v>10</v></c></row>"#,
         r#"<row r="3"><c r="D3"><f t="shared" si="&#48;"/><v>20</v></c></row>"#,
         r#"</sheetData></worksheet>"#,
     );
-    let bytes = build_zip(&[
-        (
-            "[Content_Types].xml",
-            br#"<?xml version="1.0" encoding="UTF-8"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/></Types>"#,
-        ),
-        (
-            "_rels/.rels",
-            br#"<?xml version="1.0" encoding="UTF-8"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="xl/workbook.xml"/></Relationships>"#,
-        ),
-        (
-            "xl/workbook.xml",
-            br#"<?xml version="1.0" encoding="UTF-8"?><workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><sheets><sheet name="S1" sheetId="1" r:id="rId1"/></sheets></workbook>"#,
-        ),
-        (
-            "xl/_rels/workbook.xml.rels",
-            br#"<?xml version="1.0" encoding="UTF-8"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/></Relationships>"#,
-        ),
-        ("xl/worksheets/sheet1.xml", sheet_xml.as_bytes()),
-    ]);
-
-    let dom = Workbook::open(&bytes).unwrap();
-    let dom_cells: Vec<(u32, u16, Cell)> = dom.sheets[0]
-        .cells()
-        .map(|(r, c, cell)| (r, c, cell.clone()))
-        .collect();
-    assert_eq!(
-        dom_cells,
-        vec![
+    assert_cells_match_dom(
+        &minimal_xlsx(sheet_xml),
+        &[
             (
                 1,
                 3,
                 Cell::Formula {
                     formula: "$A2*D$1".to_string(),
                     cached: Box::new(Cell::Number(10.0)),
-                }
+                },
             ),
             (
                 2,
@@ -841,19 +630,8 @@ fn xlsx_shared_formula_entity_ref_si_matches_dom_and_streaming() {
                 Cell::Formula {
                     formula: "$A3*D$1".to_string(),
                     cached: Box::new(Cell::Number(20.0)),
-                }
+                },
             ),
-        ]
+        ],
     );
-
-    let mut reader = WorkbookReader::from_bytes(&bytes).unwrap();
-    let streamed: Vec<(u32, u16, Cell)> = reader
-        .worksheet_cells_at(0)
-        .unwrap()
-        .map(|res| {
-            let cell = res.unwrap();
-            (cell.row(), cell.col(), cell.into_cell())
-        })
-        .collect();
-    assert_eq!(streamed, dom_cells);
 }

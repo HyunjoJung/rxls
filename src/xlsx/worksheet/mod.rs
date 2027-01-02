@@ -207,7 +207,7 @@ pub(super) fn parse_sheet(
 /// CDATA sections are skipped linearly by `quick-xml` without entity expansion
 /// and remain bounded by the ZIP inflate budget (`MAX_WORKBOOK_INFLATED_BYTES`).
 #[inline]
-fn consume_general_refs(remaining: &mut usize, count: usize) -> bool {
+pub(crate) fn consume_general_refs(remaining: &mut usize, count: usize) -> bool {
     if count > *remaining {
         *remaining = 0;
         false
@@ -221,7 +221,7 @@ fn consume_general_refs(remaining: &mut usize, count: usize) -> bool {
 /// no XML entity references or normalization whitespace; otherwise charge any
 /// `&` reference markers against `remaining_refs` before decoding.
 #[inline]
-fn decode_attr_bounded<'a>(
+pub(crate) fn decode_attr_bounded<'a>(
     attribute: &'a quick_xml::events::attributes::Attribute<'a>,
     remaining_refs: &mut usize,
 ) -> std::result::Result<Option<std::borrow::Cow<'a, str>>, ()> {

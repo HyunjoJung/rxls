@@ -233,9 +233,7 @@ pub(crate) fn parse(chunks: &[&[u8]]) -> Vec<String> {
 }
 
 /// Read one plain `XLUnicodeString` that may span CONTINUE records, starting
-/// `skip` bytes into the first chunk (to step over a cell-record header),
-/// reusing a caller-owned UTF-16 scratch buffer and avoiding multi-chunk
-/// cursor overhead on uncontinued records.
+/// `skip` bytes into the first chunk and reusing `utf16_scratch`.
 pub(crate) fn read_continued_plain_with_scratch(
     chunks: &[&[u8]],
     skip: usize,
@@ -243,13 +241,12 @@ pub(crate) fn read_continued_plain_with_scratch(
 ) -> Option<String> {
     if chunks.len() == 1 {
         let data = chunks[0];
-        let off = skip;
-        let cch = u16::from_le_bytes([*data.get(off)?, *data.get(off + 1)?]) as usize;
-        let grbit = *data.get(off + 2)?;
+        let cch = u16::from_le_bytes([*data.get(skip)?, *data.get(skip + 1)?]) as usize;
+        let grbit = *data.get(skip + 2)?;
         if cch == 0 {
             return Some(String::new());
         }
-        let payload = data.get(off + 3..)?;
+        let payload = data.get(skip + 3..)?;
         if grbit & 0x01 == 0 {
             let slice = payload.get(..cch).unwrap_or(payload);
             if slice.is_ascii() {
@@ -257,21 +254,16 @@ pub(crate) fn read_continued_plain_with_scratch(
                     return Some(s.to_owned());
                 }
             }
-            let mut out = String::with_capacity(slice.len().saturating_mul(2));
-            for &b in slice {
-                out.push(char::from(b));
-            }
-            return Some(out);
+            return Some(slice.iter().map(|&b| char::from(b)).collect());
         }
-        let avail_chars = (payload.len() / 2).min(cch);
-        let slice = &payload[..avail_chars * 2];
+        let slice = &payload[..(payload.len() / 2).min(cch) * 2];
         utf16_scratch.clear();
         utf16_scratch.extend(
             slice
                 .as_chunks::<2>()
                 .0
                 .iter()
-                .map(|&pair| u16::from_le_bytes(pair)),
+                .map(|&p| u16::from_le_bytes(p)),
         );
         return Some(String::from_utf16_lossy(utf16_scratch));
     }

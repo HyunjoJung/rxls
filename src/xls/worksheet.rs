@@ -31,12 +31,8 @@ pub(super) struct FormulaDefinition {
 }
 
 pub(super) type FormulaDefinitions = HashMap<(usize, u32, u16), FormulaDefinition>;
-/// Bounded cache for repeated non-shared `FORMULA` `rgce` token slices.
-///
-/// Uses a lazily allocated 4 KiB Bloom-style seen filter so sheets with
-/// thousands of unique non-shared formulas skip `HashMap` lookups and
-/// redundant `String` clones on first observation while still caching every
-/// repeating `rgce`.
+/// Bounded cache for repeated non-shared `FORMULA` `rgce` slices using a lazy
+/// 4 KiB Bloom-style seen filter to skip `HashMap` churn on unique formulas.
 #[derive(Default)]
 pub(super) struct NonSharedFormulaCache<'a> {
     map: HashMap<&'a [u8], (String, usize)>,
@@ -50,25 +46,21 @@ impl<'a> NonSharedFormulaCache<'a> {
     }
 
     #[inline]
-    fn quick_hash(bytes: &[u8]) -> usize {
+    fn bit_slot(bytes: &[u8]) -> (usize, u64) {
         let mut h: u64 = 0xcbf2_9ce4_8422_2325;
         for &b in bytes {
-            h ^= u64::from(b);
-            h = h.wrapping_mul(0x0100_0000_01b3);
+            h = (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3);
         }
-        (h ^ (h >> 32)) as usize
+        let slot = ((h ^ (h >> 32)) as usize) & 32_767;
+        (slot >> 6, 1u64 << (slot & 63))
     }
 
-    /// Returns `(already_seen, cached_entry)`. When `already_seen` is `false`,
-    /// the caller skips inserting into `map` on the first sighting.
     #[inline]
     pub(super) fn probe(&mut self, rgce: &'a [u8]) -> (bool, Option<&(String, usize)>) {
         if let Some(bits) = self.seen_bits.as_mut() {
-            let slot = Self::quick_hash(rgce) & 32_767;
-            let word = &mut bits[slot >> 6];
-            let mask = 1u64 << (slot & 63);
-            if *word & mask == 0 {
-                *word |= mask;
+            let (idx, mask) = Self::bit_slot(rgce);
+            if bits[idx] & mask == 0 {
+                bits[idx] |= mask;
                 return (false, None);
             }
             return (true, self.map.get(rgce));
@@ -82,11 +74,11 @@ impl<'a> NonSharedFormulaCache<'a> {
         }
         let mut bits = Box::new([0u64; 512]);
         for &existing in self.map.keys() {
-            let slot = Self::quick_hash(existing) & 32_767;
-            bits[slot >> 6] |= 1u64 << (slot & 63);
+            let (idx, mask) = Self::bit_slot(existing);
+            bits[idx] |= mask;
         }
-        let slot = Self::quick_hash(rgce) & 32_767;
-        bits[slot >> 6] |= 1u64 << (slot & 63);
+        let (idx, mask) = Self::bit_slot(rgce);
+        bits[idx] |= mask;
         self.seen_bits = Some(bits);
         (false, None)
     }

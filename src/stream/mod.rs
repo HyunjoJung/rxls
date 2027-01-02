@@ -33,21 +33,16 @@ pub(crate) struct StreamNumberFormats {
 }
 
 impl StreamNumberFormats {
-    /// Build a dense, pre-compiled streaming number-format lookup table from
-    /// per-XF format IDs and custom format-code strings.
     pub(crate) fn from_parts(xf_numfmt: Vec<u16>, custom: HashMap<u16, String>) -> Self {
-        let mut id_to_slot: HashMap<u16, u32> = HashMap::with_capacity(custom.len());
+        let mut id_to_slot = HashMap::with_capacity(custom.len());
         let mut compiled_custom_slots = Vec::with_capacity(custom.len());
         let mut has_text_section = false;
         for (id, code) in &custom {
             let compiled = crate::format::CompiledCustomFormat::compile(code);
-            if compiled
+            has_text_section |= compiled
                 .compiled
                 .as_ref()
-                .is_some_and(crate::format::CompiledNumberFormat::has_text_section)
-            {
-                has_text_section = true;
-            }
+                .is_some_and(crate::format::CompiledNumberFormat::has_text_section);
             if let Ok(slot) = u32::try_from(compiled_custom_slots.len()) {
                 id_to_slot.insert(*id, slot);
                 compiled_custom_slots.push(compiled);
@@ -55,14 +50,13 @@ impl StreamNumberFormats {
         }
         let mut xf_compiled_custom = Vec::with_capacity(xf_numfmt.len());
         let mut xf_kind = Vec::with_capacity(xf_numfmt.len());
-        for &numfmt_id in &xf_numfmt {
-            let slot = id_to_slot.get(&numfmt_id).copied();
-            let kind = match slot {
-                Some(slot) => compiled_custom_slots[slot as usize].kind,
-                None => crate::format::classify(numfmt_id, None),
-            };
+        for &id in &xf_numfmt {
+            let slot = id_to_slot.get(&id).copied();
+            xf_kind.push(match slot {
+                Some(s) => compiled_custom_slots[s as usize].kind,
+                None => crate::format::classify(id, None),
+            });
             xf_compiled_custom.push(slot);
-            xf_kind.push(kind);
         }
         Self {
             xf_numfmt,
@@ -71,11 +65,6 @@ impl StreamNumberFormats {
             compiled_custom_slots,
             has_text_section,
         }
-    }
-
-    #[inline]
-    pub(crate) fn format_id(&self, style_idx: usize) -> u16 {
-        self.xf_numfmt.get(style_idx).copied().unwrap_or(0)
     }
 
     #[inline]
@@ -97,16 +86,12 @@ impl StreamNumberFormats {
     }
 
     #[inline]
-    pub(crate) fn kind(&self, style_idx: usize) -> crate::format::Kind {
+    pub(crate) fn is_datetime(&self, style_idx: usize) -> bool {
         self.xf_kind
             .get(style_idx)
             .copied()
             .unwrap_or(crate::format::Kind::Plain)
-    }
-
-    #[inline]
-    pub(crate) fn is_datetime(&self, style_idx: usize) -> bool {
-        self.kind(style_idx).is_datetime()
+            .is_datetime()
     }
 
     pub(crate) fn format_numeric(
@@ -121,7 +106,7 @@ impl StreamNumberFormats {
             }
             Cow::Owned(compiled.render_number(value, date1904))
         } else {
-            let fmt_id = self.format_id(style_idx);
+            let fmt_id = self.xf_numfmt.get(style_idx).copied().unwrap_or(0);
             if crate::format::is_plain_general_builtin(fmt_id) {
                 format_general_cow(value)
             } else {
@@ -137,7 +122,7 @@ impl StreamNumberFormats {
         }
         match self
             .compiled_custom(style_idx)
-            .and_then(|compiled| compiled.render_text(text))
+            .and_then(|c| c.render_text(text))
         {
             Some(rendered) => Cow::Owned(rendered),
             None => Cow::Borrowed(text),

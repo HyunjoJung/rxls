@@ -84,7 +84,9 @@ use workbook::SheetDefinedName;
 pub(crate) use workbook::{parse_workbook_with_limit, ParsedWorkbook, SheetRef, Visibility};
 #[cfg(test)]
 use worksheet::parse_sheet;
-pub(crate) use worksheet::{parse_c_attrs_fast, parse_xlsx_number, CellType};
+pub(crate) use worksheet::{
+    consume_general_refs, decode_attr_bounded, parse_c_attrs_fast, parse_xlsx_number, CellType,
+};
 use worksheet::{parse_sheet_bounded, ParsedSheet};
 #[cfg(test)]
 use worksheet::{retained_cell_cost, RETAINED_CELL_RECORD_BYTES};
@@ -1097,9 +1099,19 @@ fn unique_parsed_attr<T: std::str::FromStr>(
     e: &quick_xml::events::BytesStart<'_>,
     key: &[u8],
 ) -> std::result::Result<Option<T>, ()> {
-    unique_attr(e, key)?
-        .map(|value| value.parse::<T>().map_err(|_| ()))
-        .transpose()
+    let mut value = None;
+    for attribute in e.attributes() {
+        let attribute = attribute.map_err(|_| ())?;
+        if local(attribute.key.as_ref()) != key {
+            continue;
+        }
+        if value.is_some() {
+            return Err(());
+        }
+        let decoded = crate::xmlattr::decode_cow(&attribute).ok_or(())?;
+        value = Some(decoded.parse::<T>().map_err(|_| ())?);
+    }
+    Ok(value)
 }
 
 fn text_of(e: &quick_xml::events::BytesText<'_>) -> String {
@@ -1205,13 +1217,43 @@ fn parse_shared_strings<'a>(
     theme: &ThemeColors,
     indexed: &[Color],
 ) -> Vec<SharedString> {
+    fn apply_run_prop(
+        e: &quick_xml::events::BytesStart<'_>,
+        font: &mut crate::Font,
+        theme: &ThemeColors,
+        indexed: &[crate::Color],
+    ) {
+        match local(e.name().as_ref()) {
+            b"rFont" => {
+                font.name =
+                    attr(e, b"val").filter(|n| n.len() <= crate::limits::MAX_FONT_NAME_BYTES);
+            }
+            b"sz" => {
+                font.size_pt = attr(e, b"val")
+                    .and_then(|v| v.parse::<f32>().ok())
+                    .map(|v| v.round().clamp(1.0, f32::from(u16::MAX)) as u16);
+            }
+            b"color" => font.color = color_attr(e, theme, indexed),
+            b"b" => font.bold = true,
+            b"i" => font.italic = true,
+            b"u" => font.underline = true,
+            b"strike" => font.strikethrough = true,
+            b"vertAlign" => {
+                font.script = match attr(e, b"val").as_deref() {
+                    Some("superscript") => FormatScript::Superscript,
+                    Some("subscript") => FormatScript::Subscript,
+                    _ => FormatScript::None,
+                };
+            }
+            _ => {}
+        }
+    }
+
     let mut r = Reader::from_str(xml);
     let mut out = Vec::new();
     let mut cur = SharedString::default();
     let mut run: Option<crate::TextRun> = None;
-    let mut in_si = false;
-    let mut in_t = false;
-    let mut in_rph = false;
+    let (mut in_si, mut in_t, mut in_rph) = (false, false, false);
     let mut t_borrowed: Option<&'a str> = None;
     let mut text_element = String::new();
     loop {
@@ -1228,87 +1270,19 @@ fn parse_shared_strings<'a>(
                     t_borrowed = None;
                     text_element.clear();
                 }
-                b"rFont" if run.is_some() => {
+                _ => {
                     if let Some(run) = run.as_mut() {
-                        run.font.name = attr(&e, b"val")
-                            .filter(|name| name.len() <= crate::limits::MAX_FONT_NAME_BYTES);
+                        apply_run_prop(&e, &mut run.font, theme, indexed);
                     }
                 }
-                b"sz" if run.is_some() => {
-                    if let Some(run) = run.as_mut() {
-                        run.font.size_pt = attr(&e, b"val")
-                            .and_then(|value| value.parse::<f32>().ok())
-                            .map(|value| value.round().clamp(1.0, f32::from(u16::MAX)) as u16);
-                    }
-                }
-                b"color" if run.is_some() => {
-                    if let Some(run) = run.as_mut() {
-                        run.font.color = color_attr(&e, theme, indexed);
-                    }
-                }
-                b"b" if run.is_some() => {
-                    if let Some(run) = run.as_mut() {
-                        run.font.bold = true;
-                    }
-                }
-                b"i" if run.is_some() => {
-                    if let Some(run) = run.as_mut() {
-                        run.font.italic = true;
-                    }
-                }
-                b"u" if run.is_some() => {
-                    if let Some(run) = run.as_mut() {
-                        run.font.underline = true;
-                    }
-                }
-                b"strike" if run.is_some() => {
-                    if let Some(run) = run.as_mut() {
-                        run.font.strikethrough = true;
-                    }
-                }
-                b"vertAlign" if run.is_some() => {
-                    if let Some(run) = run.as_mut() {
-                        run.font.script = match attr(&e, b"val").as_deref() {
-                            Some("superscript") => FormatScript::Superscript,
-                            Some("subscript") => FormatScript::Subscript,
-                            _ => FormatScript::None,
-                        };
-                    }
-                }
-                _ => {}
             },
-            // A self-closing `<si/>` is an empty string — it must still occupy an
-            // index slot, or every later shared-string reference shifts.
+            // A self-closing `<si/>` is an empty string — keep its index slot.
             Ok(Event::Empty(e)) if local(e.name().as_ref()) == b"si" => {
                 out.push(SharedString::default());
             }
-            Ok(Event::Empty(e)) if in_si && run.is_some() => {
-                let Some(crate::TextRun { font, .. }) = run.as_mut() else {
-                    continue;
-                };
-                match local(e.name().as_ref()) {
-                    b"rFont" => {
-                        font.name = attr(&e, b"val")
-                            .filter(|name| name.len() <= crate::limits::MAX_FONT_NAME_BYTES);
-                    }
-                    b"sz" => {
-                        font.size_pt = attr(&e, b"val")
-                            .and_then(|value| value.parse::<f32>().ok())
-                            .map(|value| value.round().clamp(1.0, f32::from(u16::MAX)) as u16);
-                    }
-                    b"color" => font.color = color_attr(&e, theme, indexed),
-                    b"b" => font.bold = true,
-                    b"i" => font.italic = true,
-                    b"u" => font.underline = true,
-                    b"strike" => font.strikethrough = true,
-                    b"vertAlign" => {
-                        font.script = match attr(&e, b"val").as_deref() {
-                            Some("superscript") => FormatScript::Superscript,
-                            Some("subscript") => FormatScript::Subscript,
-                            _ => FormatScript::None,
-                        };
-                    }
-                    _ => {}
+            Ok(Event::Empty(e)) if in_si => {
+                if let Some(run) = run.as_mut() {
+                    apply_run_prop(&e, &mut run.font, theme, indexed);
                 }
             }
             Ok(Event::End(e)) => match local(e.name().as_ref()) {
@@ -1329,13 +1303,10 @@ fn parse_shared_strings<'a>(
                 b"rPh" => in_rph = false,
                 b"t" => {
                     if in_si && in_t && !in_rph {
-                        let raw = t_borrowed.take().unwrap_or(text_element.as_str());
-                        let text = crate::xstring::decode(raw);
+                        let text =
+                            crate::xstring::decode(t_borrowed.take().unwrap_or(&text_element));
                         if cur.text.is_empty() && run.is_none() {
-                            match text {
-                                std::borrow::Cow::Borrowed(s) => cur.text = s.to_owned(),
-                                std::borrow::Cow::Owned(s) => cur.text = s,
-                            }
+                            cur.text = text.into_owned();
                         } else {
                             cur.text.push_str(&text);
                             if let Some(run) = run.as_mut() {
@@ -1349,17 +1320,14 @@ fn parse_shared_strings<'a>(
                 _ => {}
             },
             Ok(Event::Text(t)) if in_si && in_t && !in_rph => {
-                // Fast path: borrow the single text chunk directly when it has
-                // no CR characters needing XML 1.0 line-ending normalization.
                 if t_borrowed.is_none() && text_element.is_empty() {
                     match t.into_inner() {
                         std::borrow::Cow::Borrowed(s) if !s.as_bytes().contains(&b'\r') => {
                             t_borrowed = Some(s);
                         }
-                        other => {
-                            let bt = quick_xml::events::BytesText::from_escaped(other);
-                            text_element.push_str(&bt.xml10_content());
-                        }
+                        other => text_element.push_str(
+                            &quick_xml::events::BytesText::from_escaped(other).xml10_content(),
+                        ),
                     }
                 } else {
                     if let Some(prev) = t_borrowed.take() {

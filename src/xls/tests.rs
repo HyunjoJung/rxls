@@ -4003,32 +4003,16 @@ fn explicit_visible_rows_promotes_to_bounded_bitset_and_deduplicates() {
 #[test]
 fn coalesced_mulblank_respects_partial_style_budget_exhaustion() {
     let mut styles = XlsStyles::default();
-    let xf = [0u8; 20];
-    styles.push_xf(&xf);
-    let formats = Formats::default();
-    styles.compile(ctx8(), &formats, &BIFF_DEFAULT_PALETTE);
+    styles.push_xf(&[0u8; 20]);
+    styles.compile(ctx8(), &Formats::default(), &BIFF_DEFAULT_PALETTE);
     let (_, unit_cost) = styles.xf_style_and_cost(0).expect("compiled xf 0");
     assert!(unit_cost > 0);
-
-    // MULBLANK row=2, colFirst=1, 5 columns all ixfe=0, colLast=5.
-    let mut data = Vec::new();
-    data.extend_from_slice(&2u16.to_le_bytes());
-    data.extend_from_slice(&1u16.to_le_bytes());
-    for _ in 0..5 {
-        data.extend_from_slice(&0u16.to_le_bytes());
-    }
-    data.extend_from_slice(&5u16.to_le_bytes());
-
-    let mut lazy = None;
-    let mut remap = Vec::new();
-    // Allow exactly 3 blank cells, truncating the remaining 2 cleanly.
-    let mut budget = unit_cost * 3 + unit_cost / 2;
+    // MULBLANK row=2, colFirst=1, 5x ixfe=0, colLast=5.
+    let data = [2, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 5, 0];
+    let (mut lazy, mut remap, mut budget) = (None, Vec::new(), unit_cost * 3 + unit_cost / 2);
     super::retain_blank_cell_styles(MULBLANK, &data, &mut lazy, &mut remap, &styles, &mut budget);
     assert_eq!(budget, 0);
     let lazy = lazy.expect("retained partial blank run");
-    assert!(lazy.get(2, 1).is_some());
-    assert!(lazy.get(2, 2).is_some());
-    assert!(lazy.get(2, 3).is_some());
-    assert!(lazy.get(2, 4).is_none());
-    assert!(lazy.get(2, 5).is_none());
+    assert!((1..=3).all(|c| lazy.get(2, c).is_some()));
+    assert!((4..=5).all(|c| lazy.get(2, c).is_none()));
 }

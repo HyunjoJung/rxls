@@ -10,12 +10,13 @@ use quick_xml::Reader;
 use zip::read::ZipFile;
 
 use crate::xlsx::{
-    local, normalize_part_target, office_document_path_indexed, parse_c_attrs_fast,
-    parse_ooxml_relationships, parse_range, parse_ref, parse_stream_number_formats,
-    parse_workbook_with_limit, parse_xlsx_number, part_with_budget_indexed, sheet_rels_path,
-    with_general_ref_text, workbook_related_part_indexed, CellType, CompiledSharedXlsxFormula,
-    ParsedWorkbook, RelatedPartRead, SheetRange, SheetRef, Visibility, ZipPartLookup,
-    MAX_XLSX_COLUMN_INDEX, MAX_XLSX_ROW_INDEX,
+    consume_general_refs, decode_attr_bounded, local, normalize_part_target,
+    office_document_path_indexed, parse_c_attrs_fast, parse_ooxml_relationships, parse_range,
+    parse_ref, parse_stream_number_formats, parse_workbook_with_limit, parse_xlsx_number,
+    part_with_budget_indexed, sheet_rels_path, with_general_ref_text,
+    workbook_related_part_indexed, CellType, CompiledSharedXlsxFormula, ParsedWorkbook,
+    RelatedPartRead, SheetRange, SheetRef, Visibility, ZipPartLookup, MAX_XLSX_COLUMN_INDEX,
+    MAX_XLSX_ROW_INDEX,
 };
 use crate::ziputil::{BudgetedRead, ZipInflateBudget};
 use crate::{Error, OpenOptions, Result, SheetMetadata, SheetType, SheetVisible};
@@ -167,37 +168,26 @@ pub(crate) fn open_xlsx_meta<R: Read + Seek>(
     ))
 }
 
-/// Lean plain-text shared-string parser matching `xlsx::parse_shared_strings`
-/// without allocating rich-text run or font structures.
 fn parse_shared_strings_plain<'a>(xml: &'a str, max_retained_bytes: usize) -> Vec<String> {
     let mut r = Reader::from_str(xml);
-    let mut out: Vec<String> = Vec::new();
-    let mut cur = String::new();
+    let (mut out, mut cur, mut text_element) = (Vec::new(), String::new(), String::new());
     let mut t_borrowed: Option<&'a str> = None;
-    let mut text_element = String::new();
-    let mut in_si = false;
-    let mut in_t = false;
-    let mut in_rph = false;
+    let (mut in_si, mut in_t, mut in_rph) = (false, false, false);
     loop {
         match r.read_event() {
             Ok(Event::Start(e)) => match local(e.name().as_ref()) {
                 b"sst" if out.capacity() == 0 => {
                     let mut attrs = e.attributes();
                     attrs.with_checks(false);
-                    for attribute in attrs.flatten() {
-                        if local(attribute.key.as_ref()) == b"uniqueCount" {
-                            if let Ok(n) = attribute.value.as_ref().parse::<usize>() {
-                                // Each `<si/>` takes at least 5 bytes in `xml`,
-                                // and each slot costs `size_of::<String>()` bytes,
-                                // so untrusted `uniqueCount` cannot amplify memory
-                                // past the actual payload or `OpenOptions` budget.
-                                let max_from_xml = xml.len() / 5;
-                                let max_from_budget =
-                                    max_retained_bytes / std::mem::size_of::<String>();
-                                let reserve = n.min(max_from_xml).min(max_from_budget).min(1 << 20);
-                                if reserve > 0 {
-                                    out.reserve(reserve);
-                                }
+                    for a in attrs.flatten() {
+                        if local(a.key.as_ref()) == b"uniqueCount" {
+                            if let Ok(n) = a.value.as_ref().parse::<usize>() {
+                                // Bound by physical `<si/>` slots (5 B each) and `OpenOptions`.
+                                let cap = n
+                                    .min(xml.len() / 5)
+                                    .min(max_retained_bytes / std::mem::size_of::<String>())
+                                    .min(1 << 20);
+                                out.reserve(cap);
                             }
                             break;
                         }
@@ -215,9 +205,7 @@ fn parse_shared_strings_plain<'a>(xml: &'a str, max_retained_bytes: usize) -> Ve
                 }
                 _ => {}
             },
-            Ok(Event::Empty(e)) if local(e.name().as_ref()) == b"si" => {
-                out.push(String::new());
-            }
+            Ok(Event::Empty(e)) if local(e.name().as_ref()) == b"si" => out.push(String::new()),
             Ok(Event::End(e)) => match local(e.name().as_ref()) {
                 b"si" => {
                     in_si = false;
@@ -226,13 +214,10 @@ fn parse_shared_strings_plain<'a>(xml: &'a str, max_retained_bytes: usize) -> Ve
                 b"rPh" => in_rph = false,
                 b"t" => {
                     if in_si && in_t && !in_rph {
-                        let raw = t_borrowed.take().unwrap_or(text_element.as_str());
-                        let decoded = crate::xstring::decode(raw);
+                        let decoded =
+                            crate::xstring::decode(t_borrowed.take().unwrap_or(&text_element));
                         if cur.is_empty() {
-                            match decoded {
-                                Cow::Borrowed(s) => cur = s.to_owned(),
-                                Cow::Owned(s) => cur = s,
-                            }
+                            cur = decoded.into_owned();
                         } else {
                             cur.push_str(&decoded);
                         }
@@ -245,13 +230,10 @@ fn parse_shared_strings_plain<'a>(xml: &'a str, max_retained_bytes: usize) -> Ve
             Ok(Event::Text(t)) if in_si && in_t && !in_rph => {
                 if t_borrowed.is_none() && text_element.is_empty() {
                     match t.into_inner() {
-                        Cow::Borrowed(s) if !s.as_bytes().contains(&b'\r') => {
-                            t_borrowed = Some(s);
-                        }
-                        other => {
-                            let bt = quick_xml::events::BytesText::from_escaped(other);
-                            text_element.push_str(&bt.xml10_content());
-                        }
+                        Cow::Borrowed(s) if !s.as_bytes().contains(&b'\r') => t_borrowed = Some(s),
+                        other => text_element.push_str(
+                            &quick_xml::events::BytesText::from_escaped(other).xml10_content(),
+                        ),
                     }
                 } else {
                     if let Some(prev) = t_borrowed.take() {
@@ -280,55 +262,13 @@ fn parse_shared_strings_plain<'a>(xml: &'a str, max_retained_bytes: usize) -> Ve
 }
 
 #[inline]
-fn consume_general_refs(remaining: &mut usize, count: usize) -> bool {
-    if count > *remaining {
-        *remaining = 0;
-        false
-    } else {
-        *remaining -= count;
-        true
-    }
-}
-
-#[inline]
-fn consume_attr_refs(remaining: &mut usize, raw: &str) -> bool {
-    if !raw.as_bytes().contains(&b'&') {
-        return true;
-    }
-    let count = raw.as_bytes().iter().filter(|&&b| b == b'&').count();
-    consume_general_refs(remaining, count)
-}
-
-#[inline]
-fn decode_attr_bounded<'a>(
-    attribute: &'a quick_xml::events::attributes::Attribute<'a>,
-    remaining_refs: &mut usize,
-) -> std::result::Result<Option<Cow<'a, str>>, ()> {
-    let raw = attribute.value.as_ref();
-    let bytes = raw.as_bytes();
-    if !bytes
-        .iter()
-        .any(|&b| matches!(b, b'&' | b'\t' | b'\r' | b'\n'))
-    {
-        return Ok(Some(Cow::Borrowed(raw)));
-    }
-    if !consume_attr_refs(remaining_refs, raw) {
-        return Err(());
-    }
-    Ok(crate::xmlattr::decode(attribute).map(Cow::Owned))
-}
-
-#[inline]
 fn parse_usize_ascii_fast(raw: &str) -> Option<usize> {
     let bytes = raw.trim_ascii().as_bytes();
-    if bytes.is_empty() || bytes.len() > 12 {
+    if bytes.is_empty() || bytes.len() > 12 || !bytes.iter().all(u8::is_ascii_digit) {
         return raw.trim().parse::<usize>().ok();
     }
     let mut acc: usize = 0;
     for &b in bytes {
-        if !b.is_ascii_digit() {
-            return raw.trim().parse::<usize>().ok();
-        }
         acc = acc.checked_mul(10)?.checked_add(usize::from(b - b'0'))?;
     }
     Some(acc)
@@ -340,29 +280,22 @@ fn push_bounded(out: &mut String, chunk: &str, max_bytes: usize) {
     if rem == 0 {
         return;
     }
-    if chunk.len() <= rem {
-        out.push_str(chunk);
-    } else {
-        let mut end = rem;
-        while end > 0 && !chunk.is_char_boundary(end) {
-            end -= 1;
-        }
-        out.push_str(&chunk[..end]);
+    let mut end = chunk.len().min(rem);
+    while end > 0 && !chunk.is_char_boundary(end) {
+        end -= 1;
     }
+    out.push_str(&chunk[..end]);
 }
 
 /// Extract a plain `r="..."` / `r='...'` value when it is the first attribute
-/// on an empty `<c .../>` and requires no XML 1.0 attribute normalization or
-/// entity decoding (XML 1.0 §3.3.3).
+/// on an empty `<c .../>` and requires no XML 1.0 §3.3.3 normalization.
 #[inline]
 fn extract_simple_empty_c_ref(raw_attrs: &str) -> Option<&str> {
     let trimmed = raw_attrs.trim_ascii_start();
     let (quote, rest) = if let Some(rest) = trimmed.strip_prefix("r=\"") {
         ('"', rest)
-    } else if let Some(rest) = trimmed.strip_prefix("r='") {
-        ('\'', rest)
     } else {
-        return None;
+        ('\'', trimmed.strip_prefix("r='")?)
     };
     let end = rest.find(quote)?;
     let after = &rest[end + 1..];
@@ -509,13 +442,14 @@ impl XlsxStreamState {
         true
     }
 
-    fn handle_empty_cell(&mut self, e: &quick_xml::events::BytesStart<'_>) -> bool {
-        self.in_v = false;
-        self.in_f = false;
-        self.in_is_t = false;
-        self.in_rph = false;
-        self.rc = None;
+    fn clear_deferred_empty(&mut self) {
+        self.deferred_empty_c_active = false;
+        self.deferred_empty_after = 0;
+    }
 
+    fn handle_empty_cell(&mut self, e: &quick_xml::events::BytesStart<'_>) -> bool {
+        (self.in_v, self.in_f, self.in_is_t, self.in_rph, self.rc) =
+            (false, false, false, false, None);
         let has_amp = e.as_ref().as_bytes().contains(&b'&');
         let raw_attrs = e.attributes_raw();
         if !has_amp && raw_attrs.len() <= MAX_DEFERRED_EMPTY_C_BYTES {
@@ -527,16 +461,14 @@ impl XlsxStreamState {
                 return true;
             }
         }
-
         let mut ref_pos: Option<Option<(u32, u16)>> = None;
         let mut attrs = e.attributes();
         attrs.with_checks(false);
-        for attribute in attrs.flatten() {
-            let is_r = ref_pos.is_none() && local(attribute.key.as_ref()) == b"r";
+        for a in attrs.flatten() {
+            let is_r = ref_pos.is_none() && local(a.key.as_ref()) == b"r";
             if has_amp || is_r {
-                let decoded = match decode_attr_bounded(&attribute, &mut self.remaining_refs) {
-                    Ok(val) => val,
-                    Err(()) => return false,
+                let Ok(decoded) = decode_attr_bounded(&a, &mut self.remaining_refs) else {
+                    return false;
                 };
                 if is_r {
                     if let Some(val) = decoded {
@@ -550,26 +482,21 @@ impl XlsxStreamState {
         }
         match ref_pos {
             Some(Some((_, col))) => {
-                self.deferred_empty_c_active = false;
-                self.deferred_empty_after = 0;
-                self.cur_col = col
-                    .checked_add(1)
-                    .filter(|column| *column <= MAX_XLSX_COLUMN_INDEX);
+                self.clear_deferred_empty();
+                self.cur_col = col.checked_add(1).filter(|&c| c <= MAX_XLSX_COLUMN_INDEX);
             }
             Some(None) => {
-                self.deferred_empty_c_active = false;
-                self.deferred_empty_after = 0;
+                self.clear_deferred_empty();
                 self.cur_col = None;
             }
+            None if self.deferred_empty_c_active => {
+                self.deferred_empty_after = self.deferred_empty_after.saturating_add(1);
+            }
             None => {
-                if self.deferred_empty_c_active {
-                    self.deferred_empty_after = self.deferred_empty_after.saturating_add(1);
-                } else {
-                    self.cur_col = self
-                        .cur_col
-                        .and_then(|c| c.checked_add(1))
-                        .filter(|column| *column <= MAX_XLSX_COLUMN_INDEX);
-                }
+                self.cur_col = self
+                    .cur_col
+                    .and_then(|c| c.checked_add(1))
+                    .filter(|&c| c <= MAX_XLSX_COLUMN_INDEX);
             }
         }
         true
@@ -578,70 +505,49 @@ impl XlsxStreamState {
     fn handle_cell_start(&mut self, e: &quick_xml::events::BytesStart<'_>) -> bool {
         let mut ref_pos: Option<Option<(u32, u16)>> = None;
         if let Some(fast) = parse_c_attrs_fast(e.attributes_raw()) {
-            ref_pos = fast.ref_pos;
-            self.ctype = fast.ctype;
-            self.style_idx = fast.style_idx;
+            (ref_pos, self.ctype, self.style_idx) = (fast.ref_pos, fast.ctype, fast.style_idx);
         } else {
-            let mut r_seen = false;
-            let mut t_seen = false;
-            self.ctype = CellType::Number;
-            let mut s_seen = false;
-            self.style_idx = 0;
+            let (mut r_seen, mut t_seen, mut s_seen) = (false, false, false);
+            (self.ctype, self.style_idx) = (CellType::Number, 0);
             let mut attrs = e.attributes();
             attrs.with_checks(false);
-            for attribute in attrs.flatten() {
-                let decoded = match decode_attr_bounded(&attribute, &mut self.remaining_refs) {
-                    Ok(val) => val,
-                    Err(()) => return false,
+            for a in attrs.flatten() {
+                let Ok(decoded) = decode_attr_bounded(&a, &mut self.remaining_refs) else {
+                    return false;
                 };
-                match local(attribute.key.as_ref()) {
+                let Some(val) = decoded else {
+                    continue;
+                };
+                match local(a.key.as_ref()) {
                     b"r" if !r_seen => {
-                        if let Some(val) = decoded {
-                            r_seen = true;
-                            ref_pos = Some(parse_ref(&val));
-                        }
+                        r_seen = true;
+                        ref_pos = Some(parse_ref(&val));
                     }
                     b"t" if !t_seen => {
-                        if let Some(val) = decoded {
-                            t_seen = true;
-                            self.ctype = CellType::from_attr(&val);
-                        }
+                        t_seen = true;
+                        self.ctype = CellType::from_attr(&val);
                     }
                     b"s" if !s_seen => {
-                        if let Some(val) = decoded {
-                            s_seen = true;
-                            self.style_idx = val.parse().unwrap_or(0);
-                        }
+                        s_seen = true;
+                        self.style_idx = val.parse().unwrap_or(0);
                     }
                     _ => {}
                 }
             }
         }
-
         if ref_pos.is_some() {
-            self.deferred_empty_c_active = false;
-            self.deferred_empty_after = 0;
+            self.clear_deferred_empty();
         } else if self.deferred_empty_c_active {
             let skip = 1u32.saturating_add(self.deferred_empty_after);
-            self.deferred_empty_c_active = false;
-            self.deferred_empty_after = 0;
-            // `deferred_empty_c_attrs` holds the validated raw value of the
-            // deferred cell's `r` attribute, so `parse_ref` returning `None`
-            // means an invalid `r` attribute (matching `Some(None)`).
-            self.cur_col = match parse_ref(&self.deferred_empty_c_attrs) {
-                Some((_, col)) => u32::from(col)
-                    .checked_add(skip)
-                    .and_then(|c| u16::try_from(c).ok())
-                    .filter(|column| *column <= MAX_XLSX_COLUMN_INDEX),
-                None => None,
-            };
+            self.clear_deferred_empty();
+            self.cur_col = parse_ref(&self.deferred_empty_c_attrs)
+                .and_then(|(_, col)| u32::from(col).checked_add(skip))
+                .and_then(|c| u16::try_from(c).ok())
+                .filter(|&c| c <= MAX_XLSX_COLUMN_INDEX);
         }
-
         self.rc = match (self.cur_row, ref_pos) {
             (Some(_), Some(Some((row, col)))) => {
-                self.cur_col = col
-                    .checked_add(1)
-                    .filter(|column| *column <= MAX_XLSX_COLUMN_INDEX);
+                self.cur_col = col.checked_add(1).filter(|&c| c <= MAX_XLSX_COLUMN_INDEX);
                 Some((row, col))
             }
             (Some(_), Some(None)) => {
@@ -649,25 +555,24 @@ impl XlsxStreamState {
                 None
             }
             (Some(row), None) => self.cur_col.map(|col| {
-                self.cur_col = col
-                    .checked_add(1)
-                    .filter(|column| *column <= MAX_XLSX_COLUMN_INDEX);
+                self.cur_col = col.checked_add(1).filter(|&c| c <= MAX_XLSX_COLUMN_INDEX);
                 (row, col)
             }),
             (None, _) => None,
         };
-
         self.value.clear();
         self.inline_value.clear();
         self.inline_text_element.clear();
-        self.inline_text_seen = false;
         self.formula.clear();
-        self.f_si = None;
-        self.f_array_ref = None;
-        self.in_v = false;
-        self.in_f = false;
-        self.in_is_t = false;
-        self.in_rph = false;
+        (
+            self.inline_text_seen,
+            self.f_si,
+            self.f_array_ref,
+            self.in_v,
+            self.in_f,
+            self.in_is_t,
+            self.in_rph,
+        ) = (false, None, None, false, false, false, false);
         true
     }
 

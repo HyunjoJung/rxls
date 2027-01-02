@@ -142,7 +142,7 @@ pub(crate) fn exp_anchor(rgce: &[u8], rgb_extra: &[u8], biff12: bool) -> Option<
 
 /// Append a decimal `u32` directly into `out` without `fmt::Display` overhead.
 #[inline]
-fn push_u32(out: &mut String, mut value: u32) {
+pub(crate) fn push_u32(out: &mut String, mut value: u32) {
     if value < 10 {
         out.push((b'0' + value as u8) as char);
         return;
@@ -669,13 +669,10 @@ impl PtgScratch {
         let mut text = String::with_capacity(root_len);
         let mut pieces: Vec<SharedPiece> = Vec::new();
         let mut rel_ref_count = 0usize;
-        let push_lit = |text: &mut String, pieces: &mut Vec<SharedPiece>, s: &str| {
-            if s.is_empty() {
+        let push_lit_span = |pieces: &mut Vec<SharedPiece>, start: usize, added: usize| {
+            if added == 0 {
                 return;
             }
-            let start = text.len();
-            text.push_str(s);
-            let added = s.len();
             if let Some(SharedPiece::Literal { len, .. }) = pieces.last_mut() {
                 *len = len.saturating_add(added as u32);
             } else {
@@ -685,6 +682,11 @@ impl PtgScratch {
                 });
             }
         };
+        let push_lit = |text: &mut String, pieces: &mut Vec<SharedPiece>, s: &str| {
+            let start = text.len();
+            text.push_str(s);
+            push_lit_span(pieces, start, s.len());
+        };
 
         let push_rel_ref = |text: &mut String,
                             pieces: &mut Vec<SharedPiece>,
@@ -693,23 +695,21 @@ impl PtgScratch {
                             col_packed: u16| {
             if !biff12 {
                 let col_raw = col_packed & 0x3FFF;
-                let col_relative = col_packed & 0x4000 != 0;
-                let row_relative = col_packed & 0x8000 != 0;
-                match (col_relative, row_relative) {
+                match (col_packed & 0x4000 != 0, col_packed & 0x8000 != 0) {
                     (false, false) if col_raw <= 255 && row <= 65_535 => {
-                        let mut static_ref = String::with_capacity(8);
-                        static_ref.push('$');
-                        push_biff8_col(&mut static_ref, col_raw as u8);
-                        static_ref.push('$');
-                        push_u32(&mut static_ref, row + 1);
-                        push_lit(text, pieces, &static_ref);
+                        let start = text.len();
+                        text.push('$');
+                        push_biff8_col(text, col_raw as u8);
+                        text.push('$');
+                        push_u32(text, row + 1);
+                        push_lit_span(pieces, start, text.len() - start);
                         return;
                     }
                     (false, true) if col_raw <= 255 => {
-                        let mut col_prefix = String::with_capacity(3);
-                        col_prefix.push('$');
-                        push_biff8_col(&mut col_prefix, col_raw as u8);
-                        push_lit(text, pieces, &col_prefix);
+                        let start = text.len();
+                        text.push('$');
+                        push_biff8_col(text, col_raw as u8);
+                        push_lit_span(pieces, start, text.len() - start);
                         pieces.push(SharedPiece::RelRowBiff8 {
                             row_off: row as u16,
                         });
@@ -720,10 +720,10 @@ impl PtgScratch {
                         pieces.push(SharedPiece::RelColBiff8 {
                             col_off: col_raw as u8,
                         });
-                        let mut row_suffix = String::with_capacity(6);
-                        row_suffix.push('$');
-                        push_u32(&mut row_suffix, row + 1);
-                        push_lit(text, pieces, &row_suffix);
+                        let start = text.len();
+                        text.push('$');
+                        push_u32(text, row + 1);
+                        push_lit_span(pieces, start, text.len() - start);
                         *rel_ref_count += 1;
                         return;
                     }
@@ -791,15 +791,7 @@ impl PtgScratch {
                         if let Some(num) = cetab_id {
                             let start = text.len();
                             push_u32(&mut text, num);
-                            let added = text.len() - start;
-                            if let Some(SharedPiece::Literal { len, .. }) = pieces.last_mut() {
-                                *len = len.saturating_add(added as u32);
-                            } else {
-                                pieces.push(SharedPiece::Literal {
-                                    start: start as u32,
-                                    len: added as u32,
-                                });
-                            }
+                            push_lit_span(&mut pieces, start, text.len() - start);
                         }
                         push_lit(&mut text, &mut pieces, "(");
                         self.emit_stack.push(EmitStep::Str(")"));
@@ -888,15 +880,9 @@ impl CompiledSharedFormula {
                     col_packed: c,
                 } => {
                     let context = Context {
-                        biff12: self.biff12,
-                        biff5: false,
-                        name_formula: false,
                         base_row: row,
                         base_col: col,
-                        sheet_names: &[],
-                        extern_sheets: &[],
-                        external_names: &[],
-                        defined_names: &[],
+                        ..Context::new(self.biff12)
                     };
                     push_ref_a1(&mut out, r, c, &context, true);
                 }
@@ -2542,73 +2528,54 @@ mod tests {
 
     #[test]
     fn compiled_shared_formula_biff8_mixed_abs_rel_and_wrapping_parity() {
-        // PtgRefN with ($D relative-row) + (relative-col $2) + ($C$1) + (rel-both)
-        let mut rgce = Vec::new();
-        // $D + row_off=+1 (row_rel=1, col_rel=0 -> 0x8000 | 3)
-        rgce.push(0x2C);
-        rgce.extend_from_slice(&1u16.to_le_bytes());
-        rgce.extend_from_slice(&(0x8003u16).to_le_bytes());
-        // col_off=-1 + $2 (row=1, row_rel=0, col_rel=1 -> 0x4000 | 0x3FFF)
-        rgce.push(0x2C);
-        rgce.extend_from_slice(&1u16.to_le_bytes());
-        rgce.extend_from_slice(&(0x4000u16 | 0x3FFFu16).to_le_bytes());
-        rgce.push(0x03); // +
-                         // $C$1 via PtgRefN (row_rel=0, col_rel=0)
-        rgce.push(0x2C);
-        rgce.extend_from_slice(&0u16.to_le_bytes());
-        rgce.extend_from_slice(&2u16.to_le_bytes());
-        rgce.push(0x03); // +
-                         // Both relative: row_off=-1, col_off=+2
-        rgce.push(0x2C);
-        rgce.extend_from_slice(&0xFFFFu16.to_le_bytes());
-        rgce.extend_from_slice(&(0xC002u16).to_le_bytes());
-        rgce.push(0x03); // +
-
+        // $D+row(+1), col(-1)+$2, $C$1, rel(-1,+2) combined with `+`
+        let rgce: &[u8] = &[
+            0x2C, 1, 0, 0x03, 0x80, 0x2C, 1, 0, 0xFF, 0x7F, 0x03, 0x2C, 0, 0, 2, 0, 0x03, 0x2C,
+            0xFF, 0xFF, 0x02, 0xC0, 0x03,
+        ];
         let mut scratch = PtgScratch::default();
-        let anchor_ctx = Context {
-            base_row: 0,
-            base_col: 0,
-            ..Context::new(false)
-        };
-        let (_, used_rel, _, template) =
-            compile_shared_formula_scratch(&rgce, &[], &anchor_ctx, &mut scratch);
+        let (_, used_rel, _, tpl) =
+            compile_shared_formula_scratch(rgce, &[], &Context::new(false), &mut scratch);
         assert!(used_rel);
-        let template = template.expect("expected compiled BIFF8 template");
+        let tpl = tpl.expect("expected compiled BIFF8 template");
         for (row, col) in [(0u32, 0u16), (1, 1), (65_535, 255), (100, 27)] {
             let ctx = Context {
                 base_row: row,
                 base_col: col,
                 ..Context::new(false)
             };
-            let (expected, _, _) = decompile_parsed_with_meta(&rgce, &[], &ctx);
             assert_eq!(
-                template.render(row, col),
-                expected,
-                "mismatch at ({row}, {col})"
+                tpl.render(row, col),
+                decompile_parsed_with_meta(rgce, &[], &ctx).0
             );
         }
     }
 
     #[test]
     fn sheet_prefix_cache_invalidates_across_workbook_contexts() {
-        // PtgRef3d (0x3A): ixti=0, row=0, col=0 (abs $A$1)
-        let rgce = [0x3A, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00];
-        let sheets_a = vec!["Coefficient Table".to_string()];
-        let sheets_b = vec!["Summary".to_string()];
+        let rgce = [0x3A, 0, 0, 0, 0, 0, 0];
+        let a = vec!["Coefficient Table".to_string()];
+        let b = vec!["Summary".to_string()];
         let mut scratch = PtgScratch::default();
         let ctx_a = Context {
-            sheet_names: &sheets_a,
+            sheet_names: &a,
             ..Context::new(false)
         };
         let ctx_b = Context {
-            sheet_names: &sheets_b,
+            sheet_names: &b,
             ..Context::new(false)
         };
-        let (f1, _, _) = decompile_parsed_with_meta_scratch(&rgce, &[], &ctx_a, &mut scratch);
-        let (f2, _, _) = decompile_parsed_with_meta_scratch(&rgce, &[], &ctx_a, &mut scratch);
-        let (f3, _, _) = decompile_parsed_with_meta_scratch(&rgce, &[], &ctx_b, &mut scratch);
-        assert_eq!(f1, "'Coefficient Table'!$A$1");
-        assert_eq!(f2, "'Coefficient Table'!$A$1");
-        assert_eq!(f3, "Summary!$A$1");
+        assert_eq!(
+            decompile_parsed_with_meta_scratch(&rgce, &[], &ctx_a, &mut scratch).0,
+            "'Coefficient Table'!$A$1"
+        );
+        assert_eq!(
+            decompile_parsed_with_meta_scratch(&rgce, &[], &ctx_a, &mut scratch).0,
+            "'Coefficient Table'!$A$1"
+        );
+        assert_eq!(
+            decompile_parsed_with_meta_scratch(&rgce, &[], &ctx_b, &mut scratch).0,
+            "Summary!$A$1"
+        );
     }
 }

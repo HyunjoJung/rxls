@@ -858,28 +858,13 @@ fn push_integer_fast(
     }
     let commas = (total_digits - 1) / 3;
     let total_bytes = leading_spaces + total_digits + commas;
+    let first = total_digits % 3;
+    let mut group_rem = if first == 0 { 3 } else { first };
+    let mut remaining = total_digits;
     if total_bytes <= 64 && digits.is_ascii() {
-        let mut buf = [0u8; 64];
-        let mut pos = 0usize;
-        for _ in 0..leading_spaces {
-            buf[pos] = b' ';
-            pos += 1;
-        }
-        let first = total_digits % 3;
-        let mut group_rem = if first == 0 { 3 } else { first };
-        let mut remaining = total_digits;
-        for _ in 0..leading_zeros {
-            buf[pos] = b'0';
-            pos += 1;
-            remaining -= 1;
-            group_rem -= 1;
-            if group_rem == 0 && remaining > 0 {
-                buf[pos] = b',';
-                pos += 1;
-                group_rem = 3;
-            }
-        }
-        for &byte in digits.as_bytes() {
+        let mut buf = [b' '; 64];
+        let mut pos = leading_spaces;
+        for byte in std::iter::repeat_n(b'0', leading_zeros).chain(digits.bytes()) {
             buf[pos] = byte;
             pos += 1;
             remaining -= 1;
@@ -1888,33 +1873,27 @@ mod tests {
 
     #[test]
     fn format_fixed_fast_matches_std_fmt_across_precisions_and_boundaries() {
-        let samples = [
-            0.0_f64,
-            0.004,
-            0.005,
-            0.995,
-            0.9999994,
-            1.005,
-            12.345678,
-            999.995,
-            1_234_567.89,
-            9_999_999_999.99,
-            99_999_999_999.9,
-        ];
         for precision in 0..=6usize {
-            for &scaled in &samples {
+            for scaled in [
+                0.0_f64,
+                0.004,
+                0.005,
+                0.995,
+                0.9999994,
+                1.005,
+                12.345678,
+                999.995,
+                1_234_567.89,
+                9_999_999_999.99,
+                99_999_999_999.9,
+            ] {
                 let mut buf = [0u8; 64];
                 if let Some(fast) = format_fixed_fast(&mut buf, scaled, precision) {
                     let rounded = round_to_precision(scaled, precision);
-                    let expected = format!("{rounded:.precision$}");
-                    assert_eq!(
-                        fast, expected,
-                        "mismatch for scaled={scaled} precision={precision}"
-                    );
+                    assert_eq!(fast, format!("{rounded:.precision$}"));
                 }
             }
         }
-        // Negative zero falls back cleanly so sign normalization stays identical.
         let mut buf = [0u8; 64];
         assert!(format_fixed_fast(&mut buf, -0.0, 2).is_none());
         assert_eq!(number(1_234_567.89, "#,##0.00"), "1,234,567.89");
