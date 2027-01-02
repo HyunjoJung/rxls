@@ -602,7 +602,7 @@ pub(crate) fn open_with_options(bytes: &[u8], options: &crate::OpenOptions) -> R
     })
 }
 
-/// Pre-built O(1) lookup table for ZIP package parts matching [`part_index`]
+/// Pre-built O(1) lookup table for ZIP package parts matching `part_index`
 /// semantics (exact last-entry-wins, then unique canonical path, then unique
 /// ASCII case-insensitive canonical path).
 pub(crate) struct ZipPartLookup {
@@ -679,6 +679,7 @@ fn part_raw_with_budget_indexed<R: Read + Seek>(
 
 /// Read a ZIP entry to a UTF-8 string bounded by both per-part and workbook
 /// inflation budgets.
+#[cfg(feature = "xlsb")]
 pub(crate) fn part_with_budget<R: Read + Seek>(
     zip: &mut zip::ZipArchive<R>,
     name: &str,
@@ -688,6 +689,7 @@ pub(crate) fn part_with_budget<R: Read + Seek>(
     crate::xml_reference_work_within_budget(&text).then_some(text)
 }
 
+#[cfg(feature = "xlsb")]
 fn part_raw_with_budget<R: Read + Seek>(
     zip: &mut zip::ZipArchive<R>,
     name: &str,
@@ -716,6 +718,7 @@ fn part_raw(zip: &mut zip::ZipArchive<std::io::Cursor<&[u8]>>, name: &str) -> Op
     Some(s)
 }
 
+#[cfg(any(test, feature = "xlsb"))]
 pub(crate) fn part_index<R: Read + Seek>(
     zip: &mut zip::ZipArchive<R>,
     name: &str,
@@ -749,6 +752,7 @@ pub(crate) fn part_index<R: Read + Seek>(
     })
 }
 
+#[cfg(any(test, feature = "xlsb"))]
 fn unique_part_index<R: Read + Seek>(
     zip: &mut zip::ZipArchive<R>,
     mut matches: impl FnMut(&str) -> bool,
