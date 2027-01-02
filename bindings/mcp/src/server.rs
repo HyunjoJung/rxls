@@ -1568,6 +1568,7 @@ fn segment_eq_case_insensitive(left: &OsStr, right: &OsStr) -> bool {
     }
 }
 
+#[cfg(any(windows, target_os = "macos", test))]
 fn path_starts_with_case_insensitive(candidate: &Path, root: &Path) -> bool {
     if normalized_prefix(candidate) != normalized_prefix(root) {
         return false;
