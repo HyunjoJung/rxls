@@ -233,14 +233,51 @@ pub(crate) fn parse(chunks: &[&[u8]]) -> Vec<String> {
 }
 
 /// Read one plain `XLUnicodeString` that may span CONTINUE records, starting
-/// `skip` bytes into the first chunk (to step over a cell-record header). The
-/// chunk list is the record body followed by each following CONTINUE body.
-/// Used by `LABEL`/`STRING` cell decoding in BIFF8.
-pub(crate) fn read_continued_plain(chunks: &[&[u8]], skip: usize) -> Option<String> {
+/// `skip` bytes into the first chunk (to step over a cell-record header),
+/// reusing a caller-owned UTF-16 scratch buffer and avoiding multi-chunk
+/// cursor overhead on uncontinued records.
+pub(crate) fn read_continued_plain_with_scratch(
+    chunks: &[&[u8]],
+    skip: usize,
+    utf16_scratch: &mut Vec<u16>,
+) -> Option<String> {
+    if chunks.len() == 1 {
+        let data = chunks[0];
+        let off = skip;
+        let cch = u16::from_le_bytes([*data.get(off)?, *data.get(off + 1)?]) as usize;
+        let grbit = *data.get(off + 2)?;
+        if cch == 0 {
+            return Some(String::new());
+        }
+        let payload = data.get(off + 3..)?;
+        if grbit & 0x01 == 0 {
+            let slice = payload.get(..cch).unwrap_or(payload);
+            if slice.is_ascii() {
+                if let Ok(s) = std::str::from_utf8(slice) {
+                    return Some(s.to_owned());
+                }
+            }
+            let mut out = String::with_capacity(slice.len().saturating_mul(2));
+            for &b in slice {
+                out.push(char::from(b));
+            }
+            return Some(out);
+        }
+        let avail_chars = (payload.len() / 2).min(cch);
+        let slice = &payload[..avail_chars * 2];
+        utf16_scratch.clear();
+        utf16_scratch.extend(
+            slice
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|&pair| u16::from_le_bytes(pair)),
+        );
+        return Some(String::from_utf16_lossy(utf16_scratch));
+    }
     let mut cur = Cursor::new(chunks);
     cur.skip(skip);
-    let mut utf16_scratch = Vec::new();
-    cur.read_plain(&mut utf16_scratch)
+    cur.read_plain(utf16_scratch)
 }
 
 /// Read one `XLUnicodeRichExtendedString` outside the SST (for BIFF8

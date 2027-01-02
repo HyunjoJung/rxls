@@ -6,7 +6,9 @@ use quick_xml::events::Event;
 use quick_xml::Reader;
 
 use super::theme::{apply_tint, color_attr, parse_color, ThemeColors};
-use super::{attr, attr_true, local, parse_bool_attr, unique_attr, unique_parsed_attr};
+#[cfg(test)]
+use super::unique_parsed_attr;
+use super::{attr, attr_true, local, parse_bool_attr, unique_attr};
 use crate::model::{CellStyleOverlay, TableStyleDefinition, TableStyleRegion};
 use crate::{
     format, Alignment, Border, BorderStyle, CellProtection, CellStyle, Color, Fill, Font,
@@ -222,15 +224,83 @@ fn retain_custom_number_format(styles: &mut Styles, e: &quick_xml::events::Bytes
 fn decode_attr_cow<'a>(
     attribute: &'a quick_xml::events::attributes::Attribute<'a>,
 ) -> Option<std::borrow::Cow<'a, str>> {
-    let raw = attribute.value.as_ref();
-    if !raw
-        .as_bytes()
-        .iter()
-        .any(|&b| matches!(b, b'&' | b'\t' | b'\r' | b'\n'))
-    {
-        return Some(std::borrow::Cow::Borrowed(raw));
+    crate::xmlattr::decode_cow(attribute)
+}
+
+fn unique_parsed_attr_cow<T: std::str::FromStr>(
+    e: &quick_xml::events::BytesStart<'_>,
+    key: &[u8],
+) -> std::result::Result<Option<T>, ()> {
+    let mut value = None;
+    for attribute in e.attributes() {
+        let attribute = attribute.map_err(|_| ())?;
+        if local(attribute.key.as_ref()) != key {
+            continue;
+        }
+        if value.is_some() {
+            return Err(());
+        }
+        let decoded = decode_attr_cow(&attribute).ok_or(())?;
+        value = Some(decoded.parse::<T>().map_err(|_| ())?);
     }
-    crate::xmlattr::decode(attribute).map(std::borrow::Cow::Owned)
+    Ok(value)
+}
+
+struct CellStyleNormalAttrs {
+    builtin_id: Option<u32>,
+    named_normal: bool,
+    xf_id: std::result::Result<Option<usize>, ()>,
+}
+
+/// Single-pass zero-allocation extraction of `<cellStyle builtinId name xfId/>`
+/// preserving exact duplicate-attribute and parse-error provenance rules.
+fn parse_cell_style_normal_attrs(
+    e: &quick_xml::events::BytesStart<'_>,
+) -> std::result::Result<CellStyleNormalAttrs, ()> {
+    let mut builtin_seen = false;
+    let mut builtin_id: Option<u32> = None;
+    let mut name_seen = false;
+    let mut named_normal = false;
+    let mut xf_seen = false;
+    let mut xf_id: std::result::Result<Option<usize>, ()> = Ok(None);
+    for attribute in e.attributes() {
+        let attribute = attribute.map_err(|_| ())?;
+        match local(attribute.key.as_ref()) {
+            b"builtinId" => {
+                if builtin_seen {
+                    return Err(());
+                }
+                builtin_seen = true;
+                let decoded = decode_attr_cow(&attribute).ok_or(())?;
+                builtin_id = Some(decoded.parse::<u32>().map_err(|_| ())?);
+            }
+            b"name" => {
+                if name_seen {
+                    return Err(());
+                }
+                name_seen = true;
+                let decoded = decode_attr_cow(&attribute).ok_or(())?;
+                named_normal = decoded.eq_ignore_ascii_case("Normal");
+            }
+            b"xfId" => {
+                if xf_seen {
+                    xf_id = Err(());
+                } else {
+                    xf_seen = true;
+                    xf_id = decode_attr_cow(&attribute)
+                        .and_then(|val| val.parse::<usize>().ok())
+                        .map(Some)
+                        .ok_or(());
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok(CellStyleNormalAttrs {
+        builtin_id,
+        named_normal,
+        xf_id,
+    })
 }
 
 #[derive(Clone, Copy)]
@@ -562,6 +632,117 @@ fn parse_cell_xf_attrs(e: &quick_xml::events::BytesStart<'_>) -> ParsedCellXfAtt
         normal_style_id,
         font_candidate,
     }
+}
+
+/// Lean single-pass number-format parser for streaming [`crate::WorkbookReader`].
+///
+/// Extracts only `<numFmts><numFmt numFmtId formatCode/>` and `<cellXfs><xf numFmtId/>`
+/// (ECMA-376 §18.8.30 / §18.8.10), skipping fonts, fills, borders, `cellStyleXfs`,
+/// `cellStyles`, `dxfs`, `tableStyles`, `colors`, and `extLst` while enforcing the
+/// same record and format-code caps as [`parse_styles`].
+pub(crate) fn parse_stream_number_formats(xml: &str) -> crate::stream::StreamNumberFormats {
+    let mut reader = Reader::from_str(xml);
+    let mut xf_numfmt: Vec<u16> = Vec::new();
+    let mut custom: HashMap<u16, String> = HashMap::new();
+    let mut in_cell_xfs = false;
+    loop {
+        match reader.read_event() {
+            Ok(Event::Start(e)) => {
+                let qname = e.name();
+                let name = local(qname.as_ref());
+                if in_cell_xfs {
+                    if name == b"xf" && xf_numfmt.len() < MAX_XLSX_STYLE_RECORDS {
+                        xf_numfmt.push(parse_xf_numfmt_id(&e));
+                    }
+                } else {
+                    match name {
+                        b"cellXfs" => in_cell_xfs = true,
+                        b"numFmt" => retain_stream_custom_numfmt(&mut custom, &e),
+                        b"fonts" | b"fills" | b"borders" | b"cellStyleXfs" | b"cellStyles"
+                        | b"dxfs" | b"tableStyles" | b"colors" | b"extLst"
+                            if reader.read_to_end(qname).is_err() =>
+                        {
+                            break;
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            Ok(Event::Empty(e)) => {
+                let qname = e.name();
+                let name = local(qname.as_ref());
+                if in_cell_xfs {
+                    if name == b"xf" && xf_numfmt.len() < MAX_XLSX_STYLE_RECORDS {
+                        xf_numfmt.push(parse_xf_numfmt_id(&e));
+                    }
+                } else if name == b"numFmt" {
+                    retain_stream_custom_numfmt(&mut custom, &e);
+                }
+            }
+            Ok(Event::End(e)) if in_cell_xfs && local(e.name().as_ref()) == b"cellXfs" => {
+                in_cell_xfs = false;
+            }
+            Ok(Event::Eof) | Err(_) => break,
+            _ => {}
+        }
+    }
+    crate::stream::StreamNumberFormats::from_parts(xf_numfmt, custom)
+}
+
+fn retain_stream_custom_numfmt(
+    custom: &mut HashMap<u16, String>,
+    e: &quick_xml::events::BytesStart<'_>,
+) {
+    let mut id_seen = false;
+    let mut id: Option<u16> = None;
+    let mut code_seen = false;
+    let mut code: Option<String> = None;
+    let mut attrs = e.attributes();
+    attrs.with_checks(false);
+    for attribute in attrs.flatten() {
+        match local(attribute.key.as_ref()) {
+            b"numFmtId" if !id_seen => {
+                if let Some(val) = decode_attr_cow(&attribute) {
+                    id_seen = true;
+                    id = val.parse::<u16>().ok();
+                }
+            }
+            b"formatCode" if !code_seen => {
+                if let Some(val) = decode_attr_cow(&attribute) {
+                    code_seen = true;
+                    if val.len() <= MAX_XLSX_FORMAT_CODE_BYTES {
+                        code = Some(val.into_owned());
+                    }
+                }
+            }
+            _ => {}
+        }
+        if id_seen && code_seen {
+            break;
+        }
+    }
+    let (Some(id), Some(code)) = (id, code) else {
+        return;
+    };
+    if !custom.contains_key(&id) && custom.len() >= MAX_XLSX_CUSTOM_NUMBER_FORMATS {
+        return;
+    }
+    custom.insert(id, code);
+}
+
+#[inline]
+fn parse_xf_numfmt_id(e: &quick_xml::events::BytesStart<'_>) -> u16 {
+    let mut attrs = e.attributes();
+    attrs.with_checks(false);
+    for attribute in attrs.flatten() {
+        if local(attribute.key.as_ref()) == b"numFmtId" {
+            if let Some(val) = decode_attr_cow(&attribute) {
+                return val.parse::<u16>().unwrap_or(0);
+            }
+            break;
+        }
+    }
+    0
 }
 
 pub(crate) fn parse_styles(xml: &str, theme: &ThemeColors) -> Styles {
@@ -1034,7 +1215,7 @@ pub(crate) fn parse_styles(xml: &str, theme: &ThemeColors) -> Styles {
                                     if cell_style_xf_font_ids.len() >= MAX_XLSX_STYLE_RECORDS {
                                         normal_provenance_ok = false;
                                     } else {
-                                        match unique_parsed_attr::<usize>(&e, b"fontId") {
+                                        match unique_parsed_attr_cow::<usize>(&e, b"fontId") {
                                             Ok(fid) => cell_style_xf_font_ids.push(fid),
                                             Err(()) => normal_provenance_ok = false,
                                         }
@@ -1158,21 +1339,19 @@ pub(crate) fn parse_styles(xml: &str, theme: &ThemeColors) -> Styles {
                                 normal_provenance_ok = false;
                             } else if normal_provenance_ok {
                                 cell_style_count += 1;
-                                match (
-                                    unique_parsed_attr::<u32>(&e, b"builtinId"),
-                                    unique_attr(&e, b"name"),
-                                ) {
-                                    (Ok(builtin_id), Ok(style_name)) => {
-                                        let named_normal = style_name
-                                            .as_deref()
-                                            .is_some_and(|n| n.eq_ignore_ascii_case("Normal"));
+                                match parse_cell_style_normal_attrs(&e) {
+                                    Ok(CellStyleNormalAttrs {
+                                        builtin_id,
+                                        named_normal,
+                                        xf_id: xf_id_res,
+                                    }) => {
                                         if named_normal && builtin_id.is_some_and(|id| id != 0) {
                                             normal_is_ambiguous = true;
                                         }
                                         let is_normal = builtin_id == Some(0)
                                             || (builtin_id.is_none() && named_normal);
                                         if is_normal {
-                                            match unique_parsed_attr::<usize>(&e, b"xfId") {
+                                            match xf_id_res {
                                                 Ok(candidate) => {
                                                     if candidate.is_none() || saw_normal_style {
                                                         normal_is_ambiguous = true;
@@ -1185,7 +1364,7 @@ pub(crate) fn parse_styles(xml: &str, theme: &ThemeColors) -> Styles {
                                             }
                                         }
                                     }
-                                    _ => normal_provenance_ok = false,
+                                    Err(()) => normal_provenance_ok = false,
                                 }
                             }
                         }

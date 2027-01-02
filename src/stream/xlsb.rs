@@ -53,10 +53,7 @@ pub(crate) fn open_xlsb_meta<R: Read + Seek>(
     let styles = part_with_budget(zip, "xl/styles.bin", inflate_budget)
         .map(|b| parse_styles(&b, &XlsbTheme::default()))
         .unwrap_or_default();
-    let formats = StreamNumberFormats {
-        xf_numfmt: styles.xf_numfmt,
-        custom: styles.custom,
-    };
+    let formats = StreamNumberFormats::from_parts(styles.xf_numfmt, styles.custom);
 
     let workbook_bin =
         part_with_budget(zip, "xl/workbook.bin", inflate_budget).ok_or(Error::MissingWorkbook)?;
@@ -392,12 +389,9 @@ impl<'a, R: Read + Seek> XlsbSheetCellsReader<'a, R> {
         }
     }
 
+    #[inline]
     fn number_value(&self, f: f64, style_idx: usize) -> StreamValue<'a> {
-        let is_date = self.meta.formats.custom_format(style_idx).is_some()
-            && self.meta.formats.kind(style_idx).is_datetime()
-            || (!matches!(self.meta.formats.format_id(style_idx), 0 | 49)
-                && self.meta.formats.kind(style_idx).is_datetime());
-        if is_date {
+        if self.meta.formats.is_datetime(style_idx) {
             StreamValue::Date(f)
         } else {
             StreamValue::Number(f)

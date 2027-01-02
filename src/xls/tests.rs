@@ -1316,6 +1316,7 @@ fn rstring_cell_is_decoded_like_label() {
         cell_styles: &mut cell_styles,
         remap: &mut style_remap,
     };
+    let mut utf16_scratch = Vec::new();
     decode_string_cell(
         RSTRING,
         &[&data],
@@ -1329,6 +1330,7 @@ fn rstring_cell_is_decoded_like_label() {
         &mut formats,
         &styles,
         &mut style_budget,
+        &mut utf16_scratch,
     );
     assert_eq!(cells.len(), 1);
     assert_eq!(cells[0].value, Cell::Text("Hi".to_string()));
@@ -3996,4 +3998,37 @@ fn explicit_visible_rows_promotes_to_bounded_bitset_and_deduplicates() {
     assert!(visible.contains(&20));
     assert!(!visible.contains(&200));
     assert!(visible.contains(&249));
+}
+
+#[test]
+fn coalesced_mulblank_respects_partial_style_budget_exhaustion() {
+    let mut styles = XlsStyles::default();
+    let xf = [0u8; 20];
+    styles.push_xf(&xf);
+    let formats = Formats::default();
+    styles.compile(ctx8(), &formats, &BIFF_DEFAULT_PALETTE);
+    let (_, unit_cost) = styles.xf_style_and_cost(0).expect("compiled xf 0");
+    assert!(unit_cost > 0);
+
+    // MULBLANK row=2, colFirst=1, 5 columns all ixfe=0, colLast=5.
+    let mut data = Vec::new();
+    data.extend_from_slice(&2u16.to_le_bytes());
+    data.extend_from_slice(&1u16.to_le_bytes());
+    for _ in 0..5 {
+        data.extend_from_slice(&0u16.to_le_bytes());
+    }
+    data.extend_from_slice(&5u16.to_le_bytes());
+
+    let mut lazy = None;
+    let mut remap = Vec::new();
+    // Allow exactly 3 blank cells, truncating the remaining 2 cleanly.
+    let mut budget = unit_cost * 3 + unit_cost / 2;
+    super::retain_blank_cell_styles(MULBLANK, &data, &mut lazy, &mut remap, &styles, &mut budget);
+    assert_eq!(budget, 0);
+    let lazy = lazy.expect("retained partial blank run");
+    assert!(lazy.get(2, 1).is_some());
+    assert!(lazy.get(2, 2).is_some());
+    assert!(lazy.get(2, 3).is_some());
+    assert!(lazy.get(2, 4).is_none());
+    assert!(lazy.get(2, 5).is_none());
 }

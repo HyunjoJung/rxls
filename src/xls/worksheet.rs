@@ -31,7 +31,73 @@ pub(super) struct FormulaDefinition {
 }
 
 pub(super) type FormulaDefinitions = HashMap<(usize, u32, u16), FormulaDefinition>;
-pub(super) type NonSharedFormulaCache<'a> = HashMap<&'a [u8], (String, usize)>;
+/// Bounded cache for repeated non-shared `FORMULA` `rgce` token slices.
+///
+/// Uses a lazily allocated 4 KiB Bloom-style seen filter so sheets with
+/// thousands of unique non-shared formulas skip `HashMap` lookups and
+/// redundant `String` clones on first observation while still caching every
+/// repeating `rgce`.
+#[derive(Default)]
+pub(super) struct NonSharedFormulaCache<'a> {
+    map: HashMap<&'a [u8], (String, usize)>,
+    seen_bits: Option<Box<[u64; 512]>>,
+    inserts_before_filter: u8,
+}
+
+impl<'a> NonSharedFormulaCache<'a> {
+    pub(super) fn new() -> Self {
+        Self::default()
+    }
+
+    #[inline]
+    fn quick_hash(bytes: &[u8]) -> usize {
+        let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+        for &b in bytes {
+            h ^= u64::from(b);
+            h = h.wrapping_mul(0x0100_0000_01b3);
+        }
+        (h ^ (h >> 32)) as usize
+    }
+
+    /// Returns `(already_seen, cached_entry)`. When `already_seen` is `false`,
+    /// the caller skips inserting into `map` on the first sighting.
+    #[inline]
+    pub(super) fn probe(&mut self, rgce: &'a [u8]) -> (bool, Option<&(String, usize)>) {
+        if let Some(bits) = self.seen_bits.as_mut() {
+            let slot = Self::quick_hash(rgce) & 32_767;
+            let word = &mut bits[slot >> 6];
+            let mask = 1u64 << (slot & 63);
+            if *word & mask == 0 {
+                *word |= mask;
+                return (false, None);
+            }
+            return (true, self.map.get(rgce));
+        }
+        if let Some(hit) = self.map.get(rgce) {
+            return (true, Some(hit));
+        }
+        if self.inserts_before_filter < 32 {
+            self.inserts_before_filter += 1;
+            return (true, None);
+        }
+        let mut bits = Box::new([0u64; 512]);
+        for &existing in self.map.keys() {
+            let slot = Self::quick_hash(existing) & 32_767;
+            bits[slot >> 6] |= 1u64 << (slot & 63);
+        }
+        let slot = Self::quick_hash(rgce) & 32_767;
+        bits[slot >> 6] |= 1u64 << (slot & 63);
+        self.seen_bits = Some(bits);
+        (false, None)
+    }
+
+    #[inline]
+    pub(super) fn insert(&mut self, rgce: &'a [u8], formula: String, work_bytes: usize) {
+        if self.map.len() < MAX_NON_SHARED_FORMULA_CACHE {
+            self.map.insert(rgce, (formula, work_bytes));
+        }
+    }
+}
 pub(super) type PendingFormula = (usize, u32, u16, u16, Option<String>);
 
 /// Bounded tracker for explicit BIFF `ROW` visibility overrides.
@@ -901,6 +967,7 @@ fn decompile_formula_source<'a>(
         return None;
     }
     let is_shared_ref;
+    let mut should_cache_non_shared = false;
     let (tokens, extra, base_row, base_col) =
         if let Some((anchor_row, anchor_col)) = crate::ptg::exp_anchor(rgce, rgb_extra, false) {
             is_shared_ref = true;
@@ -951,7 +1018,8 @@ fn decompile_formula_source<'a>(
         } else {
             is_shared_ref = false;
             if rgb_extra.is_empty() {
-                if let Some((cached, work_bytes)) = non_shared_cache.get(rgce) {
+                let (seen, hit) = non_shared_cache.probe(rgce);
+                if let Some((cached, work_bytes)) = hit {
                     let cost = (*work_bytes).max(cached.len()).max(rgce.len()).max(16);
                     if cost > *formula_work {
                         *formula_work = 0;
@@ -960,6 +1028,7 @@ fn decompile_formula_source<'a>(
                     *formula_work -= cost;
                     return (!cached.is_empty()).then(|| cached.clone());
                 }
+                should_cache_non_shared = seen;
             }
             (rgce, rgb_extra, row, col)
         };
@@ -981,13 +1050,13 @@ fn decompile_formula_source<'a>(
     }
     *formula_work -= cost;
     if !is_shared_ref
+        && should_cache_non_shared
         && rgb_extra.is_empty()
         && !used_relative_ref
         && !formula.is_empty()
         && formula.len() <= MAX_CACHED_NON_SHARED_FORMULA_BYTES
-        && non_shared_cache.len() < MAX_NON_SHARED_FORMULA_CACHE
     {
-        non_shared_cache.insert(rgce, (formula.clone(), work_bytes));
+        non_shared_cache.insert(rgce, formula.clone(), work_bytes);
     }
     (!formula.is_empty()).then_some(formula)
 }
@@ -1268,6 +1337,11 @@ pub(super) fn decode_cell_indexed<'a>(
             if let Some(isst) = u32le(data, 6) {
                 if let Some(s) = sst.get(isst as usize) {
                     if !s.is_empty() {
+                        let min_cost = std::mem::size_of::<CellEntry>().saturating_add(s.len());
+                        if min_cost > *budget {
+                            *budget = 0;
+                            return;
+                        }
                         push_text(
                             cells,
                             style_sink,
@@ -1537,46 +1611,55 @@ pub(super) fn retain_blank_cell_styles(
     typ: u16,
     data: &[u8],
     lazy_blank_styles: &mut Option<Box<LazyBlankStyles>>,
-    blank_style_remap: &mut Vec<Option<u32>>,
+    blank_style_remap: &mut Vec<Option<(u32, usize)>>,
     styles: &XlsStyles,
     style_budget: &mut usize,
 ) {
+    if *style_budget == 0 {
+        return;
+    }
     let (Some(row), Some(first_col)) = (u16le(data, 0), u16le(data, 2)) else {
         return;
     };
     let row = u32::from(row);
-    let mut push_blank = |col: u16, ixfe: u16| -> bool {
-        let Some((style, cost)) = styles.xf_style_and_cost(ixfe) else {
-            return true;
-        };
-        if cost > *style_budget {
-            *style_budget = 0;
-            return false;
-        }
-        *style_budget -= cost;
-        let lazy = lazy_blank_styles.get_or_insert_with(|| Box::new(LazyBlankStyles::default()));
+    let resolve_blank = |ixfe: u16,
+                         budget_rem: usize,
+                         lazy_blank_styles: &mut Option<Box<LazyBlankStyles>>,
+                         blank_style_remap: &mut Vec<Option<(u32, usize)>>|
+     -> Option<(u32, usize)> {
         let idx = usize::from(ixfe);
+        if let Some(Some(cached)) = blank_style_remap.get(idx) {
+            return Some(*cached);
+        }
+        let (style, cost) = styles.xf_style_and_cost(ixfe)?;
+        if cost > budget_rem {
+            return Some((u32::MAX, cost));
+        }
+        let lazy = lazy_blank_styles.get_or_insert_with(|| Box::new(LazyBlankStyles::default()));
         if idx >= blank_style_remap.len() {
             blank_style_remap.resize(idx + 1, None);
         }
-        let interned = match blank_style_remap[idx] {
-            Some(slot) => slot,
-            None => {
-                let Ok(slot) = u32::try_from(lazy.styles.len()) else {
-                    return true;
-                };
-                lazy.styles.push(style.clone());
-                blank_style_remap[idx] = Some(slot);
-                slot
-            }
-        };
-        lazy.push_run(row, col, interned);
-        true
+        let slot = u32::try_from(lazy.styles.len()).ok()?;
+        lazy.styles.push(style.clone());
+        let entry = (slot, cost);
+        blank_style_remap[idx] = Some(entry);
+        Some(entry)
     };
     match typ {
         BLANK => {
             if let Some(ixfe) = u16le(data, 4) {
-                let _ = push_blank(first_col, ixfe);
+                if let Some((slot, cost)) =
+                    resolve_blank(ixfe, *style_budget, lazy_blank_styles, blank_style_remap)
+                {
+                    if cost > *style_budget {
+                        *style_budget = 0;
+                    } else if slot != u32::MAX {
+                        *style_budget -= cost;
+                        if let Some(lazy) = lazy_blank_styles.as_mut() {
+                            lazy.push_run(row, first_col, slot);
+                        }
+                    }
+                }
             }
         }
         MULBLANK => {
@@ -1590,13 +1673,38 @@ pub(super) fn retain_blank_cell_styles(
             }
             let count = usize::from(last_col.min(255) - first_col + 1)
                 .min(data.len().saturating_sub(6) / 2);
-            for offset in 0..count {
+            let mut offset = 0usize;
+            while offset < count {
                 let Some(ixfe) = u16le(data, 4 + offset * 2) else {
                     break;
                 };
-                if !push_blank(first_col + offset as u16, ixfe) {
-                    break;
+                // Coalesce consecutive columns sharing the same `ixfe` into
+                // one span and one budget deduction.
+                let mut run_end = offset + 1;
+                while run_end < count && u16le(data, 4 + run_end * 2) == Some(ixfe) {
+                    run_end += 1;
                 }
+                let run_len = run_end - offset;
+                if let Some((slot, cost)) =
+                    resolve_blank(ixfe, *style_budget, lazy_blank_styles, blank_style_remap)
+                {
+                    let affordable = style_budget
+                        .checked_div(cost)
+                        .map_or(run_len, |n| n.min(run_len));
+                    if affordable > 0 && slot != u32::MAX {
+                        *style_budget -= affordable.saturating_mul(cost);
+                        let span_first = first_col + offset as u16;
+                        let span_last = first_col + (offset + affordable - 1) as u16;
+                        if let Some(lazy) = lazy_blank_styles.as_mut() {
+                            lazy.push_span(row, span_first, span_last, slot);
+                        }
+                    }
+                    if affordable < run_len {
+                        *style_budget = 0;
+                        break;
+                    }
+                }
+                offset = run_end;
             }
         }
         _ => {}
@@ -1621,6 +1729,7 @@ pub(super) fn decode_string_cell(
     formats: &mut Formats,
     styles: &XlsStyles,
     style_budget: &mut usize,
+    utf16_scratch: &mut Vec<u16>,
 ) {
     if *budget == 0 {
         return;
@@ -1638,7 +1747,7 @@ pub(super) fn decode_string_cell(
             let decoded = if typ == RSTRING && ctx.biff8 {
                 crate::sst::read_continued_rich(chunks, 6)
             } else {
-                read_continued_xl_string(chunks, 6, ctx)
+                read_continued_xl_string(chunks, 6, ctx, utf16_scratch)
             };
             if let Some(s) = decoded {
                 let before_len = cells.len();
@@ -1672,7 +1781,7 @@ pub(super) fn decode_string_cell(
         STRING => {
             if let Some((si, r, c, ixfe, fs)) = last_formula.take() {
                 if si == sheet_idx {
-                    if let Some(s) = read_continued_xl_string(chunks, 0, ctx) {
+                    if let Some(s) = read_continued_xl_string(chunks, 0, ctx, utf16_scratch) {
                         match fs {
                             // Preserve formula identity: a string-result formula
                             // becomes `Cell::Formula { cached: Text }`, not bare text.
@@ -1806,11 +1915,16 @@ fn parse_rstring_runs(
 /// Read an `XLUnicodeString` (BIFF8) or codepage byte string (BIFF5/7) that may
 /// span CONTINUE records, starting `off` bytes into `chunks[0]` (to step over a
 /// cell-record header). The single-chunk case reduces to [`read_xl_string`].
-fn read_continued_xl_string(chunks: &[&[u8]], off: usize, ctx: Ctx) -> Option<String> {
+fn read_continued_xl_string(
+    chunks: &[&[u8]],
+    off: usize,
+    ctx: Ctx,
+    utf16_scratch: &mut Vec<u16>,
+) -> Option<String> {
     if ctx.biff8 {
         // cch(2) + grbit(1) + chars, with the compression flag re-read at each
         // CONTINUE boundary (the SST split rules).
-        crate::sst::read_continued_plain(chunks, off)
+        crate::sst::read_continued_plain_with_scratch(chunks, off, utf16_scratch)
     } else {
         // BIFF5/7: cch(2) then `cch` raw codepage bytes, the byte run continuing
         // across CONTINUE boundaries with no per-chunk flag.
@@ -1910,7 +2024,8 @@ pub(super) fn apply_row_outline(
     // Calc retains that manual provenance monotonically across duplicate ROW
     // records while the most recent valid `miyRw` remains authoritative.
     if (MIN_BIFF_ROW_HEIGHT_TWIPS..=MAX_BIFF_ROW_HEIGHT_TWIPS).contains(&height_twips)
-        && (options & BIFF_ROW_FLAG_UNSYNCED != 0 || sheet.row_heights.contains_key(&row))
+        && (options & BIFF_ROW_FLAG_UNSYNCED != 0
+            || (!sheet.row_heights.is_empty() && sheet.row_heights.contains_key(&row)))
     {
         sheet
             .row_heights

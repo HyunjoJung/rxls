@@ -466,19 +466,23 @@ pub(crate) struct LazyBlankStyles {
 
 impl LazyBlankStyles {
     pub(crate) fn push_run(&mut self, row: u32, col: u16, style_idx: u32) {
+        self.push_span(row, col, col, style_idx);
+    }
+
+    pub(crate) fn push_span(&mut self, row: u32, first_col: u16, last_col: u16, style_idx: u32) {
         if let Some(last) = self.runs.last_mut() {
             if last.row == row
                 && last.style_idx == style_idx
-                && last.last_col.checked_add(1) == Some(col)
+                && last.last_col.checked_add(1) == Some(first_col)
             {
-                last.last_col = col;
+                last.last_col = last_col;
                 return;
             }
         }
         self.runs.push(BlankStyleRun {
             row,
-            first_col: col,
-            last_col: col,
+            first_col,
+            last_col,
             style_idx,
         });
     }

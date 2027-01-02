@@ -43,7 +43,7 @@ pub(crate) fn read_workbook_stream(bytes: &[u8]) -> Result<WorkbookStream> {
         Ok(mut cfb) => {
             for name in ["/Workbook", "/Book"] {
                 if cfb.exists(name) && cfb.is_stream(name) {
-                    return match read_whole_stream(&mut cfb, name) {
+                    return match read_whole_stream(&mut cfb, name, bytes.len()) {
                         Ok(stream_bytes) => {
                             let summary_info = read_optional_stream_from_cfb(
                                 &mut cfb,
@@ -123,9 +123,11 @@ fn is_strictly_valid(bytes: &[u8]) -> bool {
 fn read_whole_stream<R: Read + std::io::Seek>(
     cfb: &mut cfb::CompoundFile<R>,
     name: &str,
+    max_capacity: usize,
 ) -> std::io::Result<Vec<u8>> {
     let mut stream = cfb.open_stream(name)?;
-    let mut buf = Vec::new();
+    let initial_cap = usize::try_from(stream.len()).unwrap_or(0).min(max_capacity);
+    let mut buf = Vec::with_capacity(initial_cap);
     stream.read_to_end(&mut buf)?;
     if (buf.len() as u64) < stream.len() {
         return Err(std::io::ErrorKind::UnexpectedEof.into());

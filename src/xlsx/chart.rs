@@ -576,6 +576,10 @@ fn parse_chart_text_color_map(xml: &str) -> (ChartTextColorMap, bool) {
         unsupported
     }
 
+    if !xml.contains("clrMapOvr") {
+        return (ChartTextColorMap::default(), false);
+    }
+
     let mut reader = Reader::from_str(xml);
     let mut depth = 0usize;
     let mut chart_space_depth = None;
@@ -1483,6 +1487,13 @@ fn parse_chart_text_styles_unified(
                             .text_body_role(rich)
                             .map(|role| UnifiedChartTextBody::new(rich, role));
                     }
+                } else if body.is_none()
+                    && matches!(name, b"numCache" | b"strCache" | b"multiLvlStrCache")
+                {
+                    if reader.read_to_end(qualified_name).is_err() {
+                        break;
+                    }
+                    context.end(name);
                 } else if let Some(body) = body.as_mut() {
                     if name == b"endParaRPr" {
                         if !body.paragraph_open || body.run_open {
@@ -2440,6 +2451,12 @@ pub(super) fn parse_chart_data_labels(xml: &str) -> (bool, bool) {
         }
     }
 
+    if !xml.contains("dLbls")
+        && xml.match_indices("ser").count() <= MAX_XLSX_CHART_SERIES_PER_WORKBOOK
+    {
+        return (false, false);
+    }
+
     let mut reader = Reader::from_str(xml);
     let mut current_series = None;
     let mut next_series = 0usize;
@@ -2468,6 +2485,10 @@ pub(super) fn parse_chart_data_labels(xml: &str) -> (bool, bool) {
                         current_series = None;
                         unsupported = true;
                     }
+                } else if matches!(name, b"numCache" | b"strCache" | b"multiLvlStrCache")
+                    && reader.read_to_end(qualified_name).is_err()
+                {
+                    break;
                 }
             }
             Ok(Event::Empty(element)) => {
@@ -2840,6 +2861,15 @@ pub(super) fn parse_chart_axis_semantics(xml: &str) -> ChartAxisSemantics {
                     ));
                 } else if let Some((depth, current)) = plot.as_mut() {
                     let direct_child = *depth == 1;
+                    if !direct_child
+                        && matches!(name, b"numCache" | b"strCache" | b"multiLvlStrCache")
+                    {
+                        if reader.read_to_end(qualified_name).is_err() {
+                            malformed = true;
+                            break;
+                        }
+                        continue;
+                    }
                     *depth = depth.saturating_add(1);
                     if direct_child && name == b"axId" {
                         match element_u32(&element) {

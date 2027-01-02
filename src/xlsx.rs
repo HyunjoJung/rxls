@@ -38,7 +38,9 @@ use comments::{comments_target_from_rels, parse_comments_bounded};
 #[cfg(test)]
 use drawing::read_sheet_drawings;
 use drawing::{add_drawing_loss, read_sheet_drawings_bounded};
-pub(crate) use refs::{parse_range, parse_ref, shift_formula, SheetRange};
+#[cfg(test)]
+pub(crate) use refs::shift_formula;
+pub(crate) use refs::{parse_range, parse_ref, CompiledSharedXlsxFormula, SheetRange};
 
 #[cfg(feature = "xlsb")]
 pub(crate) use relationships::internal_relationship_target_by_id;
@@ -52,7 +54,11 @@ pub(crate) use relationships::{
 use relationships::{
     OOXML_RELATIONSHIPS_NAMESPACE_STRICT, OOXML_RELATIONSHIPS_NAMESPACE_TRANSITIONAL,
 };
+pub(crate) use style::parse_stream_number_formats;
+#[cfg(test)]
 pub(crate) use style::parse_styles;
+#[cfg(not(test))]
+use style::parse_styles;
 #[cfg(test)]
 use style::{
     built_in_table_header_style, built_in_table_style, parse_font_table, parse_table_styles,
@@ -78,8 +84,8 @@ use workbook::SheetDefinedName;
 pub(crate) use workbook::{parse_workbook_with_limit, ParsedWorkbook, SheetRef, Visibility};
 #[cfg(test)]
 use worksheet::parse_sheet;
+pub(crate) use worksheet::{parse_c_attrs_fast, parse_xlsx_number, CellType};
 use worksheet::{parse_sheet_bounded, ParsedSheet};
-pub(crate) use worksheet::{parse_xlsx_number, CellType};
 #[cfg(test)]
 use worksheet::{retained_cell_cost, RETAINED_CELL_RECORD_BYTES};
 
@@ -599,14 +605,14 @@ pub(crate) fn open_with_options(bytes: &[u8], options: &crate::OpenOptions) -> R
 /// Pre-built O(1) lookup table for ZIP package parts matching [`part_index`]
 /// semantics (exact last-entry-wins, then unique canonical path, then unique
 /// ASCII case-insensitive canonical path).
-pub(super) struct ZipPartLookup {
+pub(crate) struct ZipPartLookup {
     exact: HashMap<String, usize>,
     canonical: HashMap<String, Option<usize>>,
     canonical_ci: HashMap<String, Option<usize>>,
 }
 
 impl ZipPartLookup {
-    pub(super) fn build<R: Read + Seek>(zip: &mut zip::ZipArchive<R>) -> Self {
+    pub(crate) fn build<R: Read + Seek>(zip: &mut zip::ZipArchive<R>) -> Self {
         let len = zip.len();
         let mut exact = HashMap::with_capacity(len);
         let mut canonical: HashMap<String, Option<usize>> = HashMap::with_capacity(len);
@@ -635,7 +641,7 @@ impl ZipPartLookup {
         }
     }
 
-    pub(super) fn index(&self, name: &str) -> Option<usize> {
+    pub(crate) fn index(&self, name: &str) -> Option<usize> {
         if let Some(&idx) = self.exact.get(name) {
             return Some(idx);
         }
@@ -650,7 +656,7 @@ impl ZipPartLookup {
     }
 }
 
-pub(super) fn part_with_budget_indexed<R: Read + Seek>(
+pub(crate) fn part_with_budget_indexed<R: Read + Seek>(
     zip: &mut zip::ZipArchive<R>,
     parts: &ZipPartLookup,
     name: &str,
@@ -767,7 +773,7 @@ fn canonical_part_name(name: &str) -> String {
     name.replace('\\', "/").trim_start_matches('/').to_string()
 }
 
-fn office_document_path_indexed<R: Read + Seek>(
+pub(crate) fn office_document_path_indexed<R: Read + Seek>(
     zip: &mut zip::ZipArchive<R>,
     parts: &ZipPartLookup,
     inflate_budget: &mut crate::ziputil::ZipInflateBudget,
@@ -785,29 +791,13 @@ fn office_document_path_indexed<R: Read + Seek>(
     }
 }
 
-pub(crate) fn office_document_path<R: Read + Seek>(
-    zip: &mut zip::ZipArchive<R>,
-    inflate_budget: &mut crate::ziputil::ZipInflateBudget,
-) -> Result<Option<String>> {
-    let Some(root_rels) = part_with_budget(zip, "_rels/.rels", inflate_budget) else {
-        return Ok(None);
-    };
-    match unique_internal_relationship_target(&root_rels, "officeDocument") {
-        RelationshipTarget::Missing => Ok(None),
-        RelationshipTarget::Internal(target) => resolve_internal_relationship_part("", &target)
-            .map(Some)
-            .ok_or(Error::Zip("invalid office-document relationship target")),
-        RelationshipTarget::Invalid => Err(Error::Zip("invalid office-document relationship")),
-    }
-}
-
 pub(crate) enum RelatedPartRead {
     MissingRelationship,
     Present(String),
     Invalid,
 }
 
-fn workbook_related_part_indexed<R: Read + Seek>(
+pub(crate) fn workbook_related_part_indexed<R: Read + Seek>(
     zip: &mut zip::ZipArchive<R>,
     parts: &ZipPartLookup,
     workbook_path: &str,
@@ -827,26 +817,6 @@ fn workbook_related_part_indexed<R: Read + Seek>(
                 return RelatedPartRead::Invalid;
             };
             part_with_budget_indexed(zip, parts, &path, inflate_budget)
-                .map_or(RelatedPartRead::Invalid, RelatedPartRead::Present)
-        }
-        RelationshipTarget::Invalid => RelatedPartRead::Invalid,
-    }
-}
-
-pub(crate) fn workbook_related_part<R: Read + Seek>(
-    zip: &mut zip::ZipArchive<R>,
-    workbook_path: &str,
-    workbook_rels_xml: &str,
-    rel_kind: &str,
-    inflate_budget: &mut crate::ziputil::ZipInflateBudget,
-) -> RelatedPartRead {
-    match unique_internal_relationship_target(workbook_rels_xml, rel_kind) {
-        RelationshipTarget::Missing => RelatedPartRead::MissingRelationship,
-        RelationshipTarget::Internal(target) => {
-            let Some(path) = resolve_internal_relationship_part(workbook_path, &target) else {
-                return RelatedPartRead::Invalid;
-            };
-            part_with_budget(zip, &path, inflate_budget)
                 .map_or(RelatedPartRead::Invalid, RelatedPartRead::Present)
         }
         RelationshipTarget::Invalid => RelatedPartRead::Invalid,
@@ -920,18 +890,73 @@ enum MarkupNamespacePolicy {
 }
 
 fn markup_is_supported(xml: &str, policy: MarkupNamespacePolicy) -> bool {
-    fn decoded_attribute_value(
-        attribute: &quick_xml::events::attributes::Attribute<'_>,
-    ) -> Option<String> {
-        crate::xmlattr::decode(attribute)
+    fn check_element_name(
+        element: &quick_xml::events::BytesStart<'_>,
+        namespaces: &HashMap<Vec<u8>, String>,
+        policy: MarkupNamespacePolicy,
+    ) -> bool {
+        let element_name = element.name();
+        let element_name = element_name.as_ref().as_bytes();
+        let element_prefix = qualified_prefix(element_name).unwrap_or_default();
+        let element_namespace = namespaces.get(element_prefix).map(String::as_str);
+        match policy {
+            MarkupNamespacePolicy::Chart => match element_namespace {
+                Some(namespace) if chart_element_namespace_is_supported(namespace) => {}
+                None if element_prefix.is_empty() => {}
+                _ => return false,
+            },
+            MarkupNamespacePolicy::DrawingOnly => match element_namespace {
+                Some(namespace) if drawing_element_namespace_is_supported(namespace) => {}
+                _ => return false,
+            },
+        }
+        !matches!(
+            local(element_name),
+            b"AlternateContent" | b"Choice" | b"Fallback"
+        )
+    }
+
+    fn check_prefixed_attr(name: &[u8], namespaces: &HashMap<Vec<u8>, String>) -> bool {
+        let Some(prefix) = qualified_prefix(name) else {
+            return true;
+        };
+        let Some(namespace) = namespaces.get(prefix) else {
+            return false;
+        };
+        let attribute_local_name = local(name);
+        (matches!(
+            namespace.as_str(),
+            OOXML_RELATIONSHIPS_NAMESPACE_TRANSITIONAL | OOXML_RELATIONSHIPS_NAMESPACE_STRICT
+        ) && attribute_local_name == b"id")
+            || (namespace == XML_NAMESPACE && attribute_local_name == b"space")
     }
 
     fn inspect_element(
         element: &quick_xml::events::BytesStart<'_>,
         namespaces: &mut HashMap<Vec<u8>, String>,
+        undo_stack: &mut Vec<(Vec<u8>, Option<String>)>,
         policy: MarkupNamespacePolicy,
-    ) -> Option<Vec<(Vec<u8>, Option<String>)>> {
-        let mut changes = Vec::new();
+    ) -> Option<usize> {
+        let raw_attrs = element.attributes_raw();
+        if !raw_attrs.contains("xmlns") {
+            // Fast path: 99%+ of chart/theme elements declare no namespaces;
+            // validate syntax, element namespace, and prefixed attributes in
+            // one pass with zero heap allocations.
+            if !check_element_name(element, namespaces, policy) {
+                return None;
+            }
+            if !raw_attrs.is_empty() {
+                for attribute in element.attributes() {
+                    let attribute = attribute.ok()?;
+                    if !check_prefixed_attr(attribute.key.as_ref().as_bytes(), namespaces) {
+                        return None;
+                    }
+                }
+            }
+            return Some(0);
+        }
+
+        let start_len = undo_stack.len();
         let mut declared = BTreeSet::new();
         let attributes = element
             .attributes()
@@ -950,30 +975,12 @@ fn markup_is_supported(xml: &str, policy: MarkupNamespacePolicy) -> bool {
             if !declared.insert(prefix.clone()) {
                 return None;
             }
-            let value = decoded_attribute_value(attribute)?;
+            let value = crate::xmlattr::decode(attribute)?;
             let previous = namespaces.insert(prefix.clone(), value);
-            changes.push((prefix, previous));
+            undo_stack.push((prefix, previous));
         }
 
-        let element_name = element.name();
-        let element_name = element_name.as_ref().as_bytes();
-        let element_prefix = qualified_prefix(element_name).unwrap_or_default();
-        let element_namespace = namespaces.get(element_prefix).map(String::as_str);
-        match policy {
-            MarkupNamespacePolicy::Chart => match element_namespace {
-                Some(namespace) if chart_element_namespace_is_supported(namespace) => {}
-                None if element_prefix.is_empty() => {}
-                _ => return None,
-            },
-            MarkupNamespacePolicy::DrawingOnly => match element_namespace {
-                Some(namespace) if drawing_element_namespace_is_supported(namespace) => {}
-                _ => return None,
-            },
-        }
-        if matches!(
-            local(element_name),
-            b"AlternateContent" | b"Choice" | b"Fallback"
-        ) {
+        if !check_element_name(element, namespaces, policy) {
             return None;
         }
 
@@ -982,58 +989,60 @@ fn markup_is_supported(xml: &str, policy: MarkupNamespacePolicy) -> bool {
             if name == b"xmlns" || name.starts_with(b"xmlns:") {
                 continue;
             }
-            let Some(prefix) = qualified_prefix(name) else {
-                continue;
-            };
-            let namespace = namespaces.get(prefix)?;
-            let attribute_local_name = local(name);
-            let supported = (matches!(
-                namespace.as_str(),
-                OOXML_RELATIONSHIPS_NAMESPACE_TRANSITIONAL | OOXML_RELATIONSHIPS_NAMESPACE_STRICT
-            ) && attribute_local_name == b"id")
-                || (namespace == XML_NAMESPACE && attribute_local_name == b"space");
-            if !supported {
+            if !check_prefixed_attr(name, namespaces) {
                 return None;
             }
         }
-        Some(changes)
+        Some(undo_stack.len() - start_len)
     }
 
     fn restore_namespaces(
         namespaces: &mut HashMap<Vec<u8>, String>,
-        changes: Vec<(Vec<u8>, Option<String>)>,
+        undo_stack: &mut Vec<(Vec<u8>, Option<String>)>,
+        count: usize,
     ) {
-        for (prefix, previous) in changes.into_iter().rev() {
-            if let Some(previous) = previous {
-                namespaces.insert(prefix, previous);
-            } else {
-                namespaces.remove(&prefix);
+        for _ in 0..count {
+            if let Some((prefix, previous)) = undo_stack.pop() {
+                if let Some(previous) = previous {
+                    namespaces.insert(prefix, previous);
+                } else {
+                    namespaces.remove(&prefix);
+                }
             }
         }
     }
 
     let mut reader = Reader::from_str(xml);
     let mut namespaces = HashMap::new();
-    let mut scopes = Vec::new();
+    let mut undo_stack = Vec::new();
+    let mut scopes: Vec<usize> = Vec::new();
     loop {
         match reader.read_event() {
             Ok(Event::Start(element)) => {
-                let Some(changes) = inspect_element(&element, &mut namespaces, policy) else {
+                let Some(pushed) =
+                    inspect_element(&element, &mut namespaces, &mut undo_stack, policy)
+                else {
                     return false;
                 };
-                scopes.push(changes);
+                scopes.push(pushed);
             }
             Ok(Event::Empty(element)) => {
-                let Some(changes) = inspect_element(&element, &mut namespaces, policy) else {
+                let Some(pushed) =
+                    inspect_element(&element, &mut namespaces, &mut undo_stack, policy)
+                else {
                     return false;
                 };
-                restore_namespaces(&mut namespaces, changes);
+                if pushed > 0 {
+                    restore_namespaces(&mut namespaces, &mut undo_stack, pushed);
+                }
             }
             Ok(Event::End(_)) => {
-                let Some(changes) = scopes.pop() else {
+                let Some(pushed) = scopes.pop() else {
                     return false;
                 };
-                restore_namespaces(&mut namespaces, changes);
+                if pushed > 0 {
+                    restore_namespaces(&mut namespaces, &mut undo_stack, pushed);
+                }
             }
             Ok(Event::Eof) => return scopes.is_empty(),
             Err(_) => return false,

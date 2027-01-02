@@ -7,7 +7,7 @@ use std::rc::Rc;
 use quick_xml::events::Event;
 use quick_xml::Reader;
 
-use super::refs::{parse_range, parse_ref, shift_formula, SheetRange};
+use super::refs::{parse_range, parse_ref, CompiledSharedXlsxFormula, SheetRange};
 use super::style::Styles;
 use super::theme::{color_attr, ThemeColors};
 use super::{
@@ -242,20 +242,89 @@ fn decode_attr_bounded<'a>(
     Ok(crate::xmlattr::decode(attribute).map(std::borrow::Cow::Owned))
 }
 
+/// Fast ASCII parser for `<f t="shared" si="N"/>` (ECMA-376 §18.3.1.40),
+/// falling back to `quick-xml` attribute decoding for all other attribute forms.
+#[inline]
+fn parse_f_attrs_fast(raw_attrs: &str) -> Option<(Option<u32>, Option<SheetRange>)> {
+    let trimmed = raw_attrs.trim_ascii();
+    if trimmed.is_empty() {
+        return Some((None, None));
+    }
+    let rest = trimmed.strip_prefix("t=\"shared\"")?;
+    if !rest.starts_with(' ') {
+        return None;
+    }
+    let rest = rest.trim_ascii_start();
+    let si_rest = rest.strip_prefix("si=\"")?;
+    let end = si_rest.find('"')?;
+    let after = &si_rest[end + 1..];
+    if !after.is_empty() {
+        return None;
+    }
+    let si = si_rest[..end].parse::<u32>().ok();
+    Some((si, None))
+}
+
+/// Single-pass zero-allocation attribute parser for `<f ...>` elements
+/// (ECMA-376 §18.3.1.40), preserving first-attribute-wins semantics.
+fn parse_f_attrs(e: &quick_xml::events::BytesStart<'_>) -> (Option<u32>, Option<SheetRange>) {
+    if let Some(fast) = parse_f_attrs_fast(e.attributes_raw()) {
+        return fast;
+    }
+    let mut kind_seen = false;
+    let mut is_shared = false;
+    let mut is_array = false;
+    let mut si_seen = false;
+    let mut si_val: Option<u32> = None;
+    let mut ref_seen = false;
+    let mut ref_val: Option<SheetRange> = None;
+    let mut attrs = e.attributes();
+    attrs.with_checks(false);
+    for attribute in attrs.flatten() {
+        let key = local(attribute.key.as_ref());
+        match key {
+            b"t" if !kind_seen => {
+                if let Some(val) = crate::xmlattr::decode_cow(&attribute) {
+                    kind_seen = true;
+                    is_shared = val.as_ref() == "shared";
+                    is_array = val.as_ref() == "array";
+                }
+            }
+            b"si" if !si_seen => {
+                if let Some(val) = crate::xmlattr::decode_cow(&attribute) {
+                    si_seen = true;
+                    si_val = val.parse::<u32>().ok();
+                }
+            }
+            b"ref" if !ref_seen => {
+                if let Some(val) = crate::xmlattr::decode_cow(&attribute) {
+                    ref_seen = true;
+                    ref_val = parse_range(&val);
+                }
+            }
+            _ => {}
+        }
+    }
+    (
+        if is_shared { si_val } else { None },
+        if is_array { ref_val } else { None },
+    )
+}
+
 /// Fast single-pass ASCII attribute parser for `<c ...>` elements
 /// (ECMA-376 §18.3.1.4). Handles ordinary `key="value"` attributes without
 /// entity references, namespace prefixes, single quotes, or control whitespace,
 /// preserving first-attribute-wins semantics. Returns `None` on any syntax
 /// outside that subset so the caller falls back to `quick-xml`'s full
 /// attribute decoder.
-struct FastCellAttrs {
-    ref_pos: Option<Option<(u32, u16)>>,
-    ctype: CellType,
-    style_idx: usize,
+pub(crate) struct FastCellAttrs {
+    pub(crate) ref_pos: Option<Option<(u32, u16)>>,
+    pub(crate) ctype: CellType,
+    pub(crate) style_idx: usize,
 }
 
 #[inline]
-fn parse_c_attrs_fast(raw_attrs: &str) -> Option<FastCellAttrs> {
+pub(crate) fn parse_c_attrs_fast(raw_attrs: &str) -> Option<FastCellAttrs> {
     let bytes = raw_attrs.as_bytes();
     let mut i = 0;
     let mut r_seen = false;
@@ -431,8 +500,8 @@ pub(super) fn parse_sheet_bounded(
     let mut inline_run: Option<crate::TextRun> = None;
     let mut inline_runs = Vec::<crate::TextRun>::new();
     let mut formula = String::new();
-    // Shared-formula state: si → (master formula text, base row, base col).
-    let mut shared_masters: HashMap<u32, (String, u32, u16)> = HashMap::new();
+    // Shared-formula state: si → pre-compiled shiftable master template.
+    let mut shared_masters: HashMap<u32, CompiledSharedXlsxFormula> = HashMap::new();
     // Array-formula state indexed by row so cells without formulas avoid O(N) scans.
     let mut array_formulas: Vec<(SheetRange, String)> = Vec::new();
     // Keys `0..=0x7FFF_FFFF` index 64x64 `(row >> 6, col >> 6)` tiles; keys
@@ -551,17 +620,7 @@ pub(super) fn parse_sheet_bounded(
             // whitespace between `<f/>` and `<v>` is captured as the formula and the
             // follower is mis-registered as a master. Capture only formula metadata.
             Ok(Event::Empty(e)) if local(e.name().as_ref()) == b"f" => {
-                let formula_kind = attr(&e, b"t");
-                f_si = if formula_kind.as_deref() == Some("shared") {
-                    attr(&e, b"si").and_then(|s| s.parse::<u32>().ok())
-                } else {
-                    None
-                };
-                f_array_ref = if formula_kind.as_deref() == Some("array") {
-                    attr(&e, b"ref").as_deref().and_then(parse_range)
-                } else {
-                    None
-                };
+                (f_si, f_array_ref) = parse_f_attrs(&e);
                 in_f = false;
             }
             Ok(Event::Empty(e))
@@ -1195,17 +1254,7 @@ pub(super) fn parse_sheet_bounded(
                     in_f = true; // formula text (sibling of <v>)
                                  // A shared formula carries `t="shared" si="N"`; the master also
                                  // has the formula text + a `ref`, followers are empty `<f/>`.
-                    let formula_kind = attr(&e, b"t");
-                    f_si = if formula_kind.as_deref() == Some("shared") {
-                        attr(&e, b"si").and_then(|s| s.parse::<u32>().ok())
-                    } else {
-                        None
-                    };
-                    f_array_ref = if formula_kind.as_deref() == Some("array") {
-                        attr(&e, b"ref").as_deref().and_then(parse_range)
-                    } else {
-                        None
-                    };
+                    (f_si, f_array_ref) = parse_f_attrs(&e);
                 }
                 b"rPh" => in_rph = true, // phonetic/ruby guide in an inline string
                 b"r" if ctype == CellType::InlineString && rc.is_some() && !in_rph => {
@@ -1728,15 +1777,15 @@ pub(super) fn parse_sheet_bounded(
                         // formula by shifting the master's relative refs to this cell.
                         let mut resolved = match f_si {
                             Some(si) if !formula.is_empty() => {
-                                shared_masters.insert(si, (formula.clone(), row, col));
-                                formula.clone()
+                                let master = formula.clone();
+                                shared_masters.insert(
+                                    si,
+                                    CompiledSharedXlsxFormula::compile(master.clone(), row, col),
+                                );
+                                master
                             }
                             Some(si) => match shared_masters.get(&si) {
-                                Some((mf, br, bc)) => shift_formula(
-                                    mf,
-                                    i64::from(row) - i64::from(*br),
-                                    i64::from(col) - i64::from(*bc),
-                                ),
+                                Some(compiled) => compiled.render_at(row, col),
                                 None => formula.clone(),
                             },
                             None => formula.clone(),
@@ -1849,7 +1898,7 @@ pub(super) fn parse_sheet_bounded(
                             ctype,
                             style_idx,
                             &cell_value,
-                            &resolved,
+                            resolved,
                             shared,
                             styles,
                             date1904,

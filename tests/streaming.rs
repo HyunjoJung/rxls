@@ -578,3 +578,104 @@ fn xlsb_streaming_handles_eintr_on_every_read() {
         );
     }
 }
+
+#[test]
+fn xlsx_streaming_custom_general_borrows_and_matches_dom_fast_paths() {
+    use std::borrow::Cow;
+
+    let big_shared = "x".repeat(4_096);
+    let styles_xml = concat!(
+        r#"<?xml version="1.0" encoding="UTF-8"?>"#,
+        r#"<styleSheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">"#,
+        r#"<numFmts count="3">"#,
+        r#"<numFmt numFmtId="164" formatCode="GENERAL"/>"#,
+        r#"<numFmt numFmtId="165" formatCode="0;0;0;&quot;[&quot;@&quot;]&quot;"/>"#,
+        r#"<numFmt numFmtId="166" formatCode="dd\.mm\.yyyy"/>"#,
+        r#"</numFmts>"#,
+        r#"<fonts count="1"><font><sz val="11"/><name val="Calibri"/></font></fonts>"#,
+        r#"<cellStyleXfs count="1"><xf numFmtId="165" fontId="0"/></cellStyleXfs>"#,
+        r#"<cellXfs count="4">"#,
+        r#"<xf numFmtId="164"/>"#,
+        r#"<xf numFmtId="165"/>"#,
+        r#"<xf numFmtId="166"/>"#,
+        r#"<xf numFmtId="0"/>"#,
+        r#"</cellXfs>"#,
+        r#"<dxfs count="1"><dxf><numFmt numFmtId="164" formatCode="0;0;0;&quot;BAD&quot;@"/></dxf></dxfs>"#,
+        r#"</styleSheet>"#,
+    );
+    let sst_xml = format!(
+        r#"<?xml version="1.0" encoding="UTF-8"?><sst xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" count="2" uniqueCount="2"><si><t>{big_shared}</t></si><si><t>hello</t></si></sst>"#
+    );
+    let sheet_xml = concat!(
+        r#"<?xml version="1.0" encoding="UTF-8"?>"#,
+        r#"<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData>"#,
+        r#"<row r="1">"#,
+        r#"<c r="A1" s="0" t="s"><v>0</v></c>"#,
+        r#"<c r="B1" s="1" t="s"><v>1</v></c>"#,
+        r#"<c r="C1" s="2"><v>45366</v></c>"#,
+        r#"<c r="D1" s="0"><v>42</v></c>"#,
+        r#"<c r="E1" s="3"><v>-0</v></c>"#,
+        r#"</row>"#,
+        r#"<row r="2">"#,
+        r#"<c r="B2" s="3"/>"#,
+        r#"<c s="3"><v>7</v></c>"#,
+        r#"<c r="D2" s="3"><f t="shared" ref="D2:D4" si="0">$A2*D$1</f><v>10</v></c>"#,
+        r#"</row>"#,
+        r#"<row r="3">"#,
+        r#"<c r="D3" s="3"><f t="shared" si="0"/><v>20</v></c>"#,
+        r#"</row>"#,
+        r#"<row r="4">"#,
+        r#"<c r="D4" s="3"><f t="shared" si="0"/><v>30</v></c>"#,
+        r#"</row>"#,
+        r#"</sheetData></worksheet>"#,
+    );
+    let bytes = build_zip(&[
+        (
+            "[Content_Types].xml",
+            br#"<?xml version="1.0" encoding="UTF-8"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/></Types>"#,
+        ),
+        (
+            "_rels/.rels",
+            br#"<?xml version="1.0" encoding="UTF-8"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="xl/workbook.xml"/></Relationships>"#,
+        ),
+        (
+            "xl/workbook.xml",
+            br#"<?xml version="1.0" encoding="UTF-8"?><workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><sheets><sheet name="S1" sheetId="1" r:id="rId1"/></sheets></workbook>"#,
+        ),
+        (
+            "xl/_rels/workbook.xml.rels",
+            br#"<?xml version="1.0" encoding="UTF-8"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/><Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/sharedStrings" Target="sharedStrings.xml"/><Relationship Id="rId3" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles" Target="styles.xml"/></Relationships>"#,
+        ),
+        ("xl/styles.xml", styles_xml.as_bytes()),
+        ("xl/sharedStrings.xml", sst_xml.as_bytes()),
+        ("xl/worksheets/sheet1.xml", sheet_xml.as_bytes()),
+    ]);
+
+    let dom = Workbook::open(&bytes).unwrap();
+    let dom_cells: Vec<(u32, u16, Cell, String)> = dom.sheets[0]
+        .display_cells()
+        .map(|dc| (dc.row, dc.col, dc.value.clone(), dc.formatted.to_owned()))
+        .collect();
+
+    let mut reader = WorkbookReader::from_bytes(&bytes).unwrap();
+    let mut streamed = Vec::new();
+    for cell_res in reader.worksheet_cells_at(0).unwrap() {
+        let cell = cell_res.unwrap();
+        let disp = cell.format_display();
+        match (cell.row(), cell.col()) {
+            // Custom GENERAL on shared string must borrow without allocating.
+            (0, 0) => assert!(matches!(disp, Cow::Borrowed(_))),
+            // Custom 4th text section must render owned "[hello]".
+            (0, 1) => assert_eq!(disp.as_ref(), "[hello]"),
+            // Small General integer and -0 borrow statically.
+            (0, 3) => assert!(matches!(disp, Cow::Borrowed("42"))),
+            (0, 4) => assert!(matches!(disp, Cow::Borrowed("0"))),
+            // Cell following deferred empty `<c r="B2"/>` lands at C2 (col 2).
+            (1, 2) => assert!(matches!(disp, Cow::Borrowed("7"))),
+            _ => {}
+        }
+        let disp_owned = disp.into_owned();
+        streamed.push((cell.row(), cell.col(), cell.into_cell(), disp_owned));
+    }
+    assert_eq!(streamed, dom_cells);
+}
