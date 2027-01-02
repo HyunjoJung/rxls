@@ -17,6 +17,7 @@ import { exerciseCdpComposition } from "./ime-composition.mjs";
 import { recordJourney, retainDownload, sha256 } from "./journey-evidence.mjs";
 import { exerciseKeyboardRedo } from "./keyboard-redo.mjs";
 import { exerciseScrolling, installScrollingProbe } from "./scrolling.mjs";
+import { exerciseReadOnlyInspection } from "./readonly-inspect.mjs";
 import { sampleExistingWorker } from "./wasm-memory.mjs";
 
 const execFileAsync = promisify(execFile);
@@ -604,6 +605,8 @@ async function runBrowserJourney() {
       });
     }
   }
+
+  await exerciseReadOnlyInspection(page, { waitForCondition, waitForViewerState });
 
   await selectSample(page, "macro-preservation");
   await waitForViewerState(

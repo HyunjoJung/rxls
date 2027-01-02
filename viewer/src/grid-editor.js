@@ -200,19 +200,29 @@ export function createGridEditor({
     );
   }
 
-  function available() {
+  function editable() {
+    return Boolean(!readOnly && state.editState?.capability === "read-write");
+  }
+
+  function selectable() {
     return Boolean(
-      !readOnly &&
-        !state.busy &&
+      !state.busy &&
         !committing &&
         state.client &&
         state.workbook &&
         state.mode === "sheet" &&
         state.displayKind !== "tiled" &&
-        state.editState?.capability === "read-write" &&
         svg &&
         sameContext(context),
     );
+  }
+
+  function available() {
+    return Boolean(selectable() && editable());
+  }
+
+  function focusTarget() {
+    return editable() ? input : surface;
   }
 
   function announce(message) {
@@ -269,7 +279,7 @@ export function createGridEditor({
         reposition();
         return true;
       }
-      if (!available()) {
+      if (!selectable()) {
         update();
         return true;
       }
@@ -294,36 +304,53 @@ export function createGridEditor({
     cellIndices.clear();
     if (!preserveSelection) selected = null;
     layer.hidden = true;
+    layer.classList.toggle("is-readonly", false);
     outline.hidden = true;
     input.hidden = true;
     input.disabled = true;
     surface.classList.toggle("grid-active", false);
+    surface.setAttribute("aria-label", "Worksheet cells");
+    surface.setAttribute("aria-describedby", "grid-status");
   }
 
   function update() {
+    const canEdit = editable();
     const visible = Boolean(
       svg &&
         selected &&
         sameContext(context) &&
-        !readOnly &&
         state.mode === "sheet" &&
-        state.displayKind !== "tiled" &&
-        state.editState?.capability === "read-write",
+        state.displayKind !== "tiled",
     );
     layer.hidden = !visible;
     surface.classList.toggle("grid-active", visible);
     outline.hidden = !visible;
+    layer.classList.toggle("is-readonly", visible && !canEdit);
     input.disabled =
       !available() || Boolean(draft && !draft.original && !draft.replace);
-    input.hidden = !visible;
+    input.hidden = !visible || !canEdit;
     layer.classList.toggle("is-editing", Boolean(draft));
     layer.classList.toggle("is-pending", committing);
     outline.dataset.reference = selected?.reference ?? "";
-    if (selected)
-      input.setAttribute(
-        "aria-label",
-        `${selected.reference}: ${draft ? "Edit cell" : "Selected cell. Click to edit or type to replace"}`,
-      );
+    if (visible && selected) {
+      if (canEdit) {
+        input.setAttribute(
+          "aria-label",
+          `${selected.reference}: ${draft ? "Edit cell" : "Selected cell. Click to edit or type to replace"}`,
+        );
+        surface.setAttribute("aria-label", "Worksheet cells");
+        surface.setAttribute("aria-describedby", "grid-help grid-status");
+      } else {
+        surface.setAttribute(
+          "aria-label",
+          `${selected.reference}: Selected cell, read-only`,
+        );
+        surface.setAttribute("aria-describedby", "grid-status");
+      }
+    } else {
+      surface.setAttribute("aria-label", "Worksheet cells");
+      surface.setAttribute("aria-describedby", "grid-status");
+    }
     reposition();
   }
 
@@ -363,14 +390,15 @@ export function createGridEditor({
   }
 
   async function select(row, col, { focus = true } = {}) {
-    if (!available()) return false;
+    if (!selectable()) return false;
     if (!Number.isInteger(row) || !Number.isInteger(col)) return false;
     const next = cells[cellIndices.get(`${row}:${col}`)];
     if (!next) return false;
     if (selected?.key === next.key) {
       if (focus) {
         outline.scrollIntoView?.({ block: "nearest", inline: "nearest" });
-        input.focus({ preventScroll: true });
+        focusTarget().focus({ preventScroll: true });
+        onSelection({ row, col, reference: next.reference });
       }
       return true;
     }
@@ -386,7 +414,7 @@ export function createGridEditor({
     update();
     if (focus) {
       outline.scrollIntoView?.({ block: "nearest", inline: "nearest" });
-      input.focus({ preventScroll: true });
+      focusTarget().focus({ preventScroll: true });
     }
     onSelection({ row, col, reference: next.reference });
     await readSelected();
@@ -394,7 +422,7 @@ export function createGridEditor({
   }
 
   async function readSelected() {
-    if (!selected || !available()) return null;
+    if (!selected || !selectable()) return null;
     const token = ++request;
     const target = {
       ...snapshot(),
@@ -661,10 +689,10 @@ export function createGridEditor({
 
   async function pointer(event) {
     if (event.button !== undefined && event.button !== 0) return;
-    if (!available()) return;
+    if (!selectable()) return;
     if (event.target === input) {
       // Once editing, native clicks position the caret and double-clicks select words.
-      if (!draft) {
+      if (available() && !draft) {
         event.preventDefault();
         await beginEdit();
       }
@@ -684,7 +712,7 @@ export function createGridEditor({
     // select changes the target synchronously; create its draft before awaiting a read.
     // An older click must never resume later and open an editor on a newer target.
     const selecting = select(cell.row, cell.col);
-    if (selected?.key === cell.key && !draft) await beginEdit();
+    if (available() && selected?.key === cell.key && !draft) await beginEdit();
     await selecting;
   }
 
@@ -743,8 +771,18 @@ export function createGridEditor({
   }
 
   async function keydown(event) {
-    if (!available() || !selected) return;
+    if (!selectable() || !selected) return;
     if (composing || event.isComposing || event.keyCode === 229) return;
+    if (!available()) {
+      if (event.ctrlKey || event.metaKey || event.altKey) return;
+      if (event.key.startsWith("Arrow")) {
+        event.preventDefault();
+        event.stopPropagation();
+        const next = adjacent(event.key.slice(5).toLowerCase());
+        if (next) await select(next.row, next.col);
+      }
+      return;
+    }
     if (draft && !draft.original && !draft.replace && event.key !== "Escape")
       return;
     const modified = event.ctrlKey || event.metaKey || event.altKey;
