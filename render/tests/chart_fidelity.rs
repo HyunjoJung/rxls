@@ -765,7 +765,7 @@ fn explicit_zero_emu_series_width_is_one_visible_hairline_across_backends() {
     let info = reader.next_frame(&mut pixels).unwrap();
     pixels.truncate(info.buffer_size());
     assert_eq!(info.color_type, png::ColorType::Rgba);
-    assert!(pixels.chunks_exact(4).any(|pixel| {
+    assert!(pixels.as_chunks::<4>().0.iter().any(|pixel| {
         pixel[0].saturating_sub(pixel[1]) > 30 && pixel[2].saturating_sub(pixel[1]) > 40
     }));
 }

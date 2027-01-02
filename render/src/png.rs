@@ -107,7 +107,7 @@ fn encode_pixmap_png(pixmap: Pixmap) -> Result<Vec<u8>, RenderError> {
     let width = pixmap.width();
     let height = pixmap.height();
     let mut rgba = pixmap.take();
-    for pixel in rgba.chunks_exact_mut(4) {
+    for pixel in rgba.as_chunks_mut::<4>().0 {
         let alpha = pixel[3];
         if alpha != 255 && alpha != 0 {
             if let Some(color) =
