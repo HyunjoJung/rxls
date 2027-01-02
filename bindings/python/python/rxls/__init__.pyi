@@ -2,9 +2,10 @@
 
 from __future__ import annotations
 
+import datetime
 import os
 from types import TracebackType
-from typing import Literal, Optional, Sequence, Tuple, TypedDict, Union
+from typing import Any, Iterator, Literal, Optional, Sequence, Tuple, TypedDict, Union, overload
 
 __version__: str
 DEFAULT_EXPORT_MAX_BYTES: int
@@ -12,9 +13,13 @@ DEFAULT_EXPORT_MAX_BYTES: int
 BytesLike = Union[bytes, bytearray, memoryview]
 PathLike = Union[str, os.PathLike[str]]
 ColorLike = Union[str, Tuple[int, int, int]]
+DateLike = Union[datetime.datetime, datetime.date]
 ScalarValue = Union[str, int, float, bool]
+CellWriteValue = Union[ScalarValue, DateLike]
 CellValue = Union[str, float, bool]
 CellKind = Literal["text", "number", "date", "boolean", "error"]
+DuplicateHeaderPolicy = Literal["suffix", "last", "error"]
+RangeLike = Union[Tuple[int, int, int, int], str]
 WorkbookFormat = Union[Literal["xls", "xlsx", "xlsm", "xlsb", "ods"], str]
 SheetType = Literal["worksheet", "chart", "dialog", "macro", "vba"]
 SheetVisibility = Literal["visible", "hidden", "very_hidden"]
@@ -99,6 +104,22 @@ class SheetMetadata(TypedDict):
     name: str
     sheet_type: SheetType
     visible: SheetVisibility
+
+class Comment(TypedDict):
+    """Legacy cell comment returned by ``Sheet.comments()``."""
+
+    row: int
+    col: int
+    text: str
+    author: Optional[str]
+
+class TableInfo(TypedDict):
+    """Worksheet table metadata returned by ``Sheet.tables()``."""
+
+    name: str
+    range: Tuple[int, int, int, int]
+    columns: list[str]
+    style: Optional[str]
 
 class WorkbookReportStats(TypedDict):
     """Workbook-level numeric counters inside ``WorkbookReport``."""
@@ -283,6 +304,18 @@ class Cell:
     @property
     def is_formula(self) -> bool: ...
     def as_datetime_tuple(self) -> Optional[Tuple[int, int, int, int, int, int]]: ...
+    def as_datetime(self) -> Optional[datetime.datetime]:
+        """Decode an Excel date serial into a naive ``datetime.datetime`` (honoring workbook ``date1904``).
+
+        Returns ``None`` for non-date/non-numeric cells or serials outside ``0001-01-01..=9999-12-31``.
+        """
+        ...
+    def as_date(self) -> Optional[datetime.date]:
+        """Decode an Excel date serial into a ``datetime.date`` (honoring workbook ``date1904``).
+
+        Returns ``None`` for non-date/non-numeric cells or serials outside ``0001-01-01..=9999-12-31``.
+        """
+        ...
     def __eq__(self, other: object) -> bool: ...
     def __repr__(self) -> str: ...
 
@@ -306,9 +339,101 @@ class Sheet:
     def cells(self) -> list[Cell]: ...
     def rows(self) -> list[list[Cell]]: ...
     def cell(self, row: int, col: int) -> Optional[Cell]: ...
+    @overload
+    def iter_rows(
+        self,
+        *,
+        min_row: Optional[int] = None,
+        max_row: Optional[int] = None,
+        min_col: Optional[int] = None,
+        max_col: Optional[int] = None,
+        values_only: Literal[False] = False,
+        dense: Literal[True] = True,
+    ) -> Iterator[list[Optional[Cell]]]: ...
+    @overload
+    def iter_rows(
+        self,
+        *,
+        min_row: Optional[int] = None,
+        max_row: Optional[int] = None,
+        min_col: Optional[int] = None,
+        max_col: Optional[int] = None,
+        values_only: Literal[False] = False,
+        dense: Literal[False],
+    ) -> Iterator[list[Cell]]: ...
+    @overload
+    def iter_rows(
+        self,
+        *,
+        min_row: Optional[int] = None,
+        max_row: Optional[int] = None,
+        min_col: Optional[int] = None,
+        max_col: Optional[int] = None,
+        values_only: Literal[True],
+        dense: Literal[True] = True,
+    ) -> Iterator[list[Optional[CellValue]]]: ...
+    @overload
+    def iter_rows(
+        self,
+        *,
+        min_row: Optional[int] = None,
+        max_row: Optional[int] = None,
+        min_col: Optional[int] = None,
+        max_col: Optional[int] = None,
+        values_only: Literal[True],
+        dense: Literal[False],
+    ) -> Iterator[list[CellValue]]: ...
+    def iter_rows(
+        self,
+        *,
+        min_row: Optional[int] = None,
+        max_row: Optional[int] = None,
+        min_col: Optional[int] = None,
+        max_col: Optional[int] = None,
+        values_only: bool = False,
+        dense: bool = True,
+    ) -> Iterator[list[Any]]: ...
+    @overload
+    def to_dicts(
+        self,
+        *,
+        header_row: int = 0,
+        values_only: Literal[True] = True,
+        duplicate_headers: DuplicateHeaderPolicy = "suffix",
+    ) -> list[dict[str, Optional[CellValue]]]: ...
+    @overload
+    def to_dicts(
+        self,
+        *,
+        header_row: int = 0,
+        values_only: Literal[False],
+        duplicate_headers: DuplicateHeaderPolicy = "suffix",
+    ) -> list[dict[str, Optional[Cell]]]: ...
+    def to_dicts(
+        self,
+        *,
+        header_row: int = 0,
+        values_only: bool = True,
+        duplicate_headers: DuplicateHeaderPolicy = "suffix",
+    ) -> list[dict[str, Any]]: ...
+    def comments(self) -> list[Comment]: ...
+    def tables(self) -> list[TableInfo]: ...
+    def column_widths(self) -> dict[int, float]: ...
+    def row_heights(self) -> dict[int, float]: ...
+    def hidden_rows(self) -> list[int]: ...
+    def hidden_columns(self) -> list[int]: ...
+    def autofilter_range(self) -> Optional[Tuple[int, int, int, int]]: ...
+    def tab_color(self) -> Optional[str]: ...
     def merged_ranges(self) -> list[Tuple[int, int, int, int]]: ...
     def hyperlinks(self) -> list[Tuple[int, int, str]]: ...
     def text(self) -> str: ...
+    def __len__(self) -> int: ...
+    def __iter__(self) -> Iterator[list[Cell]]: ...
+    @overload
+    def __getitem__(self, key: Tuple[int, int]) -> Optional[Cell]: ...
+    @overload
+    def __getitem__(self, key: str) -> Union[Optional[Cell], list[list[Optional[Cell]]]]: ...
+    def __getitem__(self, key: Union[str, Tuple[int, int]]) -> Any: ...
     def to_csv(
         self,
         *,
@@ -325,7 +450,7 @@ class Sheet:
         self,
         row: int,
         col: int,
-        value: ScalarValue,
+        value: CellWriteValue,
         *,
         format: Optional[Format] = None,
     ) -> None: ...
@@ -404,7 +529,15 @@ class Workbook:
     def properties(self) -> DocumentProperties: ...
     def defined_names(self) -> list[Tuple[str, str]]: ...
     def local_defined_names(self) -> list[Tuple[str, str, str]]: ...
+    def table_names(self) -> list[str]: ...
     def evaluate_cell(self, sheet_name: str, row: int, col: int) -> FormulaEvaluation: ...
+    def evaluate_cells(
+        self, targets: Sequence[Tuple[str, int, int]]
+    ) -> list[FormulaEvaluation]: ...
+    def __len__(self) -> int: ...
+    def __iter__(self) -> Iterator[Sheet]: ...
+    def __contains__(self, key: object) -> bool: ...
+    def __getitem__(self, key: Union[int, str]) -> Sheet: ...
     def to_csv(
         self,
         sheet: Optional[Union[int, str]] = None,
@@ -488,7 +621,7 @@ class Spreadsheet:
         snapshot; call ``save()`` and reopen to inspect edited values.
         """
         ...
-    def set_cell(self, sheet_name: str, row: int, col: int, value: ScalarValue) -> None: ...
+    def set_cell(self, sheet_name: str, row: int, col: int, value: CellWriteValue) -> None: ...
     def set_cell_date(self, sheet_name: str, row: int, col: int, serial: float) -> None: ...
     def set_cell_error(self, sheet_name: str, row: int, col: int, error: str) -> None: ...
     def set_cell_range(
@@ -496,7 +629,7 @@ class Spreadsheet:
         sheet_name: str,
         start_row: int,
         start_col: int,
-        values: Sequence[Sequence[Optional[ScalarValue]]],
+        values: Sequence[Sequence[Optional[CellWriteValue]]],
     ) -> None: ...
     def set_formula(
         self,
@@ -519,7 +652,7 @@ class Spreadsheet:
         end_row: int,
         end_col: int,
     ) -> None: ...
-    def append_row(self, sheet_name: str, values: Sequence[ScalarValue]) -> int: ...
+    def append_row(self, sheet_name: str, values: Sequence[CellWriteValue]) -> int: ...
     def merge_cells(
         self,
         sheet_name: str,
@@ -548,6 +681,27 @@ class Spreadsheet:
     def set_sheet_visibility(self, sheet_name: str, visible: SheetVisibility) -> None: ...
     def set_active_sheet(self, sheet_name: str) -> None: ...
     def set_defined_name(self, name: str, refers_to: str) -> None: ...
+    def set_comment(
+        self,
+        sheet_name: str,
+        row: int,
+        col: int,
+        text: str,
+        author: Optional[str] = None,
+    ) -> None: ...
+    def delete_comment(self, sheet_name: str, row: int, col: int) -> None: ...
+    def set_external_hyperlink(
+        self, sheet_name: str, row: int, col: int, target: str
+    ) -> None: ...
+    def set_internal_hyperlink(
+        self, sheet_name: str, row: int, col: int, location: str
+    ) -> None: ...
+    def delete_hyperlink(self, sheet_name: str, row: int, col: int) -> None: ...
+    def set_sheet_tab_color(self, sheet_name: str, color: ColorLike) -> None: ...
+    def set_print_area(self, sheet_name: str, area: Optional[RangeLike]) -> None: ...
+    def set_table_range(
+        self, sheet_name: str, table_name: str, cell_range: RangeLike
+    ) -> None: ...
     def set_document_properties(
         self,
         *,
@@ -617,6 +771,35 @@ def extract_text(
     *,
     options: Optional[OpenOptions] = None,
 ) -> str: ...
+def extract_text_path(
+    path: PathLike,
+    *,
+    options: Optional[OpenOptions] = None,
+) -> str: ...
+def excel_serial_to_datetime(
+    serial: float,
+    *,
+    date1904: bool = False,
+) -> Optional[datetime.datetime]:
+    """Decode an Excel serial number into a naive ``datetime.datetime``, or ``None`` if out of range.
+
+    Honors the 1900 date system (folding Excel's phantom ``1900-02-29`` onto ``1900-02-28`` and
+    mapping serial ``0`` to ``1899-12-31`` / negative serials from ``1899-12-30``) or the 1904
+    system when ``date1904=True``. Returns ``None`` when the decoded year falls outside
+    ``0001..=9999`` (including midnight rollover past ``9999-12-31``).
+    """
+    ...
+def datetime_to_excel_serial(
+    dt: DateLike,
+    *,
+    date1904: bool = False,
+) -> float:
+    """Convert a ``datetime.datetime`` or ``datetime.date`` into an Excel serial number.
+
+    Naive ``datetime`` values are converted using their wall-clock fields; timezone-aware
+    ``datetime`` values with a non-``None`` ``utcoffset()`` are normalized to UTC first.
+    """
+    ...
 def open_editable(
     data: BytesLike,
     *,

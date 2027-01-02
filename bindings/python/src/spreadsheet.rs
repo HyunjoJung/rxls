@@ -3,13 +3,103 @@
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
+use pyo3::exceptions::PyTypeError;
 use pyo3::prelude::*;
-use pyo3::types::{PyBytes, PySequence};
+use pyo3::types::{PyBool, PyByteArray, PyBytes, PyInt, PyMemoryView, PySequence};
 
 use crate::error::{
-    extract_path, paths_refer_to_same_file, py_scalar_to_cell, read_only_reason_code, ErrorDetails,
+    extract_path, paths_refer_to_same_file, py_scalar_to_cell, py_value_to_cell,
+    read_only_reason_code, ErrorDetails,
 };
+use crate::export::parse_a1_range;
+use crate::format::parse_py_color;
 use crate::workbook::PyWorkbook;
+
+const MAX_XLSX_ROW: u32 = 1_048_575;
+const MAX_XLSX_COL: u16 = 16_383;
+
+fn parse_range_arg(obj: &Bound<'_, PyAny>) -> PyResult<(u32, u16, u32, u16)> {
+    let py = obj.py();
+    if let Ok(raw) = obj.extract::<String>() {
+        return parse_a1_range(&raw).ok_or_else(|| {
+            ErrorDetails::invalid_argument(format!("invalid A1 range {raw:?}"), "edit")
+                .into_py_err(py)
+        });
+    }
+    if obj.is_instance_of::<PyBytes>()
+        || obj.is_instance_of::<PyByteArray>()
+        || obj.is_instance_of::<PyMemoryView>()
+    {
+        return Err(ErrorDetails::invalid_argument(
+            "range must be an A1 range string or a (first_row, first_col, last_row, last_col) 4-tuple, not bytes",
+            "edit",
+        )
+        .into_py_err(py));
+    }
+    if let Ok(seq) = obj.cast::<PySequence>() {
+        if seq.len()? == 4 {
+            let extract_row = |idx: usize, label: &str| -> PyResult<u32> {
+                let item = seq.get_item(idx)?;
+                if item.is_instance_of::<PyBool>() || !item.is_instance_of::<PyInt>() {
+                    return Err(PyTypeError::new_err(format!("{label} must be an int")));
+                }
+                let v: i64 = item.extract().map_err(|_| {
+                    ErrorDetails::invalid_argument(
+                        format!("{label} must be between 0 and {MAX_XLSX_ROW}"),
+                        "edit",
+                    )
+                    .into_py_err(py)
+                })?;
+                if v < 0 || v > i64::from(MAX_XLSX_ROW) {
+                    return Err(ErrorDetails::invalid_argument(
+                        format!("{label} must be between 0 and {MAX_XLSX_ROW}"),
+                        "edit",
+                    )
+                    .into_py_err(py));
+                }
+                Ok(v as u32)
+            };
+            let extract_col = |idx: usize, label: &str| -> PyResult<u16> {
+                let item = seq.get_item(idx)?;
+                if item.is_instance_of::<PyBool>() || !item.is_instance_of::<PyInt>() {
+                    return Err(PyTypeError::new_err(format!("{label} must be an int")));
+                }
+                let v: i64 = item.extract().map_err(|_| {
+                    ErrorDetails::invalid_argument(
+                        format!("{label} must be between 0 and {MAX_XLSX_COL}"),
+                        "edit",
+                    )
+                    .into_py_err(py)
+                })?;
+                if v < 0 || v > i64::from(MAX_XLSX_COL) {
+                    return Err(ErrorDetails::invalid_argument(
+                        format!("{label} must be between 0 and {MAX_XLSX_COL}"),
+                        "edit",
+                    )
+                    .into_py_err(py));
+                }
+                Ok(v as u16)
+            };
+            let r0 = extract_row(0, "first_row")?;
+            let c0 = extract_col(1, "first_col")?;
+            let r1 = extract_row(2, "last_row")?;
+            let c1 = extract_col(3, "last_col")?;
+            if r0 > r1 || c0 > c1 {
+                return Err(ErrorDetails::invalid_argument(
+                    "range start must not exceed range end",
+                    "edit",
+                )
+                .into_py_err(py));
+            }
+            return Ok((r0, c0, r1, c1));
+        }
+    }
+    Err(ErrorDetails::invalid_argument(
+        "range must be an A1 range string or a (first_row, first_col, last_row, last_col) 4-tuple",
+        "edit",
+    )
+    .into_py_err(py))
+}
 
 struct TransactionSnapshot {
     spreadsheet: rxls::Spreadsheet,
@@ -175,7 +265,7 @@ impl PySpreadsheet {
         Ok(PyWorkbook::from_parts(wb, fmt, None))
     }
 
-    /// Set a single cell's scalar value (`str`, `int`, `float`, or `bool`).
+    /// Set a single cell's value (`str`, `int`, `float`, `bool`, `datetime.datetime`, or `datetime.date`).
     fn set_cell(
         &self,
         py: Python<'_>,
@@ -193,7 +283,14 @@ impl PySpreadsheet {
             .with_coord(row, col)
             .into_py_err(py));
         }
-        let cell = py_scalar_to_cell(value)?;
+        let date1904 = {
+            let guard = self
+                .inner
+                .lock()
+                .map_err(|_| ErrorDetails::internal_lock().into_py_err(py))?;
+            guard.spreadsheet.workbook().date1904
+        };
+        let cell = py_value_to_cell(value, date1904)?;
         self.run_edit(py, move |sp| {
             sp.set_cell_value(&sheet_name, row, col, cell).map_err(|e| {
                 ErrorDetails::from_rxls_error(&e)
@@ -260,6 +357,13 @@ impl PySpreadsheet {
         start_col: u16,
         values: &Bound<'_, PyAny>,
     ) -> PyResult<()> {
+        let date1904 = {
+            let guard = self
+                .inner
+                .lock()
+                .map_err(|_| ErrorDetails::internal_lock().into_py_err(py))?;
+            guard.spreadsheet.workbook().date1904
+        };
         let rows_seq = values.cast::<PySequence>()?;
         let row_count = rows_seq.len()?;
         let mut grid: Vec<Vec<Option<rxls::Cell>>> = Vec::with_capacity(row_count);
@@ -273,7 +377,7 @@ impl PySpreadsheet {
                 if item.is_none() {
                     row_vec.push(None);
                 } else {
-                    row_vec.push(Some(py_scalar_to_cell(&item)?));
+                    row_vec.push(Some(py_value_to_cell(&item, date1904)?));
                 }
             }
             grid.push(row_vec);
@@ -376,12 +480,19 @@ impl PySpreadsheet {
         sheet_name: String,
         values: &Bound<'_, PyAny>,
     ) -> PyResult<u32> {
+        let date1904 = {
+            let guard = self
+                .inner
+                .lock()
+                .map_err(|_| ErrorDetails::internal_lock().into_py_err(py))?;
+            guard.spreadsheet.workbook().date1904
+        };
         let seq = values.cast::<PySequence>()?;
         let len = seq.len()?;
         let mut cells = Vec::with_capacity(len);
         for i in 0..len {
             let item = seq.get_item(i)?;
-            cells.push(py_scalar_to_cell(&item)?);
+            cells.push(py_value_to_cell(&item, date1904)?);
         }
         self.run_edit(py, move |sp| {
             sp.append_row(&sheet_name, cells)
@@ -579,6 +690,151 @@ impl PySpreadsheet {
         self.run_edit(py, move |sp| {
             sp.set_defined_name(&name, &refers_to)
                 .map_err(|e| ErrorDetails::from_rxls_error(&e))
+        })
+    }
+
+    /// Create or replace a legacy cell comment (Excel note) atomically.
+    #[pyo3(signature = (sheet_name, row, col, text, author = None))]
+    fn set_comment(
+        &self,
+        py: Python<'_>,
+        sheet_name: String,
+        row: u32,
+        col: u16,
+        text: String,
+        author: Option<String>,
+    ) -> PyResult<()> {
+        self.run_edit(py, move |sp| {
+            sp.set_comment(&sheet_name, row, col, &text, author.as_deref())
+                .map_err(|e| {
+                    ErrorDetails::from_rxls_error(&e)
+                        .with_sheet(sheet_name)
+                        .with_coord(row, col)
+                })
+        })
+    }
+
+    /// Delete a legacy cell comment (Excel note) atomically.
+    fn delete_comment(
+        &self,
+        py: Python<'_>,
+        sheet_name: String,
+        row: u32,
+        col: u16,
+    ) -> PyResult<()> {
+        self.run_edit(py, move |sp| {
+            sp.delete_comment(&sheet_name, row, col).map_err(|e| {
+                ErrorDetails::from_rxls_error(&e)
+                    .with_sheet(sheet_name)
+                    .with_coord(row, col)
+            })
+        })
+    }
+
+    /// Create or replace an external hyperlink on a cell atomically.
+    fn set_external_hyperlink(
+        &self,
+        py: Python<'_>,
+        sheet_name: String,
+        row: u32,
+        col: u16,
+        target: String,
+    ) -> PyResult<()> {
+        self.run_edit(py, move |sp| {
+            sp.set_external_hyperlink(&sheet_name, row, col, &target)
+                .map_err(|e| {
+                    ErrorDetails::from_rxls_error(&e)
+                        .with_sheet(sheet_name)
+                        .with_coord(row, col)
+                })
+        })
+    }
+
+    /// Create or replace an internal workbook hyperlink on a cell atomically.
+    fn set_internal_hyperlink(
+        &self,
+        py: Python<'_>,
+        sheet_name: String,
+        row: u32,
+        col: u16,
+        location: String,
+    ) -> PyResult<()> {
+        self.run_edit(py, move |sp| {
+            sp.set_internal_hyperlink(&sheet_name, row, col, &location)
+                .map_err(|e| {
+                    ErrorDetails::from_rxls_error(&e)
+                        .with_sheet(sheet_name)
+                        .with_coord(row, col)
+                })
+        })
+    }
+
+    /// Delete an external or internal hyperlink from a cell atomically.
+    fn delete_hyperlink(
+        &self,
+        py: Python<'_>,
+        sheet_name: String,
+        row: u32,
+        col: u16,
+    ) -> PyResult<()> {
+        self.run_edit(py, move |sp| {
+            sp.delete_hyperlink(&sheet_name, row, col).map_err(|e| {
+                ErrorDetails::from_rxls_error(&e)
+                    .with_sheet(sheet_name)
+                    .with_coord(row, col)
+            })
+        })
+    }
+
+    /// Set the worksheet tab color atomically.
+    fn set_sheet_tab_color(
+        &self,
+        py: Python<'_>,
+        sheet_name: String,
+        color: &Bound<'_, PyAny>,
+    ) -> PyResult<()> {
+        let parsed = parse_py_color(color)?;
+        self.run_edit(py, move |sp| {
+            sp.set_sheet_tab_color(&sheet_name, parsed)
+                .map_err(|e| ErrorDetails::from_rxls_error(&e).with_sheet(sheet_name))
+        })
+    }
+
+    /// Set or clear a worksheet print area atomically.
+    ///
+    /// Pass `(first_row, first_col, last_row, last_col)`, an A1 range string
+    /// like `"A1:D20"`, or `None` to clear the print area.
+    fn set_print_area(
+        &self,
+        py: Python<'_>,
+        sheet_name: String,
+        area: Option<&Bound<'_, PyAny>>,
+    ) -> PyResult<()> {
+        let parsed_area = match area {
+            Some(obj) if !obj.is_none() => Some(parse_range_arg(obj)?),
+            _ => None,
+        };
+        self.run_edit(py, move |sp| {
+            sp.set_print_area(&sheet_name, parsed_area)
+                .map_err(|e| ErrorDetails::from_rxls_error(&e).with_sheet(sheet_name))
+        })
+    }
+
+    /// Resize or move an existing worksheet table atomically.
+    ///
+    /// `cell_range` may be a `(first_row, first_col, last_row, last_col)` tuple
+    /// or an A1 range string such as `"A1:C10"`.
+    fn set_table_range(
+        &self,
+        py: Python<'_>,
+        sheet_name: String,
+        table_name: String,
+        cell_range: &Bound<'_, PyAny>,
+    ) -> PyResult<()> {
+        let parsed_range = parse_range_arg(cell_range)?;
+        self.run_edit(py, move |sp| {
+            sp.set_table_range(&sheet_name, &table_name, parsed_range)
+                .map_err(|e| ErrorDetails::from_rxls_error(&e).with_sheet(sheet_name))
         })
     }
 

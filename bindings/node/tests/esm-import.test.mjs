@@ -17,9 +17,16 @@ test("ESM named and default imports expose the full rxls API", async () => {
   assert.equal(typeof mod.VERSION, "string");
   assert.equal(typeof mod.open, "function");
   assert.equal(typeof mod.openPath, "function");
+  assert.equal(typeof mod.extractTextPath, "function");
+  assert.equal(typeof mod.extractTextPathSync, "function");
+  assert.equal(typeof mod.excelSerialToDatetime, "function");
+  assert.equal(typeof mod.dateToExcelSerial, "function");
   assert.equal(typeof mod.createWorkbook, "function");
   assert.equal(typeof mod.RxlsError, "function");
   assert.equal(mod.default.open, mod.open);
+  assert.equal(mod.default.extractTextPath, mod.extractTextPath);
+  assert.equal(mod.default.excelSerialToDatetime, mod.excelSerialToDatetime);
+  assert.equal(mod.default.dateToExcelSerial, mod.dateToExcelSerial);
   assert.equal(mod.default.RxlsError, mod.RxlsError);
 
   const wb = mod.createWorkbook();

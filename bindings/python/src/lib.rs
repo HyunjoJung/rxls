@@ -29,17 +29,20 @@ mod workbook;
 
 use std::io::Cursor;
 
+use pyo3::exceptions::PyTypeError;
 use pyo3::prelude::*;
+use pyo3::types::{PyBool, PyInt};
 
 use crate::error::{
-    check_zip_declared_inflated_bytes, detect_format, extract_bytes_like, extract_path,
-    normalized_path, open_regular_file, read_bounded_file, ErrorDetails,
+    check_zip_declared_inflated_bytes, detect_format, excel_serial_to_py_datetime,
+    extract_bytes_like, extract_package_inventory, extract_path, normalized_path,
+    open_regular_file, py_datetime_to_excel_serial, read_bounded_file, ErrorDetails,
 };
 use crate::format::PyFormat;
 use crate::options::PyOpenOptions;
 use crate::reader::{PyWorkbookReader, ReaderSource};
 use crate::spreadsheet::{PySpreadsheet, PySpreadsheetTransaction};
-use crate::workbook::{PyCell, PySheet, PyWorkbook};
+use crate::workbook::{PyCell, PyIterRows, PySheet, PySheetIter, PyWorkbook, PyWorkbookIter};
 
 fn has_indexable_text(text: &str) -> bool {
     text.chars()
@@ -56,7 +59,7 @@ fn open(
 ) -> PyResult<PyWorkbook> {
     let bytes = extract_bytes_like(data)?;
     let opts = options.map(|o| o.as_rust().clone());
-    let (wb, fmt, retained) = py
+    let (wb, fmt, inv) = py
         .detach(move || {
             let workbook = match &opts {
                 Some(o) => rxls::Workbook::open_with_options(&bytes, o),
@@ -64,10 +67,12 @@ fn open(
             }
             .map_err(|e| ErrorDetails::from_rxls_error(&e))?;
             let fmt = detect_format(&bytes, None).to_string();
-            Ok((workbook, fmt, bytes))
+            let inv = extract_package_inventory(&bytes);
+            drop(bytes);
+            Ok((workbook, fmt, inv))
         })
         .map_err(|e: ErrorDetails| e.into_py_err(py))?;
-    Ok(PyWorkbook::from_parts(wb, fmt, Some(retained)))
+    Ok(PyWorkbook::from_parts(wb, fmt, inv))
 }
 
 struct EditableOptions {
@@ -160,7 +165,7 @@ fn open_path(
         || rxls::OpenOptions::default().inflated_bytes_limit(),
         rxls::OpenOptions::inflated_bytes_limit,
     );
-    let (wb, fmt, retained) = py
+    let (wb, fmt, inv) = py
         .detach(move || {
             let bytes = read_bounded_file(&file_path, max_bytes)?;
             let workbook = match &opts {
@@ -169,10 +174,31 @@ fn open_path(
             }
             .map_err(|e| ErrorDetails::from_rxls_error(&e))?;
             let fmt = detect_format(&bytes, Some(&file_path)).to_string();
-            Ok((workbook, fmt, bytes))
+            let inv = extract_package_inventory(&bytes);
+            drop(bytes);
+            Ok((workbook, fmt, inv))
         })
         .map_err(|e: ErrorDetails| e.into_py_err(py))?;
-    Ok(PyWorkbook::from_parts(wb, fmt, Some(retained)))
+    Ok(PyWorkbook::from_parts(wb, fmt, inv))
+}
+
+fn extract_text_from_bytes(
+    bytes: &[u8],
+    opts: Option<&rxls::OpenOptions>,
+) -> Result<String, ErrorDetails> {
+    match opts {
+        None => rxls::extract_text(bytes).map_err(|e| ErrorDetails::from_rxls_error(&e)),
+        Some(o) => {
+            let wb = rxls::Workbook::open_with_options(bytes, o)
+                .map_err(|e| ErrorDetails::from_rxls_error(&e))?;
+            let text = wb.text();
+            if has_indexable_text(&text) {
+                Ok(text)
+            } else {
+                Err(ErrorDetails::from_rxls_error(&rxls::Error::NoText))
+            }
+        }
+    }
 }
 
 /// Extract normalized plain text from spreadsheet bytes.
@@ -185,20 +211,60 @@ fn extract_text(
 ) -> PyResult<String> {
     let bytes = extract_bytes_like(data)?;
     let opts = options.map(|o| o.as_rust().clone());
-    py.detach(move || match opts {
-        None => rxls::extract_text(&bytes).map_err(|e| ErrorDetails::from_rxls_error(&e)),
-        Some(o) => {
-            let wb = rxls::Workbook::open_with_options(&bytes, &o)
-                .map_err(|e| ErrorDetails::from_rxls_error(&e))?;
-            let text = wb.text();
-            if has_indexable_text(&text) {
-                Ok(text)
-            } else {
-                Err(ErrorDetails::from_rxls_error(&rxls::Error::NoText))
-            }
-        }
+    py.detach(move || extract_text_from_bytes(&bytes, opts.as_ref()))
+        .map_err(|e| e.into_py_err(py))
+}
+
+/// Extract normalized plain text from a spreadsheet file path (`str` or `os.PathLike`).
+#[pyfunction]
+#[pyo3(signature = (path, *, options = None))]
+fn extract_text_path(
+    py: Python<'_>,
+    path: &Bound<'_, PyAny>,
+    options: Option<&PyOpenOptions>,
+) -> PyResult<String> {
+    let file_path = extract_path(path)?;
+    let opts = options.map(|o| o.as_rust().clone());
+    let max_bytes = opts.as_ref().map_or_else(
+        || rxls::OpenOptions::default().inflated_bytes_limit(),
+        rxls::OpenOptions::inflated_bytes_limit,
+    );
+    py.detach(move || {
+        let bytes = read_bounded_file(&file_path, max_bytes)?;
+        extract_text_from_bytes(&bytes, opts.as_ref())
     })
     .map_err(|e| e.into_py_err(py))
+}
+
+/// Convert an Excel serial number into a Python `datetime.datetime`, or `None` if out of range.
+#[pyfunction]
+#[pyo3(signature = (serial, *, date1904 = false))]
+fn excel_serial_to_datetime(
+    py: Python<'_>,
+    serial: &Bound<'_, PyAny>,
+    date1904: bool,
+) -> PyResult<Option<Py<PyAny>>> {
+    if serial.is_instance_of::<PyBool>() {
+        return Err(PyTypeError::new_err(
+            "serial must be a float or int, not bool",
+        ));
+    }
+    let val: f64 = if serial.is_instance_of::<PyInt>() {
+        match serial.extract::<f64>() {
+            Ok(v) => v,
+            Err(_) => return Ok(None),
+        }
+    } else {
+        serial.extract()?
+    };
+    excel_serial_to_py_datetime(py, val, date1904)
+}
+
+/// Convert a Python `datetime.datetime` or `datetime.date` into an Excel serial number.
+#[pyfunction]
+#[pyo3(signature = (dt, *, date1904 = false))]
+fn datetime_to_excel_serial(dt: &Bound<'_, PyAny>, date1904: bool) -> PyResult<f64> {
+    py_datetime_to_excel_serial(dt, date1904)
 }
 
 /// Open a spreadsheet for package-preserving `.xlsx`/`.xlsm` editing from bytes.
@@ -356,6 +422,9 @@ fn _rxls(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(open, m)?)?;
     m.add_function(wrap_pyfunction!(open_path, m)?)?;
     m.add_function(wrap_pyfunction!(extract_text, m)?)?;
+    m.add_function(wrap_pyfunction!(extract_text_path, m)?)?;
+    m.add_function(wrap_pyfunction!(excel_serial_to_datetime, m)?)?;
+    m.add_function(wrap_pyfunction!(datetime_to_excel_serial, m)?)?;
     m.add_function(wrap_pyfunction!(open_editable, m)?)?;
     m.add_function(wrap_pyfunction!(open_editable_path, m)?)?;
     m.add_function(wrap_pyfunction!(create_workbook, m)?)?;
@@ -365,7 +434,10 @@ fn _rxls(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<PyOpenOptions>()?;
     m.add_class::<PyFormat>()?;
     m.add_class::<PyWorkbook>()?;
+    m.add_class::<PyWorkbookIter>()?;
     m.add_class::<PySheet>()?;
+    m.add_class::<PySheetIter>()?;
+    m.add_class::<PyIterRows>()?;
     m.add_class::<PyCell>()?;
     m.add_class::<PySpreadsheet>()?;
     m.add_class::<PySpreadsheetTransaction>()?;

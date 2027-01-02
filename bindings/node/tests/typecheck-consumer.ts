@@ -11,6 +11,10 @@ import rxls, {
   openPathSync,
   extractText,
   extractTextSync,
+  extractTextPath,
+  extractTextPathSync,
+  excelSerialToDatetime,
+  dateToExcelSerial,
   openEditable,
   openEditableSync,
   openEditablePath,
@@ -30,6 +34,8 @@ import rxls, {
   type WorkbookReport,
   type DocumentProperties,
   type FormatOptions,
+  type Comment,
+  type TableInfo,
 } from "@rxls/node";
 
 async function checkStrictTypes(samplePath: string, sampleBytes: Uint8Array): Promise<void> {
@@ -55,11 +61,19 @@ async function checkStrictTypes(samplePath: string, sampleBytes: Uint8Array): Pr
   const wbPathSync: Workbook = openPathSync(samplePath);
   const text: string = await extractText(sampleBytes);
   const textSync: string = extractTextSync(sampleBytes);
+  const textPath: string = await extractTextPath(samplePath);
+  const textPathSync: string = extractTextPathSync(samplePath);
+  const dtHelper: Date | null = excelSerialToDatetime(45366, false);
+  const serialHelper: number = dateToExcelSerial(new Date(), false);
   void wbSync;
   void wbPath;
   void wbPathSync;
   void text;
   void textSync;
+  void textPath;
+  void textPathSync;
+  void dtHelper;
+  void serialHelper;
 
   const fmtOpts: FormatOptions = {
     bold: true,
@@ -116,15 +130,56 @@ async function checkStrictTypes(samplePath: string, sampleBytes: Uint8Array): Pr
   void rawXlsx;
 
   const cell: Cell | null = wb.sheet(0).cell(0, 0);
+  const cellA1: Cell | null = wb.sheet(0).cell("A1");
+  const rangeCells: Array<Array<Cell | null>> = wb.sheet(0).range("A1:B2");
+  const denseVals: Array<Array<string | number | boolean | null>> = wb
+    .sheet(0)
+    .rows({ dense: true, valuesOnly: true });
+  const objs: Array<Record<string, string | number | boolean | null>> = wb
+    .sheet(0)
+    .toObjects({ headerRow: 0, raw: true, defval: null, duplicateHeaders: "suffix" });
+  const jsonObjs = wb.sheet(0).toJson();
+  const comments: Comment[] = wb.sheet(0).comments();
+  const tables: TableInfo[] = wb.sheet(0).tables();
+  const tableNames: string[] = wb.tableNames();
+  const evalBatch = wb.evaluateCells([[wb.sheet(0).name, 0, 0]]);
+  const colWidths: Record<number, number> = wb.sheet(0).columnWidths();
+  const rowHeights: Record<number, number> = wb.sheet(0).rowHeights();
+  const hiddenRows: number[] = wb.sheet(0).hiddenRows();
+  const hiddenCols: number[] = wb.sheet(0).hiddenColumns();
+  const afRange: [number, number, number, number] | null = wb.sheet(0).autofilterRange();
+  const tabCol: string | null = wb.sheet(0).tabColor();
+  for (const s of wb) {
+    for (const row of s) {
+      void row;
+    }
+  }
+  void cellA1;
+  void rangeCells;
+  void denseVals;
+  void objs;
+  void jsonObjs;
+  void comments;
+  void tables;
+  void tableNames;
+  void evalBatch;
+  void colWidths;
+  void rowHeights;
+  void hiddenRows;
+  void hiddenCols;
+  void afRange;
+  void tabCol;
   if (cell !== null) {
     const k = cell.kind;
     const v = cell.value;
     const cv = cell.cachedValue;
     const dt = cell.asDatetimeTuple();
+    const asDate: Date | null = cell.asDate();
     void k;
     void v;
     void cv;
     void dt;
+    void asDate;
   }
 
   const sp: Spreadsheet = await openEditable(xlsxBuf);
@@ -138,6 +193,16 @@ async function checkStrictTypes(samplePath: string, sampleBytes: Uint8Array): Pr
   if (sp.canEdit) {
     const committed: number = await sp.transaction(async (tx) => {
       tx.setCell("Data", 0, 0, "Updated");
+      tx.setCell("Data", 0, 1, new Date());
+      tx.setComment("Data", 0, 0, "Note", "Author");
+      tx.deleteComment("Data", 0, 0);
+      tx.setExternalHyperlink("Data", 0, 0, "https://example.com");
+      tx.setInternalHyperlink("Data", 0, 1, "Data!A1");
+      tx.deleteHyperlink("Data", 0, 0);
+      tx.setSheetTabColor("Data", "#1F4E78");
+      tx.setPrintArea("Data", "A1:B2");
+      tx.setPrintArea("Data", null);
+      tx.setTableRange("Data", "Table1", [0, 0, 2, 1]);
       tx.setFormula("Data", 1, 1, "B1*3", 301.5);
       tx.setFormulaCachedValues([["Data", 1, 1, 301.5]]);
       tx.clearCell("Data", 2, 0);

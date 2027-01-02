@@ -76,9 +76,15 @@ def test_stub_parses_and_covers_all_runtime_exports_and_members() -> None:
         "HAlign",
         "VAlign",
         "BorderStyle",
+        "DateLike",
+        "CellWriteValue",
+        "DuplicateHeaderPolicy",
+        "RangeLike",
         "DocumentProperties",
         "FormulaEvaluation",
         "SheetMetadata",
+        "Comment",
+        "TableInfo",
         "WorkbookReport",
     ):
         assert expected in top_level_names, f"{expected!r} missing from __init__.pyi"
@@ -161,3 +167,18 @@ def test_stub_typed_dicts_match_runtime_dictionaries(fixtures_dir: Path) -> None
         meta = reader.sheet_metadata()
         assert len(meta) > 0
         assert set(meta[0].keys()) == _typed_dict_keys(tree, "SheetMetadata")
+
+    # Verify Comment and TableInfo TypedDicts match runtime dicts
+    c_wb = rxls.create_workbook()
+    c_wb.add_sheet("S").write(0, 0, "Header")
+    sp = rxls.open_editable(c_wb.to_xlsx_checked())
+    sp.set_comment("S", 0, 0, "Note", "Author")
+    commented = rxls.open(sp.save())
+    comments = commented["S"].comments()
+    assert len(comments) == 1
+    assert set(comments[0].keys()) == _typed_dict_keys(tree, "Comment")
+
+    struct_wb = rxls.open_path(fixtures_dir / "xlsx" / "reader-structural.xlsx")
+    for s in struct_wb:
+        for tbl in s.tables():
+            assert set(tbl.keys()) == _typed_dict_keys(tree, "TableInfo")
