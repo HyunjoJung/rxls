@@ -7,6 +7,12 @@ license = "MIT"
 description = "Deterministic, bounded worksheet rendering for rxls"
 publish = false
 
+[features]
+default = ["pdf", "png", "parity-metadata"]
+pdf = ["dep:flate2", "dep:subsetter"]
+png = ["dep:tiny-skia"]
+parity-metadata = []
+
 [lib]
 name = "rxls_render"
 path = "src/lib.rs"
@@ -14,9 +20,10 @@ path = "src/lib.rs"
 [[bin]]
 name = "rxls-render"
 path = "src/main.rs"
+required-features = ["pdf", "png"]
 
 [dependencies]
-flate2 = "1.1.9"
+flate2 = { version = "1.1.9", optional = true }
 # Disable jpeg-decoder's default `rayon` feature: embedded spreadsheet images
 # stay deterministic and single-threaded, and WASM drops rayon/crossbeam bloat.
 jpeg-decoder = { version = "0.3.2", default-features = false }
@@ -24,14 +31,14 @@ png = "0.18.1"
 rxls = { version = "0.3.1", path = "..", default-features = false, features = ["xlsb", "ods"] }
 rustybuzz = "0.20.1"
 serde_json = "1.0.157"
-sha2 = "0.11.1"
+sha2 = { version = "0.11.1", default-features = false }
 ttf-parser = "0.25.1"
-tiny-skia = "0.12"
+tiny-skia = { version = "0.12", default-features = false, features = ["std"], optional = true }
 unicode-bidi = "0.3.18"
 unicode-linebreak = "0.1.5"
 unicode-script = "0.5.8"
 unicode-segmentation = "1.12.0"
-subsetter = { version = "0.2.6", default-features = false }
+subsetter = { version = "0.2.6", default-features = false, optional = true }
 
 [dev-dependencies]
 cfb = "0.17"

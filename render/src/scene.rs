@@ -1,5 +1,6 @@
 //! Backend-neutral fixed-point scene primitives.
 
+#[cfg(any(feature = "pdf", feature = "parity-metadata", test))]
 use std::collections::BTreeSet;
 use std::fmt;
 use std::ops::Range;
@@ -330,6 +331,7 @@ pub struct GlyphSemanticGroup {
 }
 
 /// Visibility behavior attached to one semantic source span.
+#[cfg(any(feature = "pdf", feature = "parity-metadata", test))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(crate) enum GlyphSemanticRetentionPolicy {
     /// Retain only source clusters whose nominal layout geometry is visible.
@@ -339,6 +341,7 @@ pub(crate) enum GlyphSemanticRetentionPolicy {
 }
 
 /// One source span whose semantics use an explicit clipping policy.
+#[cfg(any(feature = "pdf", feature = "parity-metadata", test))]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct GlyphSemanticRetention {
     pub(crate) source: Range<usize>,
@@ -346,6 +349,7 @@ pub(crate) struct GlyphSemanticRetention {
 }
 
 /// One source word or whitespace span inside an authoritative visual line.
+#[cfg(any(feature = "pdf", feature = "parity-metadata", test))]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct GlyphSemanticWord {
     pub(crate) source: Range<usize>,
@@ -359,6 +363,7 @@ pub(crate) struct GlyphSemanticWord {
 }
 
 /// One prepared visual line retained independently of paint-node adjacency.
+#[cfg(any(feature = "pdf", feature = "parity-metadata", test))]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct GlyphSemanticLine {
     pub(crate) source: Range<usize>,
@@ -371,6 +376,7 @@ pub(crate) struct GlyphSemanticLine {
 }
 
 /// Bounded text semantics materialized from one layout-produced glyph run.
+#[cfg(any(feature = "pdf", feature = "parity-metadata", test))]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct GlyphSemanticLayout {
     pub(crate) lines: Vec<GlyphSemanticLine>,
@@ -580,6 +586,7 @@ impl GlyphRunNode {
     /// These bounds come from the shaped cursor and font metrics, never from
     /// glyph ink. Print projection already transforms `cluster_metrics`, so
     /// callers get page-local geometry without a second coordinate path.
+    #[cfg(any(feature = "pdf", feature = "parity-metadata", test))]
     pub(crate) fn nominal_cluster_bounds(&self, index: usize) -> Option<Rect> {
         let metrics = *self.cluster_metrics.get(index)?;
         let advance_end = metrics.origin_x.checked_add(metrics.advance_x)?;
@@ -595,6 +602,7 @@ impl GlyphRunNode {
         })
     }
 
+    #[cfg(any(feature = "pdf", feature = "parity-metadata", test))]
     fn semantic_bounds(&self, indices: &[usize]) -> Option<Rect> {
         let mut bounds = None::<Rect>;
         for &index in indices {
@@ -622,6 +630,7 @@ impl GlyphRunNode {
         bounds
     }
 
+    #[cfg(any(feature = "pdf", feature = "parity-metadata", test))]
     fn semantic_baselines(&self, indices: &[usize]) -> Vec<Fixed> {
         let mut baselines = Vec::new();
         let mut seen = BTreeSet::new();
@@ -640,6 +649,7 @@ impl GlyphRunNode {
     /// Materialize the authoritative, bounded line and word semantics stored
     /// by layout. Legacy caller-authored nodes return `None` and keep backend
     /// compatibility fallbacks.
+    #[cfg(any(feature = "pdf", feature = "parity-metadata", test))]
     pub(crate) fn semantic_text_layout(&self) -> Option<GlyphSemanticLayout> {
         let line_records = self.semantic_line_records()?;
         let retention_groups = self
@@ -836,12 +846,14 @@ impl GlyphRunNode {
     }
 
     /// Expand physical cluster visibility to complete retained semantic groups.
+    #[cfg(any(feature = "pdf", feature = "parity-metadata", test))]
     pub(crate) fn expand_semantic_visibility(&self, visible: &mut [bool]) {
         let triggers = visible.to_vec();
         self.expand_semantic_visibility_from(visible, &triggers);
     }
 
     /// Expand retained groups selected by an independent visibility trigger.
+    #[cfg(any(feature = "pdf", feature = "parity-metadata", test))]
     pub(crate) fn expand_semantic_visibility_from(&self, visible: &mut [bool], triggers: &[bool]) {
         // Legacy caller-authored runs may intentionally omit clusters while
         // still carrying a complete semantic partition. There is no physical
@@ -880,6 +892,7 @@ impl GlyphRunNode {
     }
 }
 
+#[cfg(any(feature = "pdf", feature = "parity-metadata", test))]
 fn semantic_source_spans(text: &str, source: Range<usize>) -> Option<Vec<(Range<usize>, bool)>> {
     let selected = text.get(source.clone())?;
     let mut spans = Vec::new();
@@ -1061,6 +1074,7 @@ pub(crate) struct BackendGeometryTrace {
 }
 
 impl BackendGeometryTrace {
+    #[cfg(any(feature = "pdf", test))]
     pub(crate) fn new(scene: &Scene) -> Self {
         Self {
             canvas: BackendCanvasTrace {

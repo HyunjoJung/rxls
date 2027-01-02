@@ -7703,7 +7703,57 @@ mod tests {
             "{}",
             String::from_utf8_lossy(&output.stderr)
         );
-        Some(tiny_skia::Pixmap::decode_png(&raster.unwrap()).unwrap())
+        Some(decode_png_pixmap(&raster.unwrap()))
+    }
+
+    fn decode_png_pixmap(bytes: &[u8]) -> tiny_skia::Pixmap {
+        let mut decoder = png::Decoder::new(std::io::Cursor::new(bytes));
+        decoder.set_transformations(png::Transformations::EXPAND | png::Transformations::STRIP_16);
+        let mut reader = decoder.read_info().unwrap();
+        let mut buffer = vec![0_u8; reader.output_buffer_size().unwrap()];
+        let info = reader.next_frame(&mut buffer).unwrap();
+        buffer.truncate(info.buffer_size());
+        let mut premultiplied = Vec::with_capacity(
+            usize::try_from(info.width)
+                .unwrap()
+                .checked_mul(usize::try_from(info.height).unwrap())
+                .unwrap()
+                .checked_mul(4)
+                .unwrap(),
+        );
+        match info.color_type {
+            png::ColorType::Rgba => {
+                for px in buffer.chunks_exact(4) {
+                    let a = u16::from(px[3]);
+                    premultiplied.extend_from_slice(&[
+                        ((u16::from(px[0]) * a + 127) / 255) as u8,
+                        ((u16::from(px[1]) * a + 127) / 255) as u8,
+                        ((u16::from(px[2]) * a + 127) / 255) as u8,
+                        px[3],
+                    ]);
+                }
+            }
+            png::ColorType::Rgb => {
+                for px in buffer.chunks_exact(3) {
+                    premultiplied.extend_from_slice(&[px[0], px[1], px[2], 255]);
+                }
+            }
+            png::ColorType::Grayscale => {
+                for &v in &buffer {
+                    premultiplied.extend_from_slice(&[v, v, v, 255]);
+                }
+            }
+            png::ColorType::GrayscaleAlpha => {
+                for px in buffer.chunks_exact(2) {
+                    let a = u16::from(px[1]);
+                    let v = ((u16::from(px[0]) * a + 127) / 255) as u8;
+                    premultiplied.extend_from_slice(&[v, v, v, px[1]]);
+                }
+            }
+            png::ColorType::Indexed => panic!("expanded PNG must not be indexed"),
+        }
+        let size = tiny_skia::IntSize::from_wh(info.width, info.height).unwrap();
+        tiny_skia::Pixmap::from_vec(premultiplied, size).unwrap()
     }
 
     fn poppler_temp_directory(kind: &str, nonce: u128) -> std::path::PathBuf {
@@ -8235,7 +8285,7 @@ mod tests {
         assert!(pdf_text.contains("0 0 4 4 re W n"));
         assert!(pdf_text.contains("1 0 2 4 re W n"));
 
-        let raster = tiny_skia::Pixmap::decode_png(&png).unwrap();
+        let raster = decode_png_pixmap(&png);
         assert_eq!(raster.pixel(0, 1).unwrap().red(), 255);
         assert_eq!(raster.pixel(1, 1).unwrap().red(), 220);
         assert_eq!(raster.pixel(2, 1).unwrap().red(), 220);

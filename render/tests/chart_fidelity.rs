@@ -758,10 +758,15 @@ fn explicit_zero_emu_series_width_is_one_visible_hairline_across_backends() {
     assert!(!pdf_text.contains("0.666667 0 0.8 RG\n0 w 0 J"));
 
     let png = render_print_page_png(&document.pages[0], 96, &document).unwrap();
-    let raster = tiny_skia::Pixmap::decode_png(&png).unwrap();
-    assert!(raster.pixels().iter().any(|pixel| {
-        pixel.red().saturating_sub(pixel.green()) > 30
-            && pixel.blue().saturating_sub(pixel.green()) > 40
+    let mut decoder = png::Decoder::new(std::io::Cursor::new(&png));
+    decoder.set_transformations(png::Transformations::EXPAND | png::Transformations::STRIP_16);
+    let mut reader = decoder.read_info().unwrap();
+    let mut pixels = vec![0_u8; reader.output_buffer_size().unwrap()];
+    let info = reader.next_frame(&mut pixels).unwrap();
+    pixels.truncate(info.buffer_size());
+    assert_eq!(info.color_type, png::ColorType::Rgba);
+    assert!(pixels.chunks_exact(4).any(|pixel| {
+        pixel[0].saturating_sub(pixel[1]) > 30 && pixel[2].saturating_sub(pixel[1]) > 40
     }));
 }
 

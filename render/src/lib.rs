@@ -8,13 +8,16 @@
 #![deny(missing_docs)]
 #![warn(missing_debug_implementations, rust_2018_idioms)]
 
+#[cfg(feature = "pdf")]
 mod embed;
 mod error;
 mod font;
 mod interaction;
 mod layout;
 mod media;
+#[cfg(feature = "pdf")]
 mod pdf;
+#[cfg(feature = "png")]
 mod png;
 mod print;
 mod scene;
@@ -32,7 +35,9 @@ pub use layout::{
     RenderReport, RenderSelection, RenderWarning, RenderedFontFace, SceneBuild,
     ViewportPreparationReport, WarningCode, MAX_WORKSHEET_COLUMN, MAX_WORKSHEET_ROW,
 };
+#[cfg(feature = "pdf")]
 pub use pdf::{render_print_document_pdf, render_print_document_pdf_with_fonts};
+#[cfg(feature = "png")]
 pub use png::{render_print_document_png_pages, render_print_page_png};
 pub use print::{
     build_print_document, build_print_page, build_sheet_print_document, build_sheet_print_page,
