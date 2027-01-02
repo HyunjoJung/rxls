@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 /**
- * Clean consumer smoke verification for packed npm tarballs (`rxls` + platform
+ * Clean consumer smoke verification for packed npm tarballs (`@rxls/node` + platform
  * `@rxls/node-<triple>`).
  *
  * Strips cargo/rustc from PATH so every check proves zero runtime Rust
@@ -287,7 +287,7 @@ function resolveTypesDir(tscBin, explicitTypesDir) {
 
 function main() {
   const args = parseArgs(process.argv.slice(2));
-  assertTarballHygiene(args.mainTarball, "main rxls");
+  assertTarballHygiene(args.mainTarball, "main @rxls/node");
   assertTarballHygiene(args.platformTarball, "platform @rxls/node-*");
 
   const cleanEnv = { ...process.env };
@@ -336,7 +336,7 @@ function main() {
       path.join(consumerDir, "smoke.cjs"),
       `"use strict";
 const assert = require("node:assert/strict");
-const rxls = require("rxls");
+const rxls = require("@rxls/node");
 (async () => {
   const wb = rxls.createWorkbook();
   wb.addSheet("Smoke").write(0, 0, "CJS-OK");
@@ -358,7 +358,7 @@ const rxls = require("rxls");
     fs.writeFileSync(
       path.join(consumerDir, "smoke.mjs"),
       `import assert from "node:assert/strict";
-import rxls, { open, createWorkbook, RxlsError, Format } from "rxls";
+import rxls, { open, createWorkbook, RxlsError, Format } from "@rxls/node";
 const wb = createWorkbook();
 wb.addSheet("Smoke").write(0, 0, "ESM-OK", new Format({ bold: true }));
 const buf = await wb.toXlsxChecked();
@@ -452,7 +452,7 @@ console.log("clean-consumer ESM smoke passed");
       // 3c. Negative check: default import in CJS with esModuleInterop: false must fail typecheck
       fs.writeFileSync(
         path.join(consumerDir, "bad-cjs-default.cts"),
-        'import rxls from "rxls";\nvoid rxls;\n',
+        'import rxls from "@rxls/node";\nvoid rxls;\n',
         "utf-8"
       );
       fs.writeFileSync(
@@ -493,7 +493,7 @@ console.log("clean-consumer ESM smoke passed");
     }
 
     // 4. Full test suite (reading, authoring, editing, security, event-loop, native parity, ESM)
-    const installedPkgDir = path.join(consumerDir, "node_modules", "rxls");
+    const installedPkgDir = path.join(consumerDir, "node_modules", "@rxls", "node");
     const testEnv = {
       ...cleanEnv,
       RXLS_PACKAGE_SPEC: installedPkgDir,

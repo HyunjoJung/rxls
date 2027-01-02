@@ -281,7 +281,7 @@ API documentation is published on [docs.rs](https://docs.rs/rxls). The
   `WorkbookReport` JSON with sheet/cell/formula counts, properties, feature
   inventory, and parse provenance.
 - **Portable interfaces:** the native CLI, isolated Node/browser WASM adapter,
-  Python bindings (`rxls-py` / `import rxls`), Node.js native bindings (`rxls` /
+  Python bindings (`rxls-py` / `import rxls`), Node.js native bindings (`@rxls/node` /
   `napi-rs`), local stdio MCP server, and read-only VS Code preview expose the
   same core model. MCP sessions are path-scoped, return structured output, and
   preserve XLSX/XLSM package parts; workbook bytes never enter protocol messages
@@ -296,7 +296,7 @@ rxls csv book.xlsx --sheet 0 --max-output-bytes 1048576
 
 The source workspace also provides the separately versioned Python bindings
 (`bindings/python`, PyPI package `rxls-py`, import `rxls`), Node.js native
-bindings (`bindings/node`, npm package `rxls` with platform optional packages
+bindings (`bindings/node`, npm package `@rxls/node` with platform optional packages
 `@rxls/node-*`), and the currently unpublished local MCP server:
 
 ```sh
@@ -320,7 +320,7 @@ historical corpus results above describe 0.1.3. See the
 [compatibility boundaries](docs/compatibility.md#release-and-source-boundaries).
 The renderer,
 `@rxls/render-worker`, Python bindings (`rxls-py`), Node.js native bindings
-(`rxls`), local MCP server, and VS Code preview are separately gated workspace
+(`@rxls/node`), local MCP server, and VS Code preview are separately gated workspace
 surfaces and are not part of the published core crate contract.
 
 ## Contributing

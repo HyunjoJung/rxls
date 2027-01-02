@@ -1,9 +1,9 @@
-# rxls (Node.js)
+# @rxls/node (Node.js)
 
 Native Node.js bindings (`napi-rs`) for [`rxls`](https://github.com/HyunjoJung/rxls),
 a native Rust spreadsheet toolkit.
 
-- **npm package:** `rxls`
+- **npm package:** `@rxls/node`
 - **Prebuilt binary packages (`optionalDependencies`):**
   - `@rxls/node-linux-x64-gnu` (Linux x64, glibc >= 2.28)
   - `@rxls/node-linux-arm64-gnu` (Linux arm64, glibc >= 2.28)
@@ -18,7 +18,7 @@ a native Rust spreadsheet toolkit.
 
 For browser/WebAssembly environments, use [`rxls-wasm`](https://www.npmjs.com/package/rxls-wasm).
 
-`rxls` for Node.js is versioned and released independently of the core `rxls`
+`@rxls/node` is versioned and released independently of the core `rxls`
 Rust crate and CLI. Heavy operations run asynchronously on Node.js's libuv
 threadpool (`AsyncTask`) so the JavaScript event loop stays responsive. Bounded
 synchronous `*Sync` variants are also provided with an explicit 32 MiB input
@@ -30,7 +30,7 @@ structured `RxlsError` without panicking.
 Once published to npm:
 
 ```console
-npm install rxls
+npm install @rxls/node
 ```
 
 To build the native addon from a source checkout (requires Rust 1.88+ and Node.js 20+):
@@ -44,7 +44,7 @@ cargo build --manifest-path bindings/node/Cargo.toml --release --locked
 ### Read workbooks and export CSV, HTML, or Markdown (ESM / TypeScript)
 
 ```ts
-import { openPath, RxlsError } from "rxls";
+import { openPath, RxlsError } from "@rxls/node";
 
 const wb = await openPath("tests/fixtures/xlsx/reader-structural.xlsx");
 console.log(wb.format, wb.sheetNames());
@@ -68,7 +68,7 @@ const report = await wb.report();
 ### Bounded loading and lazy streaming
 
 ```ts
-import { openPath, openReaderPath } from "rxls";
+import { openPath, openReaderPath } from "@rxls/node";
 
 const wb = await openPath("report.xlsx", {
   maxInflatedBytes: 64 * 1024 * 1024,
@@ -84,7 +84,7 @@ const first100 = await reader.readWorksheetCells({ sheet: 0, limit: 100 });
 ### Author styled `.xlsx` workbooks
 
 ```ts
-import { createWorkbook, Format } from "rxls";
+import { createWorkbook, Format } from "@rxls/node";
 
 const wb = createWorkbook();
 wb.setProperties({ title: "Quarterly Summary", creator: "Analytics" });
@@ -113,7 +113,7 @@ await wb.saveXlsx("summary.xlsx");
 ### Lossless `.xlsx` / `.xlsm` editing with atomic transactions
 
 ```ts
-import { openEditablePath } from "rxls";
+import { openEditablePath } from "@rxls/node";
 
 const sp = await openEditablePath("template.xlsm");
 if (!sp.canEdit) {

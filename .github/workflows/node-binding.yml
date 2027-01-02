@@ -209,8 +209,11 @@ jobs:
           set -euo pipefail
           npm install --prefix "$RUNNER_TEMP/ts-tool" --no-save --ignore-scripts \
             "typescript@$TYPESCRIPT_VERSION" "@types/node@$TYPES_NODE_VERSION"
-          MAIN_TGZ="$(ls target/node-tarballs/rxls-*.tgz | grep -v 'rxls-node-' | head -n 1)"
-          PLAT_TGZ="$(ls target/node-tarballs/rxls-node-${{ matrix.triple }}-*.tgz | head -n 1)"
+          PKG_VERSION="$(node -p 'require("./bindings/node/package.json").version')"
+          MAIN_TGZ="target/node-tarballs/rxls-node-${PKG_VERSION}.tgz"
+          PLAT_TGZ="target/node-tarballs/rxls-node-${{ matrix.triple }}-${PKG_VERSION}.tgz"
+          test -f "$MAIN_TGZ"
+          test -f "$PLAT_TGZ"
           if [[ "$RUNNER_OS" == "Windows" ]]; then
             ORACLE="$(cygpath -w "$(pwd)/bindings/node/target/debug/examples/native_parity.exe")"
             TSC_BIN="$(cygpath -w "$RUNNER_TEMP/ts-tool/node_modules/typescript/bin/tsc")"

@@ -35,7 +35,7 @@ function resolvePlatformTarget() {
   if (platform === "linux") {
     if (!isLinuxGlibc()) {
       throw new RxlsError(
-        `Unsupported Linux libc on ${platform}-${arch}; prebuilt rxls binaries require glibc >= 2.28 (musl is not supported)`,
+        `Unsupported Linux libc on ${platform}-${arch}; prebuilt @rxls/node binaries require glibc >= 2.28 (musl is not supported)`,
         { kind: "unsupported_platform", location: "binding" }
       );
     }

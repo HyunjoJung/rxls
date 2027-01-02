@@ -28,7 +28,7 @@ import rxls, {
   type WorkbookReport,
   type DocumentProperties,
   type FormatOptions,
-} from "rxls";
+} from "@rxls/node";
 
 async function checkStrictTypes(samplePath: string, sampleBytes: Uint8Array): Promise<void> {
   const ver: string = VERSION;

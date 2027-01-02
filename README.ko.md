@@ -282,7 +282,7 @@ XLSX/XLSM 복사본은 호스트 애플리케이션에서 저장합니다.
   제공합니다.
 - **이식 가능한 인터페이스:** 네이티브 CLI, 분리된 Node/브라우저 WASM
   어댑터, Python 바인딩(`rxls-py` / `import rxls`), Node.js 네이티브
-  바인딩(`rxls` / `napi-rs`), 로컬 stdio MCP 서버, 읽기 전용 VS Code 미리보기가
+  바인딩(`@rxls/node` / `napi-rs`), 로컬 stdio MCP 서버, 읽기 전용 VS Code 미리보기가
   같은 코어 모델을 사용합니다. MCP 세션은 허용 경로 안에서만 동작하고 구조화
   결과를 반환하며 XLSX/XLSM 패키지를 보존합니다. 워크북 바이트는 프로토콜
   메시지나 네트워크로 나가지 않습니다.
@@ -296,7 +296,7 @@ rxls csv book.xlsx --sheet 0 --max-output-bytes 1048576
 
 소스 워크스페이스에는 별도 버전으로 관리하는 Python 바인딩(`bindings/python`,
 PyPI 패키지 `rxls-py`, `import rxls`), Node.js 네이티브 바인딩(`bindings/node`,
-npm 패키지 `rxls` 및 플랫폼별 `@rxls/node-*`), 그리고 아직 별도 배포하지 않은
+npm 패키지 `@rxls/node` 및 플랫폼별 `@rxls/node-*`), 그리고 아직 별도 배포하지 않은
 로컬 MCP 서버도 있습니다.
 
 ```sh
@@ -319,7 +319,7 @@ bindings/mcp/target/release/rxls-mcp --root /path/to/spreadsheets
 [0.3.1 변경 기록](CHANGELOG.md#031---2027-01-01)과
 [버전별 지원 범위](docs/compatibility.md#release-and-source-boundaries)를 참고하세요.
 렌더러, `@rxls/render-worker`, Python 바인딩(`rxls-py`), Node.js 네이티브
-바인딩(`rxls`), 로컬 MCP 서버, VS Code 미리보기는 코어와 별도로 검증하고
+바인딩(`@rxls/node`), 로컬 MCP 서버, VS Code 미리보기는 코어와 별도로 검증하고
 배포합니다.
 
 ## 기여

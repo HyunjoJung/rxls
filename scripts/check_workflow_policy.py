@@ -7174,6 +7174,8 @@ def audit_python_package_release_workflow(path: Path, text: str) -> list[str]:
         errors.append(f"{path}: Python package release must gate push triggers on python-v* tags")
 
     jobs = _single_yaml_block(path, active, "jobs:", 0, "jobs section", errors)
+    verify_source = _single_yaml_block(path, jobs, "verify-source:", 2, "verify-source job", errors)
+    build_wheels = _single_yaml_block(path, jobs, "build-wheels:", 2, "build-wheels job", errors)
     publish = _single_yaml_block(path, jobs, "publish:", 2, "publish job", errors)
     permissions = _single_yaml_block(path, publish, "permissions:", 4, "publish permissions", errors)
     if _yaml_mapping_entries_at_indent(permissions, 6) != [("id-token", "write")]:
@@ -7192,6 +7194,24 @@ def audit_python_package_release_workflow(path: Path, text: str) -> list[str]:
             errors.append(f"{path}: PyPI publish job missing required guard {snippet!r}")
     if 'echo "should_publish=false" >> "$GITHUB_OUTPUT"' not in active:
         errors.append(f"{path}: workflow_dispatch must stay verification-only (should_publish=false)")
+    if (
+        "source_attempt: ${{ steps.identity.outputs.source_attempt }}" not in verify_source
+        or 'echo "source_attempt=$GITHUB_RUN_ATTEMPT" >> "$GITHUB_OUTPUT"' not in verify_source
+    ):
+        errors.append(
+            f"{path}: verify-source must export source_attempt from GITHUB_RUN_ATTEMPT for rerun artifact handoff"
+        )
+    if (
+        "name: rxls-py-dist-${{ matrix.label }}-${{ needs.verify-source.outputs.source_attempt }}"
+        not in build_wheels
+        or "pattern: rxls-py-dist-*-${{ needs.verify-source.outputs.source_attempt }}"
+        not in publish
+        or "${{ github.run_attempt }}" in build_wheels
+        or "${{ github.run_attempt }}" in publish
+    ):
+        errors.append(
+            f"{path}: wheel artifact upload/download must bind to needs.verify-source.outputs.source_attempt"
+        )
     if "dist/SHA256SUMS.txt" in active:
         errors.append(f"{path}: checksums must be written outside packages-dir (dist/)")
     if "--zig --compatibility manylinux_2_28" not in active or "*manylinux_2_28_*" not in active:
@@ -7214,6 +7234,8 @@ def audit_node_package_release_workflow(path: Path, text: str) -> list[str]:
         errors.append(f"{path}: Node.js package release must gate push triggers on node-v* tags")
 
     jobs = _single_yaml_block(path, active, "jobs:", 0, "jobs section", errors)
+    verify_source = _single_yaml_block(path, jobs, "verify-source:", 2, "verify-source job", errors)
+    build_packages = _single_yaml_block(path, jobs, "build-packages:", 2, "build-packages job", errors)
     publish = _single_yaml_block(path, jobs, "publish:", 2, "publish job", errors)
     permissions = _single_yaml_block(path, publish, "permissions:", 4, "publish permissions", errors)
     if _yaml_mapping_entries_at_indent(permissions, 6) != [("id-token", "write")]:
@@ -7225,19 +7247,61 @@ def audit_node_package_release_workflow(path: Path, text: str) -> list[str]:
         "startsWith(github.ref_name, 'node-v')",
         "github.repository == 'HyunjoJung/rxls'",
         "name: npm",
+        "url: https://www.npmjs.com/package/@rxls/node",
         'registry-url: "https://registry.npmjs.org"',
     )
     for snippet in required:
         if publish.count(snippet) != 1:
             errors.append(f"{path}: npm publish job missing required guard {snippet!r}")
+    if 'assert main_pkg["name"] == "@rxls/node"' not in verify_source:
+        errors.append(f"{path}: verify-source must assert main_pkg['name'] == '@rxls/node'")
+    if (
+        "source_attempt: ${{ steps.identity.outputs.source_attempt }}" not in verify_source
+        or 'echo "source_attempt=$GITHUB_RUN_ATTEMPT" >> "$GITHUB_OUTPUT"' not in verify_source
+    ):
+        errors.append(
+            f"{path}: verify-source must export source_attempt from GITHUB_RUN_ATTEMPT for rerun artifact handoff"
+        )
+    if (
+        "name: rxls-node-dist-${{ matrix.triple }}-${{ needs.verify-source.outputs.source_attempt }}"
+        not in build_packages
+        or "pattern: rxls-node-dist-*-${{ needs.verify-source.outputs.source_attempt }}"
+        not in publish
+        or "${{ github.run_attempt }}" in build_packages
+        or "${{ github.run_attempt }}" in publish
+    ):
+        errors.append(
+            f"{path}: tarball artifact upload/download must bind to needs.verify-source.outputs.source_attempt"
+        )
     if publish.count("--provenance --access public --ignore-scripts") != 2:
         errors.append(
             f"{path}: every npm publish invocation (platform + main) must pass "
             "'--provenance --access public --ignore-scripts'"
         )
-    if len(re.findall(r"^\s*npm publish\b", active, re.MULTILINE)) != 2:
+    publish_targets = re.findall(r"^\s*npm publish\s+([^\s\\]+)", active, re.MULTILINE)
+    if len(publish_targets) != 2:
         errors.append(
             f"{path}: expected exactly two npm publish invocations (platform loop + main package)"
+        )
+    else:
+        for target in publish_targets:
+            unquoted = target.strip("\"'")
+            if not unquoted.startswith("./"):
+                errors.append(
+                    f"{path}: npm publish tarball target {target} must start with './' "
+                    "to avoid npm GitHub shorthand parsing"
+                )
+    if (
+        "cd dist" not in publish
+        or '"./rxls-node-${triple}-${PKG_VERSION}.tgz"' not in publish
+        or '"./rxls-node-${PKG_VERSION}.tgz"' not in publish
+    ):
+        errors.append(
+            f"{path}: npm publish step must run inside dist/ with local './rxls-node-*.tgz' tarball paths"
+        )
+    if 'npm view "$pkg_spec" dist.shasum' not in publish or "sha1sum" not in publish:
+        errors.append(
+            f"{path}: npm publish step must preflight existing versions via npm view dist.shasum vs local sha1sum"
         )
     for forbidden in ("NODE_AUTH_TOKEN", "secrets.NPM_TOKEN", "_authToken"):
         if forbidden in active:

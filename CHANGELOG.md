@@ -18,7 +18,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   structured `RxlsError` exceptions, PEP 561 `.pyi` stubs, native Rust parity
   tests, and dedicated CI/Trusted Publishing workflows (#245). The core `rxls`
   crate and CLI remain unchanged and free of Python/PyO3 dependencies.
-- Node.js native bindings (`bindings/node`, npm package `rxls` with prebuilt
+- Node.js native bindings (`bindings/node`, npm package `@rxls/node` with prebuilt
   platform optional packages `@rxls/node-linux-x64-gnu`,
   `@rxls/node-linux-arm64-gnu`, `@rxls/node-darwin-x64`,
   `@rxls/node-darwin-arm64`, `@rxls/node-win32-x64-msvc`): added a standalone

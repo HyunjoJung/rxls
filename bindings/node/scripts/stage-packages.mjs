@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 /**
- * Stage clean npm package directories (main `rxls` and/or a platform binary
+ * Stage clean npm package directories (main `@rxls/node` and/or a platform binary
  * package `@rxls/node-<triple>`) into an isolated output directory and pack
  * them with `npm pack` without polluting the source tree or tarballs.
  */
@@ -170,7 +170,7 @@ function stagePlatformPackage(triple, binaryPath, outDir, packDest) {
   );
   fs.writeFileSync(
     path.join(stageDir, "README.md"),
-    `# ${info.pkgName}\n\nPrebuilt native addon (\`${info.nodeName}\`) for [\`rxls\`](https://www.npmjs.com/package/rxls).\n`,
+    `# ${info.pkgName}\n\nPrebuilt native addon (\`${info.nodeName}\`) for [\`@rxls/node\`](https://www.npmjs.com/package/@rxls/node).\n`,
     "utf-8"
   );
 
