@@ -65,7 +65,7 @@
       "manifest": "extensions/vscode/package.json",
       "lockfile": "extensions/vscode/package-lock.json"
     },
-    "rxls": {
+    "@rxls/node": {
       "manifest": "bindings/node/package.json",
       "version_from": "rxls-node"
     },

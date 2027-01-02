@@ -5140,6 +5140,18 @@ steps:
             ("github.repository == 'HyunjoJung/rxls'", "github.repository != ''"),
             ("checksums/SHA256SUMS.txt", "dist/SHA256SUMS.txt"),
             ("--zig --compatibility manylinux_2_28", "--compatibility linux"),
+            (
+                "name: rxls-py-dist-${{ matrix.label }}-${{ needs.verify-source.outputs.source_attempt }}",
+                "name: rxls-py-dist-${{ matrix.label }}-${{ github.run_attempt }}",
+            ),
+            (
+                "pattern: rxls-py-dist-*-${{ needs.verify-source.outputs.source_attempt }}",
+                "pattern: rxls-py-dist-*-${{ github.run_attempt }}",
+            ),
+            (
+                'echo "source_attempt=$GITHUB_RUN_ATTEMPT" >> "$GITHUB_OUTPUT"',
+                'echo "source_attempt=1" >> "$GITHUB_OUTPUT"',
+            ),
         ):
             with self.subTest(mutation=old):
                 changed = workflow.replace(old, new, 1)
@@ -5168,6 +5180,33 @@ steps:
             ('--target "${{ matrix.target }}.2.28"', '--target "${{ matrix.target }}"'),
             ("check-glibc-version.py --max 2.28", "check-glibc-version.py --max 2.39"),
             ("--provenance --access public --ignore-scripts", "--access public"),
+            ('assert main_pkg["name"] == "@rxls/node"', 'assert main_pkg["name"] == "rxls"'),
+            (
+                "url: https://www.npmjs.com/package/@rxls/node",
+                "url: https://www.npmjs.com/package/rxls",
+            ),
+            (
+                "name: rxls-node-dist-${{ matrix.triple }}-${{ needs.verify-source.outputs.source_attempt }}",
+                "name: rxls-node-dist-${{ matrix.triple }}-${{ github.run_attempt }}",
+            ),
+            (
+                "pattern: rxls-node-dist-*-${{ needs.verify-source.outputs.source_attempt }}",
+                "pattern: rxls-node-dist-*-${{ github.run_attempt }}",
+            ),
+            (
+                'echo "source_attempt=$GITHUB_RUN_ATTEMPT" >> "$GITHUB_OUTPUT"',
+                'echo "source_attempt=1" >> "$GITHUB_OUTPUT"',
+            ),
+            (
+                'npm publish "./rxls-node-${triple}-${PKG_VERSION}.tgz"',
+                'npm publish "dist/rxls-node-${triple}-${PKG_VERSION}.tgz"',
+            ),
+            (
+                'npm publish "./rxls-node-${PKG_VERSION}.tgz"',
+                'npm publish "dist/rxls-node-${PKG_VERSION}.tgz"',
+            ),
+            ("cd dist", "true"),
+            ('npm view "$pkg_spec" dist.shasum', "true"),
         ):
             with self.subTest(mutation=old):
                 changed = workflow.replace(old, new, 1)

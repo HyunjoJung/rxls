@@ -1,5 +1,5 @@
 {
-  "name": "rxls",
+  "name": "@rxls/node",
   "version": "0.1.0",
   "description": "Native Rust spreadsheet toolkit for Node.js: read .xls/.xlsx/.xlsb/.ods, author styled .xlsx, and preserve-edit .xlsx/.xlsm without Excel or JVM.",
   "author": {

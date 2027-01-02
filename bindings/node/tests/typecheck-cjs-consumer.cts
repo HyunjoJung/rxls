@@ -10,7 +10,7 @@ import {
   openEditable,
   type Workbook,
   type Spreadsheet,
-} from "rxls";
+} from "@rxls/node";
 
 async function main(): Promise<void> {
   if (typeof VERSION !== "string" || DEFAULT_EXPORT_MAX_BYTES <= 0 || DEFAULT_SYNC_MAX_INPUT_BYTES <= 0) {

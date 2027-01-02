@@ -88,7 +88,7 @@ editing with `Spreadsheet.transaction()`.
 ## Node.js: inspect and edit from the native addon
 
 The separately versioned Node.js native bindings (`bindings/node`, npm package
-`rxls` with platform optional packages `@rxls/node-*`) target Node.js 20+ (CJS,
+`@rxls/node` with platform optional packages `@rxls/node-*`) target Node.js 20+ (CJS,
 ESM, and strict TypeScript) and build with Rust 1.88+:
 
 ```sh
@@ -98,10 +98,10 @@ node bindings/node/scripts/stage-packages.mjs --mode all --triple linux-x64-gnu 
   --out-dir target/node-stage --pack-dest target/node-tarballs
 ```
 
-Once published to npm, install with `npm install rxls` and run:
+Once published to npm, install with `npm install @rxls/node` and run:
 
 ```js
-import { openPath } from "rxls";
+import { openPath } from "@rxls/node";
 
 const wb = await openPath("target/first-success.xlsx");
 console.log(wb.format, wb.sheetNames(), wb.sheet("Data").cell(1, 0)?.value);

@@ -1,14 +1,16 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import path from "node:path";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const entrySpec =
   process.env.RXLS_PACKAGE_SPEC || path.resolve(__dirname, "..", "index.mjs");
 
 const mod = await import(
-  entrySpec.startsWith("rxls") ? entrySpec : new URL(`file:///${entrySpec.replace(/\\/g, "/")}`).href
+  entrySpec === "@rxls/node" || entrySpec.startsWith("@rxls/node/")
+    ? entrySpec
+    : pathToFileURL(entrySpec).href
 );
 
 test("ESM named and default imports expose the full rxls API", async () => {
