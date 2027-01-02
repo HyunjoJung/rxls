@@ -278,6 +278,11 @@ export declare class Cell {
   readonly cachedValue: CellScalar | null;
   readonly isFormula: boolean;
   asDatetimeTuple(): [number, number, number, number, number, number] | null;
+  /**
+   * Decode an Excel date serial into a UTC `Date` (honoring workbook `date1904`).
+   *
+   * Returns `null` for non-date/non-numeric cells or serials outside `0001-01-01..=9999-12-31`.
+   */
   asDate(): Date | null;
 }
 
@@ -549,7 +554,20 @@ export declare function extractText(data: Uint8Array, options?: OpenOptions): Pr
 export declare function extractTextSync(data: Uint8Array, options?: OpenOptions): string;
 export declare function extractTextPath(path: PathLike, options?: OpenOptions): Promise<string>;
 export declare function extractTextPathSync(path: PathLike, options?: OpenOptions): string;
+/**
+ * Decode an Excel date serial number into a UTC `Date`, or `null` if out of range.
+ *
+ * Honors the 1900 date system (folding Excel's phantom `1900-02-29` onto `1900-02-28` and
+ * mapping serial `0` to `1899-12-31` / negative serials from `1899-12-30`) or the 1904
+ * system when `date1904` is `true`. Returns `null` when the decoded year falls outside
+ * `0001..=9999` (including midnight rollover past `9999-12-31`).
+ */
 export declare function excelSerialToDatetime(serial: number, date1904?: boolean): Date | null;
+/**
+ * Convert a valid JS `Date` (interpreted via its UTC calendar components) into an Excel serial number.
+ *
+ * Rejects `Invalid Date` or years outside `0001..=9999` with `RxlsError(kind: "invalid_argument")`.
+ */
 export declare function dateToExcelSerial(date: Date, date1904?: boolean): number;
 export declare function openEditable(
   data: Uint8Array,

@@ -5,7 +5,7 @@ use std::sync::{Arc, Mutex};
 
 use pyo3::exceptions::PyTypeError;
 use pyo3::prelude::*;
-use pyo3::types::{PyBool, PyBytes, PyInt, PySequence};
+use pyo3::types::{PyBool, PyByteArray, PyBytes, PyInt, PyMemoryView, PySequence};
 
 use crate::error::{
     extract_path, paths_refer_to_same_file, py_scalar_to_cell, py_value_to_cell,
@@ -25,6 +25,16 @@ fn parse_range_arg(obj: &Bound<'_, PyAny>) -> PyResult<(u32, u16, u32, u16)> {
             ErrorDetails::invalid_argument(format!("invalid A1 range {raw:?}"), "edit")
                 .into_py_err(py)
         });
+    }
+    if obj.is_instance_of::<PyBytes>()
+        || obj.is_instance_of::<PyByteArray>()
+        || obj.is_instance_of::<PyMemoryView>()
+    {
+        return Err(ErrorDetails::invalid_argument(
+            "range must be an A1 range string or a (first_row, first_col, last_row, last_col) 4-tuple, not bytes",
+            "edit",
+        )
+        .into_py_err(py));
     }
     if let Ok(seq) = obj.cast::<PySequence>() {
         if seq.len()? == 4 {

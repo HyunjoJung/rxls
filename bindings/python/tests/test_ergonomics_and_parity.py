@@ -7,6 +7,7 @@ import datetime
 from io import BytesIO
 import os
 from pathlib import Path
+import time
 import zipfile
 
 import pytest
@@ -483,3 +484,97 @@ def test_xlsm_report_preserves_package_features_without_source_bytes(
     mutated_report = wb.report()
     assert mutated_report["features"]["vba_project"] is False
     assert "MacrosPresentNotExecuted" not in mutated_report["warnings"]
+
+
+# ---------- Round-1 Review Regressions (B2, B3, NB2, NB3, NB4) ----------
+
+
+def test_duplicate_headers_linear_scaling_and_collision_order() -> None:
+    wb = rxls.create_workbook()
+    s = wb.add_sheet("Collide")
+    for c, h in enumerate(["col", "col_2", "col", "col", "col_2"]):
+        s.write(0, c, h)
+        s.write(1, c, c)
+    assert s.to_dicts() == [{"col": 0.0, "col_2": 1.0, "col_3": 2.0, "col_4": 3.0, "col_2_2": 4.0}]
+
+    # 6,000 identical headers must complete linearly (well under 500ms)
+    wb_many = rxls.create_workbook()
+    sm = wb_many.add_sheet("ManyDup")
+    count = 6000
+    for c in range(count):
+        sm.write(0, c, "dup")
+        sm.write(1, c, c)
+    t0 = time.perf_counter()
+    rows = sm.to_dicts()
+    elapsed = time.perf_counter() - t0
+    assert len(rows) == 1
+    assert len(rows[0]) == count
+    assert rows[0]["dup"] == 0.0
+    assert rows[0]["dup_2"] == 1.0
+    assert rows[0][f"dup_{count}"] == float(count - 1)
+    assert elapsed < 0.5, f"expected linear duplicate header resolution (<0.5s), took {elapsed:.3f}s"
+
+
+def test_year_10000_rollover_and_huge_int_serial_parity() -> None:
+    # B3: midnight rollover past 9999-12-31 must return None consistently
+    assert rxls.excel_serial_to_datetime(2958465.999999995, date1904=False) is None
+    assert rxls.excel_serial_to_datetime(2957003.999999995, date1904=True) is None
+
+    # NB2: huge integers return None instead of OverflowError
+    assert rxls.excel_serial_to_datetime(10**400) is None
+    assert rxls.excel_serial_to_datetime(-(10**400)) is None
+
+    wb = rxls.create_workbook()
+    s = wb.add_sheet("Rollover")
+    s.write_date(0, 0, 2958465.999999995)
+    c = s["A1"]
+    assert c is not None
+    assert c.as_datetime_tuple() is None
+    assert c.as_datetime() is None
+    assert c.as_date() is None
+
+    # Same in 1904 workbook
+    buf_1904 = BytesIO()
+    with zipfile.ZipFile(BytesIO(wb.to_xlsx_checked()), "r") as zin, zipfile.ZipFile(
+        buf_1904, "w", zipfile.ZIP_DEFLATED
+    ) as zout:
+        for info in zin.infolist():
+            data = zin.read(info.filename)
+            if info.filename == "xl/workbook.xml":
+                text = data.decode("utf-8")
+                text = text.replace("<sheets>", '<workbookPr date1904="1"/><sheets>', 1)
+                data = text.encode("utf-8")
+            zout.writestr(info, data)
+    sp = rxls.open_editable(buf_1904.getvalue())
+    sp.set_cell_date("Rollover", 0, 0, 2957003.999999995)
+    reopened = rxls.open(sp.save())
+    c1904 = reopened["Rollover"]["A1"]
+    assert c1904 is not None
+    assert c1904.as_datetime_tuple() is None
+    assert c1904.as_datetime() is None
+    assert c1904.as_date() is None
+
+
+def test_parse_range_rejects_bytes_and_a1_rejects_control_and_leading_zero() -> None:
+    wb = rxls.create_workbook()
+    s = wb.add_sheet("Main")
+    s.write(0, 0, "ok")
+
+    # NB4: control whitespace and leading-zero row numbers rejected in A1 parsers
+    for bad_a1 in ("A1\n", "\tA1", "A1\r\n", "A01", "A01:B2", "A1:B02", "A1:B2\n"):
+        with pytest.raises(rxls.RxlsError) as exc:
+            _ = s[bad_a1]
+        assert exc.value.kind == "invalid_argument"
+        with pytest.raises(rxls.RxlsError) as exc_csv:
+            s.to_csv(cell_range=bad_a1)
+        assert exc_csv.value.kind == "invalid_argument"
+
+    # NB3: bytes / bytearray / memoryview rejected as 4-element range tuples
+    sp = rxls.open_editable(wb.to_xlsx_checked())
+    for bad_bytes in (b"\x00\x00\x01\x01", bytearray(b"\x00\x00\x01\x01"), memoryview(b"\x00\x00\x01\x01")):
+        with pytest.raises(rxls.RxlsError) as exc_pa:
+            sp.set_print_area("Main", bad_bytes)  # type: ignore[arg-type]
+        assert exc_pa.value.kind == "invalid_argument"
+        with pytest.raises(rxls.RxlsError) as exc_tbl:
+            sp.set_table_range("Main", "Table1", bad_bytes)  # type: ignore[arg-type]
+        assert exc_tbl.value.kind == "invalid_argument"

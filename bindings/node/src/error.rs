@@ -351,6 +351,14 @@ pub(crate) fn read_bounded_file(path: &Path, max_bytes: u64) -> Result<Vec<u8>, 
     use std::fs::File;
     use std::io::Read;
 
+    let pre_meta = std::fs::metadata(path)
+        .map_err(|e| ErrorDetails::io_error("failed to inspect workbook file", &e))?;
+    if !pre_meta.is_file() {
+        return Err(ErrorDetails::invalid_argument(
+            "workbook path must refer to a regular file",
+            "path",
+        ));
+    }
     let file =
         File::open(path).map_err(|e| ErrorDetails::io_error("failed to read workbook file", &e))?;
     let metadata = file
@@ -397,6 +405,14 @@ pub(crate) fn open_regular_file(
 ) -> Result<std::fs::File, ErrorDetails> {
     use std::fs::File;
 
+    let pre_meta = std::fs::metadata(path)
+        .map_err(|e| ErrorDetails::io_error("failed to inspect workbook file", &e))?;
+    if !pre_meta.is_file() {
+        return Err(ErrorDetails::invalid_argument(
+            "workbook path must refer to a regular file",
+            "path",
+        ));
+    }
     let file =
         File::open(path).map_err(|e| ErrorDetails::io_error("failed to open workbook file", &e))?;
     let metadata = file

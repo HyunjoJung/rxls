@@ -31,7 +31,7 @@ use std::io::Cursor;
 
 use pyo3::exceptions::PyTypeError;
 use pyo3::prelude::*;
-use pyo3::types::PyBool;
+use pyo3::types::{PyBool, PyInt};
 
 use crate::error::{
     check_zip_declared_inflated_bytes, detect_format, excel_serial_to_py_datetime,
@@ -249,7 +249,14 @@ fn excel_serial_to_datetime(
             "serial must be a float or int, not bool",
         ));
     }
-    let val: f64 = serial.extract()?;
+    let val: f64 = if serial.is_instance_of::<PyInt>() {
+        match serial.extract::<f64>() {
+            Ok(v) => v,
+            Err(_) => return Ok(None),
+        }
+    } else {
+        serial.extract()?
+    };
     excel_serial_to_py_datetime(py, val, date1904)
 }
 

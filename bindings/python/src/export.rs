@@ -118,7 +118,7 @@ pub(crate) fn parse_a1_cell(reference: &str) -> Option<(u32, u16)> {
     while bytes.get(i).is_some_and(u8::is_ascii_digit) {
         i += 1;
     }
-    if digits_start == i || i != bytes.len() {
+    if digits_start == i || i != bytes.len() || bytes.get(digits_start) == Some(&b'0') {
         return None;
     }
     let row = reference[digits_start..].parse::<u32>().ok()?;
@@ -130,7 +130,10 @@ pub(crate) fn parse_a1_cell(reference: &str) -> Option<(u32, u16)> {
 
 /// Parse an A1 range such as `"A1:C10"` or `"B2"` into zero-based inclusive `(r0, c0, r1, c1)`.
 pub(crate) fn parse_a1_range(reference: &str) -> Option<(u32, u16, u32, u16)> {
-    let trimmed = reference.trim();
+    if reference.chars().any(char::is_control) {
+        return None;
+    }
+    let trimmed = reference.trim_matches(' ');
     let (first, last) = trimmed.split_once(':').unwrap_or((trimmed, trimmed));
     let (r0, c0) = parse_a1_cell(first)?;
     let (r1, c1) = parse_a1_cell(last)?;
@@ -356,6 +359,9 @@ mod tests {
         assert_eq!(parse_a1_range("$C$3"), Some((2, 2, 2, 2)));
         assert_eq!(parse_a1_range("B2:A1"), None);
         assert_eq!(parse_a1_range("A0:B2"), None);
+        assert_eq!(parse_a1_range("A01:B2"), None);
+        assert_eq!(parse_a1_range("A1\n"), None);
+        assert_eq!(parse_a1_range("\tA1:B2"), None);
         assert_eq!(parse_a1_range("XFE1"), None);
     }
 

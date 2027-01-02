@@ -304,8 +304,18 @@ class Cell:
     @property
     def is_formula(self) -> bool: ...
     def as_datetime_tuple(self) -> Optional[Tuple[int, int, int, int, int, int]]: ...
-    def as_datetime(self) -> Optional[datetime.datetime]: ...
-    def as_date(self) -> Optional[datetime.date]: ...
+    def as_datetime(self) -> Optional[datetime.datetime]:
+        """Decode an Excel date serial into a naive ``datetime.datetime`` (honoring workbook ``date1904``).
+
+        Returns ``None`` for non-date/non-numeric cells or serials outside ``0001-01-01..=9999-12-31``.
+        """
+        ...
+    def as_date(self) -> Optional[datetime.date]:
+        """Decode an Excel date serial into a ``datetime.date`` (honoring workbook ``date1904``).
+
+        Returns ``None`` for non-date/non-numeric cells or serials outside ``0001-01-01..=9999-12-31``.
+        """
+        ...
     def __eq__(self, other: object) -> bool: ...
     def __repr__(self) -> str: ...
 
@@ -770,12 +780,26 @@ def excel_serial_to_datetime(
     serial: float,
     *,
     date1904: bool = False,
-) -> Optional[datetime.datetime]: ...
+) -> Optional[datetime.datetime]:
+    """Decode an Excel serial number into a naive ``datetime.datetime``, or ``None`` if out of range.
+
+    Honors the 1900 date system (folding Excel's phantom ``1900-02-29`` onto ``1900-02-28`` and
+    mapping serial ``0`` to ``1899-12-31`` / negative serials from ``1899-12-30``) or the 1904
+    system when ``date1904=True``. Returns ``None`` when the decoded year falls outside
+    ``0001..=9999`` (including midnight rollover past ``9999-12-31``).
+    """
+    ...
 def datetime_to_excel_serial(
     dt: DateLike,
     *,
     date1904: bool = False,
-) -> float: ...
+) -> float:
+    """Convert a ``datetime.datetime`` or ``datetime.date`` into an Excel serial number.
+
+    Naive ``datetime`` values are converted using their wall-clock fields; timezone-aware
+    ``datetime`` values with a non-``None`` ``utcoffset()`` are normalized to UTC first.
+    """
+    ...
 def open_editable(
     data: BytesLike,
     *,

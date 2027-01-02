@@ -498,6 +498,9 @@ pub fn validate_format_spec(spec: JsFormatSpec) -> Result<()> {
 #[napi]
 pub fn excel_serial_to_datetime(serial: f64, date1904: bool) -> Option<Vec<f64>> {
     let dt = rxls::excel_serial_to_datetime(serial, date1904)?;
+    if !(1..=9999).contains(&dt.year) {
+        return None;
+    }
     Some(vec![
         dt.year as f64,
         f64::from(dt.month),
@@ -605,7 +608,18 @@ pub fn open_path_sync(
         rxls::OpenOptions::inflated_bytes_limit,
     );
     let file_path = PathBuf::from(path);
-    // Check sync 32 MiB budget first so oversized files get the helpful async hint.
+    // Validate regular file before File::open so FIFOs/directories never block,
+    // then re-check after opening and enforce the sync 32 MiB budget.
+    let pre_meta = std::fs::metadata(&file_path).map_err(|e| {
+        ErrorDetails::io_error("failed to inspect workbook file", &e).into_napi_err()
+    })?;
+    if !pre_meta.is_file() {
+        return Err(ErrorDetails::invalid_argument(
+            "workbook path must refer to a regular file",
+            "path",
+        )
+        .into_napi_err());
+    }
     let meta = std::fs::File::open(&file_path)
         .and_then(|f| f.metadata())
         .map_err(|e| ErrorDetails::io_error("failed to read workbook file", &e).into_napi_err())?;
@@ -677,6 +691,16 @@ pub fn extract_text_path_sync(path: String, options: Option<JsOpenOptions>) -> R
         rxls::OpenOptions::inflated_bytes_limit,
     );
     let file_path = PathBuf::from(path);
+    let pre_meta = std::fs::metadata(&file_path).map_err(|e| {
+        ErrorDetails::io_error("failed to inspect workbook file", &e).into_napi_err()
+    })?;
+    if !pre_meta.is_file() {
+        return Err(ErrorDetails::invalid_argument(
+            "workbook path must refer to a regular file",
+            "path",
+        )
+        .into_napi_err());
+    }
     let meta = std::fs::File::open(&file_path)
         .and_then(|f| f.metadata())
         .map_err(|e| ErrorDetails::io_error("failed to read workbook file", &e).into_napi_err())?;
@@ -750,6 +774,16 @@ pub fn open_editable_path_sync(
     let editable_opts =
         validate_editable_options(options.map(Into::into)).map_err(ErrorDetails::into_napi_err)?;
     let file_path = PathBuf::from(path);
+    let pre_meta = std::fs::metadata(&file_path).map_err(|e| {
+        ErrorDetails::io_error("failed to inspect workbook file", &e).into_napi_err()
+    })?;
+    if !pre_meta.is_file() {
+        return Err(ErrorDetails::invalid_argument(
+            "workbook path must refer to a regular file",
+            "path",
+        )
+        .into_napi_err());
+    }
     let meta = std::fs::File::open(&file_path)
         .and_then(|f| f.metadata())
         .map_err(|e| ErrorDetails::io_error("failed to read workbook file", &e).into_napi_err())?;

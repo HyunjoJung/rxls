@@ -1,6 +1,6 @@
 //! Python wrappers for `rxls::Workbook`, `rxls::Sheet`, and `rxls::Cell`.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 
 use pyo3::exceptions::{PyIndexError, PyKeyError, PyTypeError};
@@ -172,6 +172,9 @@ impl PyCell {
             _ => return None,
         };
         let dt = rxls::excel_serial_to_datetime(serial, self.date1904)?;
+        if !(1..=9999).contains(&dt.year) {
+            return None;
+        }
         Some((dt.year, dt.month, dt.day, dt.hour, dt.minute, dt.second))
     }
 
@@ -457,15 +460,17 @@ fn resolve_duplicate_headers(
         }
         "suffix" => {
             let mut used = HashSet::with_capacity(raw_headers.len());
+            let mut next_suffix: HashMap<String, usize> = HashMap::new();
             let mut out = Vec::with_capacity(raw_headers.len());
             for base in raw_headers {
                 if used.insert(base.clone()) {
                     out.push(base);
                 } else {
-                    let mut suffix: usize = 2;
+                    let mut suffix = *next_suffix.get(&base).unwrap_or(&2);
                     loop {
                         let candidate = format!("{base}_{suffix}");
                         if used.insert(candidate.clone()) {
+                            next_suffix.insert(base, suffix + 1);
                             out.push(candidate);
                             break;
                         }
@@ -1725,7 +1730,7 @@ impl PySheet {
                 let mut result = Vec::with_capacity(rows.len());
                 for row in rows {
                     let dict = PyDict::new(py);
-                    for (header, val) in headers.iter().zip(row.into_iter()) {
+                    for (header, val) in headers.iter().zip(row) {
                         match val {
                             Some(v) => dict.set_item(header, v.to_py(py)?)?,
                             None => dict.set_item(header, py.None())?,
@@ -1739,7 +1744,7 @@ impl PySheet {
                 let mut result = Vec::with_capacity(rows.len());
                 for row in rows {
                     let dict = PyDict::new(py);
-                    for (header, cell) in headers.iter().zip(row.into_iter()) {
+                    for (header, cell) in headers.iter().zip(row) {
                         match cell {
                             Some(c) => dict.set_item(header, c.into_pyobject(py)?)?,
                             None => dict.set_item(header, py.None())?,
@@ -1935,7 +1940,14 @@ impl PySheet {
 
     fn __getitem__(&self, py: Python<'_>, key: &Bound<'_, PyAny>) -> PyResult<Py<PyAny>> {
         if let Ok(address) = key.extract::<String>() {
-            let trimmed = address.trim();
+            if address.chars().any(char::is_control) {
+                return Err(ErrorDetails::invalid_argument(
+                    format!("invalid A1 cell address {address:?}"),
+                    "cell",
+                )
+                .into_py_err(py));
+            }
+            let trimmed = address.trim_matches(' ');
             if trimmed.contains(':') {
                 let (r0, c0, r1, c1) = parse_a1_range(trimmed).ok_or_else(|| {
                     ErrorDetails::invalid_argument(
@@ -2509,5 +2521,40 @@ impl PySheet {
     fn __repr__(&self, py: Python<'_>) -> PyResult<String> {
         let name = self.name(py)?;
         Ok(format!("Sheet(name={name:?}, index={})", self.index))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::resolve_duplicate_headers;
+    use std::time::Instant;
+
+    #[test]
+    fn duplicate_headers_resolution_is_linear_and_preserves_collision_order() {
+        let mixed = vec![
+            "col".to_string(),
+            "col_2".to_string(),
+            "col".to_string(),
+            "col".to_string(),
+            "col_2".to_string(),
+        ];
+        assert_eq!(
+            resolve_duplicate_headers(mixed, "suffix").unwrap(),
+            vec!["col", "col_2", "col_3", "col_4", "col_2_2"]
+        );
+
+        let count = 10_000usize;
+        let many = vec!["dup".to_string(); count];
+        let start = Instant::now();
+        let resolved = resolve_duplicate_headers(many, "suffix").unwrap();
+        let elapsed = start.elapsed();
+        assert_eq!(resolved.len(), count);
+        assert_eq!(resolved[0], "dup");
+        assert_eq!(resolved[1], "dup_2");
+        assert_eq!(resolved[count - 1], format!("dup_{count}"));
+        assert!(
+            elapsed.as_millis() < 500,
+            "expected linear duplicate header resolution (<500ms), took {elapsed:?}"
+        );
     }
 }

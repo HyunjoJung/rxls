@@ -681,8 +681,19 @@ class Sheet {
       /** @type {Record<string, string | number | boolean | null>} */
       const obj = {};
       for (let c = 0; c < colCount; c += 1) {
+        const key = headers[c];
         const val = row[c];
-        obj[headers[c]] = val === null ? defval : val;
+        const resolved = val === null ? defval : val;
+        if (key === "__proto__") {
+          Object.defineProperty(obj, key, {
+            value: resolved,
+            writable: true,
+            enumerable: true,
+            configurable: true,
+          });
+        } else {
+          obj[key] = resolved;
+        }
       }
       out[i] = obj;
     }

@@ -1,6 +1,6 @@
 //! N-API wrappers for `rxls::Workbook`, sheets, cells, authoring, and bounded exports.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
@@ -73,15 +73,17 @@ fn resolve_duplicate_headers(
         }
         "suffix" => {
             let mut used = HashSet::with_capacity(raw_headers.len());
+            let mut next_suffix: HashMap<String, usize> = HashMap::new();
             let mut out = Vec::with_capacity(raw_headers.len());
             for base in raw_headers {
                 if used.insert(base.clone()) {
                     out.push(base);
                 } else {
-                    let mut suffix: usize = 2;
+                    let mut suffix = *next_suffix.get(&base).unwrap_or(&2);
                     loop {
                         let candidate = format!("{base}_{suffix}");
                         if used.insert(candidate.clone()) {
+                            next_suffix.insert(base, suffix + 1);
                             out.push(candidate);
                             break;
                         }
@@ -1688,7 +1690,14 @@ pub fn workbook_sheet_cell_a1_at(
     index: u32,
     address: String,
 ) -> Result<Option<JsCellData>> {
-    let trimmed = address.trim();
+    if address.chars().any(char::is_control) {
+        return Err(ErrorDetails::invalid_argument(
+            format!("invalid A1 cell address {address:?}"),
+            "cell",
+        )
+        .into_napi_err());
+    }
+    let trimmed = address.trim_matches(' ');
     if trimmed.contains(':') {
         return Err(ErrorDetails::invalid_argument(
             format!("expected a single A1 cell address, got range {address:?}; use sheet.range()"),
@@ -2986,4 +2995,39 @@ pub fn workbook_sheet_set_autofit(handle: &External<WorkbookHandle>, index: u32)
     sheet.set_autofit();
     guard.package_inventory = None;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::resolve_duplicate_headers;
+    use std::time::Instant;
+
+    #[test]
+    fn duplicate_headers_resolution_is_linear_and_preserves_collision_order() {
+        let mixed = vec![
+            "col".to_string(),
+            "col_2".to_string(),
+            "col".to_string(),
+            "col".to_string(),
+            "col_2".to_string(),
+        ];
+        assert_eq!(
+            resolve_duplicate_headers(mixed, "suffix").unwrap(),
+            vec!["col", "col_2", "col_3", "col_4", "col_2_2"]
+        );
+
+        let count = 10_000usize;
+        let many = vec!["dup".to_string(); count];
+        let start = Instant::now();
+        let resolved = resolve_duplicate_headers(many, "suffix").unwrap();
+        let elapsed = start.elapsed();
+        assert_eq!(resolved.len(), count);
+        assert_eq!(resolved[0], "dup");
+        assert_eq!(resolved[1], "dup_2");
+        assert_eq!(resolved[count - 1], format!("dup_{count}"));
+        assert!(
+            elapsed.as_millis() < 500,
+            "expected linear duplicate header resolution (<500ms), took {elapsed:?}"
+        );
+    }
 }
