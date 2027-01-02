@@ -18,7 +18,9 @@ panicking.
 
 ## Installation
 
-Once published to PyPI:
+Install prebuilt wheels from [PyPI](https://pypi.org/project/rxls-py/)
+(Python 3.9+, `cp39-abi3` wheels for `manylinux_2_28` x86_64/aarch64, macOS
+arm64/x86_64, and Windows x64):
 
 ```console
 pip install rxls-py

@@ -9,6 +9,8 @@ XLSX/XLSM while preserving untouched package parts.
 
 [![Crates.io](https://img.shields.io/crates/v/rxls.svg)](https://crates.io/crates/rxls)
 [![Docs.rs](https://docs.rs/rxls/badge.svg)](https://docs.rs/rxls)
+[![PyPI](https://img.shields.io/pypi/v/rxls-py.svg)](https://pypi.org/project/rxls-py/)
+[![npm](https://img.shields.io/npm/v/@rxls/node.svg)](https://www.npmjs.com/package/@rxls/node)
 [![Live viewer](https://img.shields.io/badge/live-viewer-176b3a.svg)](https://hyunjojung.github.io/rxls/)
 [![CI](https://github.com/HyunjoJung/rxls/actions/workflows/ci.yml/badge.svg)](https://github.com/HyunjoJung/rxls/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
@@ -25,7 +27,7 @@ cargo add rxls@0.3.1 --features full
 
 Want to help? Start with a [good first issue](https://github.com/HyunjoJung/rxls/issues?q=is%3Aissue%20is%3Aopen%20label%3A%22good%20first%20issue%22)
 and the [first-contribution guide](CONTRIBUTING.md#your-first-contribution).
-See [First successful file operation](docs/first-success.md) for Rust, CLI, browser and MCP entry points,
+See [First successful file operation](docs/first-success.md) for Rust, CLI, Python, Node.js, browser and MCP entry points,
 and the [roadmap](ROADMAP.md) for project direction and focused contribution priorities.
 
 ## Why rxls
@@ -154,6 +156,93 @@ Use the same flow with an XLSM input and output to retain its VBA project. An
 incomplete or metadata-lossy OOXML package remains readable but is rejected for
 edits that cannot meet the preservation contract.
 
+### Python (`rxls-py`)
+
+Prebuilt `cp39-abi3` wheels on [PyPI](https://pypi.org/project/rxls-py/) install
+without a Rust toolchain, JVM, or Office installation (Python 3.9+ on
+`manylinux_2_28` x86_64/aarch64, macOS arm64/x86_64, and Windows x64). The
+package name is `rxls-py` and the import name is `rxls`:
+
+```sh
+pip install rxls-py
+```
+
+```python
+import rxls
+
+# Author a styled .xlsx workbook.
+wb = rxls.create_workbook()
+header = rxls.Format(bold=True, color="#FFFFFF", fill="#1F4E78", align="center")
+sheet = wb.add_sheet("Summary")
+sheet.write(0, 0, "Item", format=header)
+sheet.write(0, 1, "Amount", format=header)
+sheet.write(1, 0, "Hardware")
+sheet.write(1, 1, 1250.5, format=rxls.Format(num_fmt="#,##0.00"))
+wb.save_xlsx("report.xlsx")
+
+# Read (.xls, .xlsx, .xlsm, .xlsb, .ods) and export CSV / Markdown.
+opened = rxls.open_path("report.xlsx")
+print(opened.format, opened.sheet_names())
+print(opened.to_csv(0))
+print(opened.to_markdown(0))
+
+# Lossless .xlsx / .xlsm editing with atomic rollback.
+sp = rxls.open_editable_path("report.xlsx")
+with sp.transaction():
+    sp.set_cell("Summary", 1, 1, 1500.0)
+sp.save_to("report-edited.xlsx")
+```
+
+See the [Python bindings guide](bindings/python/README.md) for `OpenOptions`
+budgets, lazy `WorkbookReader` streaming, `RxlsError` codes, and source wheel
+builds.
+
+### Node.js (`@rxls/node`) and browsers (`rxls-wasm`)
+
+For Node.js 20+ (CommonJS, ESM, and TypeScript), install the native addon from
+[npm](https://www.npmjs.com/package/@rxls/node). Prebuilt `@rxls/node-*`
+binaries ship for Linux (`linux-x64-gnu`, `linux-arm64-gnu`), macOS
+(`darwin-x64`, `darwin-arm64`), and Windows (`win32-x64-msvc`):
+
+```sh
+npm install @rxls/node
+```
+
+```js
+import { createWorkbook, Format, openEditablePath, openPath } from "@rxls/node";
+
+// Author a styled .xlsx workbook.
+const wb = createWorkbook();
+const header = new Format({ bold: true, color: "#FFFFFF", fill: "#1F4E78", align: "center" });
+const sheet = wb.addSheet("Summary");
+sheet.write(0, 0, "Item", header);
+sheet.write(0, 1, "Amount", header);
+sheet.write(1, 0, "Hardware");
+sheet.write(1, 1, 1250.5, new Format({ numFmt: "#,##0.00" }));
+await wb.saveXlsx("report.xlsx");
+
+// Read (.xls, .xlsx, .xlsm, .xlsb, .ods) and export CSV / Markdown.
+const opened = await openPath("report.xlsx");
+console.log(opened.format, opened.sheetNames());
+console.log(await opened.toCsv({ sheet: 0 }));
+console.log(await opened.toMarkdown({ sheet: 0 }));
+
+// Lossless .xlsx / .xlsm editing with atomic rollback.
+const sp = await openEditablePath("report.xlsx");
+await sp.transaction((tx) => {
+  tx.setCell("Summary", 1, 1, 1500.0);
+});
+await sp.saveTo("report-edited.xlsx");
+```
+
+Heavy calls run asynchronously on libuv; bounded `*Sync` variants are also
+available. See the [Node.js bindings guide](bindings/node/README.md) for
+`OpenOptions`, `WorkbookReader` streaming, `RxlsError`, and source builds.
+
+For browser and WebAssembly runtimes, use the separate read-only WASM package
+[`rxls-wasm`](https://www.npmjs.com/package/rxls-wasm)
+([WASM package guide](bindings/wasm/npm/README.md)).
+
 ## Preservation
 
 Package-preserving editing is intentionally narrower than reading. It covers
@@ -250,6 +339,9 @@ export, diagnostics, editing, WASM, and local MCP surfaces build on that model. 
 | [Validation and reproducibility](docs/validation.md) | Public corpus, oracles, release evidence, and reproduction commands |
 | [Format internals](docs/format-internals.md) | BIFF, codepages, OOXML/ODS parsing, bounds, and failure behavior |
 | [Formula support](docs/formulas.md) | Cached formulas, deterministic evaluation, and typed fallback reasons |
+| [Python bindings](bindings/python/README.md) | Published `rxls-py` (`import rxls`) wheels, reading, export, authoring, and lossless editing |
+| [Node.js native bindings](bindings/node/README.md) | Published `@rxls/node` native addon, async/sync APIs, prebuilt platform packages, and editing |
+| [WASM bindings](bindings/wasm/npm/README.md) | Published `rxls-wasm` browser/WebAssembly read-only package |
 
 API documentation is published on [docs.rs](https://docs.rs/rxls). The
 [changelog](CHANGELOG.md) records release-level changes.
@@ -280,12 +372,15 @@ API documentation is published on [docs.rs](https://docs.rs/rxls). The
 - **Export and diagnostics:** CSV, HTML, and Markdown output sit alongside
   `WorkbookReport` JSON with sheet/cell/formula counts, properties, feature
   inventory, and parse provenance.
-- **Portable interfaces:** the native CLI, isolated Node/browser WASM adapter,
-  Python bindings (`rxls-py` / `import rxls`), Node.js native bindings (`@rxls/node` /
-  `napi-rs`), local stdio MCP server, and read-only VS Code preview expose the
-  same core model. MCP sessions are path-scoped, return structured output, and
-  preserve XLSX/XLSM package parts; workbook bytes never enter protocol messages
-  or a network listener.
+- **Portable interfaces:** the native CLI, published Python bindings
+  ([`rxls-py`](https://pypi.org/project/rxls-py/) / `import rxls`), published
+  Node.js native bindings ([`@rxls/node`](https://www.npmjs.com/package/@rxls/node)
+  / `napi-rs`), published browser/WASM adapter
+  ([`rxls-wasm`](https://www.npmjs.com/package/rxls-wasm)), source-built local
+  stdio MCP server, and read-only VS Code preview expose the same core model.
+  MCP sessions are path-scoped, return structured output, and preserve
+  XLSX/XLSM package parts; workbook bytes never enter protocol messages or a
+  network listener.
 
 ```sh
 cargo install rxls --version =0.3.1 --locked
@@ -294,21 +389,26 @@ rxls diagnose book.xlsx
 rxls csv book.xlsx --sheet 0 --max-output-bytes 1048576
 ```
 
-The source workspace also provides the separately versioned Python bindings
-(`bindings/python`, PyPI package `rxls-py`, import `rxls`), Node.js native
-bindings (`bindings/node`, npm package `@rxls/node` with platform optional packages
-`@rxls/node-*`), and the currently unpublished local MCP server:
+Install the separately versioned language bindings directly from PyPI and npm:
 
 ```sh
-maturin build --manifest-path bindings/python/Cargo.toml --release --locked
-cargo build --release --manifest-path bindings/node/Cargo.toml --locked
+pip install rxls-py
+npm install @rxls/node
+npm install rxls-wasm
+```
+
+The local stdio MCP server (`bindings/mcp`) is currently unpublished and built
+from a source checkout:
+
+```sh
 cargo build --release --manifest-path bindings/mcp/Cargo.toml --locked
 bindings/mcp/target/release/rxls-mcp --root /path/to/spreadsheets
 ```
 
-See the [Python bindings guide](bindings/python/README.md) and the
-[Node.js bindings guide](bindings/node/README.md) for wheel/addon builds, typed
-reading, styled authoring, lossless editing, and error contracts, and the
+See the [Python bindings guide](bindings/python/README.md),
+[Node.js bindings guide](bindings/node/README.md), and
+[WASM package guide](bindings/wasm/npm/README.md) for package APIs, resource
+budgets, source builds, and error contracts, and the
 [MCP server guide](bindings/mcp/README.md) for its nine tools, client
 configuration, filesystem boundary, and resource limits.
 

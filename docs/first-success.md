@@ -66,18 +66,23 @@ WASM/runtime and Vite commands before using `npm --prefix viewer run dev`. Start
 with a focused UI reproduction or existing Node/browser test; check whether another person owns
 the issue before editing its files.
 
-## Python: inspect and edit from a built wheel
+## Python: inspect and edit with `rxls-py`
 
-The separately versioned Python bindings (`bindings/python`, PyPI package
-`rxls-py`, import module `rxls`) target Python 3.9+ (`abi3-py39`) and build with
-Rust 1.88+ and `maturin`:
+The separately versioned Python bindings ([`rxls-py`](https://pypi.org/project/rxls-py/),
+import module `rxls`) ship prebuilt `cp39-abi3` wheels for Python 3.9+:
 
 ```sh
 python3 -m venv target/py-smoke
+target/py-smoke/bin/python -m pip install rxls-py
+target/py-smoke/bin/python -c 'import rxls; wb = rxls.open_path("target/first-success.xlsx"); print(wb.format, wb.sheet_names(), wb.sheet("Data").cell(1, 0).value)'
+```
+
+To build a wheel from a source checkout instead (Rust 1.88+ and `maturin`):
+
+```sh
 target/py-smoke/bin/python -m pip install maturin
 target/py-smoke/bin/maturin build --manifest-path bindings/python/Cargo.toml --release --locked --out target/wheels
 target/py-smoke/bin/python -m pip install target/wheels/rxls_py-*.whl
-target/py-smoke/bin/python -c 'import rxls; wb = rxls.open_path("target/first-success.xlsx"); print(wb.format, wb.sheet_names(), wb.sheet("Data").cell(1, 0).value)'
 ```
 
 Expected stdout prints `xlsx ['Data'] 84.0`. See the
@@ -85,26 +90,31 @@ Expected stdout prints `xlsx ['Data'] 84.0`. See the
 `WorkbookReader` streaming, styled `.xlsx` authoring, and lossless `.xlsx`/`.xlsm`
 editing with `Spreadsheet.transaction()`.
 
-## Node.js: inspect and edit from the native addon
+## Node.js: inspect and edit with `@rxls/node`
 
-The separately versioned Node.js native bindings (`bindings/node`, npm package
-`@rxls/node` with platform optional packages `@rxls/node-*`) target Node.js 20+ (CJS,
-ESM, and strict TypeScript) and build with Rust 1.88+:
+The separately versioned Node.js native bindings
+([`@rxls/node`](https://www.npmjs.com/package/@rxls/node) with prebuilt
+platform optional packages `@rxls/node-*`) target Node.js 20+ (CJS, ESM, and
+strict TypeScript). Install directly from npm:
 
 ```sh
-cargo +1.88.0 build --manifest-path bindings/node/Cargo.toml --release --locked
-node bindings/node/scripts/stage-packages.mjs --mode all --triple linux-x64-gnu \
-  --binary bindings/node/target/release/librxls_node.so \
-  --out-dir target/node-stage --pack-dest target/node-tarballs
+npm install @rxls/node
 ```
-
-Once published to npm, install with `npm install @rxls/node` and run:
 
 ```js
 import { openPath } from "@rxls/node";
 
 const wb = await openPath("target/first-success.xlsx");
 console.log(wb.format, wb.sheetNames(), wb.sheet("Data").cell(1, 0)?.value);
+```
+
+To build and stage the native addon from a source checkout instead (Rust 1.88+):
+
+```sh
+cargo +1.88.0 build --manifest-path bindings/node/Cargo.toml --release --locked
+node bindings/node/scripts/stage-packages.mjs --mode all --triple linux-x64-gnu \
+  --binary bindings/node/target/release/librxls_node.so \
+  --out-dir target/node-stage --pack-dest target/node-tarballs
 ```
 
 Expected stdout prints `xlsx [ 'Data' ] 84`. See the
