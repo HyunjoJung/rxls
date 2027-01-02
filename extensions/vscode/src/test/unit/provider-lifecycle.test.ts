@@ -1054,3 +1054,132 @@ test("NB3 & NB4: isWritableFileSystem receives lowercase scheme and provider dis
   );
   assert.equal(afterPanel.docChangeEmitter.listenerCount, 0);
 });
+
+test("B4: worker_crashed with latest host generation after a failed reload releases retainedBytes and slot", async () => {
+  const size = MAX_WORKBOOK_BYTES;
+  const payload = new Uint8Array(size);
+  const loadedPreview = {
+    fileName: "live.xlsx",
+    format: "xlsx",
+    sheetCount: 1,
+    sheetIndex: 0,
+    mode: "sheet",
+    pageIndex: 0,
+    rendered: true,
+    host: "vscode"
+  };
+
+  for (const reloadFailure of ["corrupt-reload", "host-error-reload"] as const) {
+    resetEnv();
+    let failNextStat = false;
+    env.statHandler = async () => {
+      if (failNextStat) {
+        failNextStat = false;
+        throw new Error("transient stat failure");
+      }
+      return { type: 1, size };
+    };
+    env.readFileHandler = async (uri) => (uri.path.endsWith("index.html") ? VALID_HTML : payload);
+
+    const { provider, dispose } = createProvider();
+    try {
+      const handles: MockPanelHandle[] = [];
+      for (let i = 0; i < MAX_OPEN_PREVIEWS; i += 1) {
+        const handle = await openAndReady(
+          provider,
+          new TestUri(`/workspace/b4-${reloadFailure}-${i}.xlsx`)
+        );
+        handles.push(handle);
+        await handle.receive({ type: "loaded", generation: 1, preview: loadedPreview });
+      }
+
+      if (reloadFailure === "corrupt-reload") {
+        // Gen 2 loads and fails in viewer, restoring retainedGeneration = 1 while hostGeneration is 2.
+        await handles[0]!.receive({ type: "reload" });
+        await handles[0]!.receive({
+          type: "preview-error",
+          generation: 2,
+          code: "invalid_workbook",
+          message: "Reload failed while prior worker stayed live."
+        });
+      } else {
+        // Gen 2 fails in stat (host-error generation 2), advancing viewer hostGeneration to 2.
+        failNextStat = true;
+        await handles[0]!.receive({ type: "reload" });
+      }
+
+      // Live Gen 1 worker later crashes and reports state.hostGeneration === 2.
+      await handles[0]!.receive({
+        type: "preview-error",
+        generation: 2,
+        code: "worker_crashed",
+        message: "The isolated renderer stopped unexpectedly."
+      });
+
+      // Slot and 32 MiB must be freed so a 5th 32 MiB workbook loads cleanly.
+      const replacement = await openAndReady(
+        provider,
+        new TestUri(`/workspace/b4-${reloadFailure}-replacement.xlsx`)
+      );
+      assert.ok(
+        replacement.messages.some((m) => m.type === "load"),
+        `expected replacement to load after worker_crashed (${reloadFailure})`
+      );
+    } finally {
+      dispose();
+    }
+  }
+});
+
+test("NB1: zero-byte reload over a live workbook restores loadedBytes when parse fails", async () => {
+  resetEnv();
+  const size = MAX_WORKBOOK_BYTES;
+  const payload = new Uint8Array(size);
+  let zeroNext = false;
+  env.statHandler = async (uri) =>
+    zeroNext && uri.path === "/workspace/nb1-0.xlsx" ? { type: 1, size: 0 } : { type: 1, size };
+  env.readFileHandler = async (uri) => {
+    if (uri.path.endsWith("index.html")) return VALID_HTML;
+    if (zeroNext && uri.path === "/workspace/nb1-0.xlsx") {
+      zeroNext = false;
+      return new Uint8Array(0);
+    }
+    return payload;
+  };
+  const loadedPreview = {
+    fileName: "nb1-0.xlsx",
+    format: "xlsx",
+    sheetCount: 1,
+    sheetIndex: 0,
+    mode: "sheet",
+    pageIndex: 0,
+    rendered: true,
+    host: "vscode"
+  };
+
+  const { provider, dispose } = createProvider();
+  try {
+    const first = await openAndReady(provider, new TestUri("/workspace/nb1-0.xlsx"));
+    await first.receive({ type: "loaded", generation: 1, preview: loadedPreview });
+    for (let i = 1; i < MAX_OPEN_PREVIEWS; i += 1) {
+      const handle = await openAndReady(provider, new TestUri(`/workspace/nb1-${i}.xlsx`));
+      await handle.receive({ type: "loaded", generation: 1, preview: loadedPreview });
+    }
+
+    // Truncate nb1-0.xlsx to 0 bytes and reload -> viewer fails to parse and keeps Gen 1 worker live.
+    zeroNext = true;
+    await first.receive({ type: "reload" });
+    await first.receive({
+      type: "preview-error",
+      generation: 2,
+      code: "invalid_workbook",
+      message: "Empty file could not be parsed."
+    });
+
+    // All 4 live 32 MiB workbooks remain accounted for, so a 5th workbook must still be rejected.
+    const blocked = await openAndReady(provider, new TestUri("/workspace/nb1-blocked.xlsx"));
+    assert.ok(blocked.messages.some((m) => m.type === "host-error" && m.code === "session_limit"));
+  } finally {
+    dispose();
+  }
+});

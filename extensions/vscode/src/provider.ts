@@ -540,7 +540,10 @@ export class RxlsPreviewProvider implements vscode.CustomReadonlyEditorProvider<
 
   private onPreviewError(session: PanelSession, message: PreviewErrorMessage): void {
     if (message.code === "worker_crashed") {
-      if (message.generation === session.retainedGeneration) {
+      if (
+        message.generation === session.retainedGeneration ||
+        message.generation === session.generation
+      ) {
         this.releaseRetainedBytes(session);
       } else if (message.generation === session.loadedGeneration) {
         session.loadedGeneration = 0;
@@ -578,7 +581,7 @@ export class RxlsPreviewProvider implements vscode.CustomReadonlyEditorProvider<
     };
     this.retainedBytes = retainedWithoutCurrent + byteLength;
     session.retainedBytes = byteLength;
-    session.retainedGeneration = byteLength > 0 ? generation : 0;
+    session.retainedGeneration = generation;
     return previous;
   }
 
